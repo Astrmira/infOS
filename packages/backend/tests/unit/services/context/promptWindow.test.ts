@@ -100,7 +100,7 @@ describe('逐请求自动滑动窗口', () => {
   it('旧轮框架快照随窗口退出，本轮槽位与输入保持完整', () => {
     const oldSlot: ChatMessage = {
       role: 'user',
-      content: '旧轮动态资料'.repeat(2000),
+      content: '旧轮动态资料。\n'.repeat(400),
       cacheControl: {
         kind: 'snapshot',
         key: 'prompt-slot:turn_context',
@@ -127,8 +127,11 @@ describe('逐请求自动滑动窗口', () => {
       currentSlot,
       current,
     ]
-    const result = slidePromptWindow(messages, 1000, () => tokenCounter.countMessages(messages))
-    expect(result.usedTokens).toBeLessThanOrEqual(1000)
+    const budget = 1000
+    const count = () => tokenCounter.countMessages(messages)
+    expect(count()).toBeGreaterThan(budget)
+    const result = slidePromptWindow(messages, budget, count)
+    expect(result.usedTokens).toBeLessThanOrEqual(budget)
     expect(messages).not.toContain(oldSlot)
     expect(messages).toContain(currentSlot)
     expect(messages).toContain(current)
