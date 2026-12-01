@@ -5,13 +5,19 @@ import { t as __t } from '../../i18n/index'
  * PSelect — 像素风下拉选择器
  *
  * - CSS 变量色值 (取代硬编码 sky-400)
- * - useEventListener 管理点击外部关闭
+ * - 与输入栏面板共用浮层的关闭、焦点归还和定位监听
+ * - 列表传送到 body 并按可用空间定位，不会被滚动容器或视口底边裁掉
  * - TypeScript strict
  */
-import { ref, computed, nextTick, onBeforeUnmount } from 'vue'
+import { ref, computed, nextTick, useId, watch } from 'vue'
 import PixelIcon from './PixelIcon.vue'
-import { useEventListener } from '../../composables'
-import { useMobileLayout } from '../../composables/ui/useMobileLayout'
+import { useAnchoredPopup } from '../../composables/ui/useAnchoredPopup'
+import { useSelectKeyboard } from '../../composables/ui/useSelectKeyboard'
+import {
+  collectClipRects,
+  computeDropdownPlacement,
+  isAnchorVisible,
+} from '../../lib/floatingPlacement'
 
 export interface SelectOption {
   label: string
@@ -28,7 +34,7 @@ interface Props {
   placeholder?: string
   disabled?: boolean
   size?: 'sm' | 'md' | 'lg'
-  /** 将菜单传送到 body，避免被弹窗或滚动容器裁剪。 */
+  /** @deprecated 列表现在总是传送到 body；保留此项只为兼容旧调用。 */
   teleport?: boolean
 }
 
@@ -38,7 +44,7 @@ const props = withDefaults(defineProps<Props>(), {
   placeholder: undefined,
   disabled: false,
   size: 'md',
-  teleport: false,
+  teleport: true,
 })
 
 const emit = defineEmits<{
@@ -49,70 +55,97 @@ const emit = defineEmits<{
 const isOpen = ref(false)
 const displayPlaceholder = computed(() => props.placeholder ?? __t('ui.pixel', '请选择...'))
 const containerRef = ref<HTMLElement | null>(null)
+const triggerRef = ref<HTMLButtonElement | null>(null)
 const dropdownRef = ref<HTMLElement | null>(null)
 const dropdownStyle = ref<Record<string, string>>({})
-const { isMobile } = useMobileLayout()
-const shouldTeleport = computed(() => props.teleport || isMobile.value)
+const openAbove = ref(false)
+const listId = `p-select-${useId()}`
 
 function updateDropdownPosition(): void {
-  if (!shouldTeleport.value || !containerRef.value) return
-  const trigger = containerRef.value.querySelector('.p-select-trigger') as HTMLElement | null
-  if (!trigger) return
+  const trigger = triggerRef.value
+  const dropdown = dropdownRef.value
+  if (!isOpen.value || !trigger || !dropdown) return
   const rect = trigger.getBoundingClientRect()
-  const visibleHeight = window.visualViewport?.height || window.innerHeight
-  const availableBelow = visibleHeight - rect.bottom - 12
-  const availableAbove = rect.top - 12
-  const openAbove = availableBelow < 180 && availableAbove > availableBelow
-  const maxHeight = Math.max(120, Math.min(240, openAbove ? availableAbove : availableBelow))
+  if (!isAnchorVisible(rect, collectClipRects(trigger))) {
+    closeDropdown()
+    return
+  }
+  const placed = computeDropdownPlacement({
+    anchor: rect,
+    // scrollHeight 不含边框，也不受 max-height 影响，加上边框才是完整高度。
+    contentHeight: dropdown.scrollHeight + dropdown.offsetHeight - dropdown.clientHeight,
+    width: rect.width,
+    viewportWidth: window.innerWidth,
+    viewportHeight: window.visualViewport?.height || window.innerHeight,
+    layoutHeight: window.innerHeight,
+  })
+  openAbove.value = placed.side === 'above'
+  // 传送后离开了自定义壁纸的作用域，把触发器处的面板底色和字体带过去，外观才和原地展开一致。
+  const material = getComputedStyle(trigger).getPropertyValue('--dash-panel-elevated').trim()
+  const fontFamily = containerRef.value ? getComputedStyle(containerRef.value).fontFamily : ''
   dropdownStyle.value = {
-    position: 'fixed',
-    left: `${Math.max(8, Math.min(rect.left, window.innerWidth - Math.min(rect.width, window.innerWidth - 16) - 8))}px`,
-    width: `${Math.min(rect.width, window.innerWidth - 16)}px`,
-    maxHeight: `${maxHeight}px`,
-    ...(openAbove
-      ? { bottom: `${window.innerHeight - rect.top + 4}px`, top: 'auto' }
-      : { top: `${rect.bottom + 4}px`, bottom: 'auto' }),
+    left: `${placed.left}px`,
+    width: `${placed.width}px`,
+    maxHeight: `${placed.maxHeight}px`,
+    top: placed.top === null ? 'auto' : `${placed.top}px`,
+    bottom: placed.bottom === null ? 'auto' : `${placed.bottom}px`,
+    ...(material ? { '--dash-panel-elevated': material } : {}),
+    ...(fontFamily ? { fontFamily } : {}),
   }
 }
 
-function closeDropdown(): void {
-  isOpen.value = false
-}
-
-function handleViewportChange(): void {
-  if (isOpen.value) updateDropdownPosition()
+function openDropdown(): void {
+  if (!show()) return
+  const selected = props.options.findIndex(
+    (option) => option.value === props.modelValue && !option.disabled,
+  )
+  activeIndex.value = selected >= 0 ? selected : props.options.findIndex((o) => !o.disabled)
+  void nextTick(revealActiveOption)
 }
 
 const selectedOption = computed(() => props.options.find((opt) => opt.value === props.modelValue))
 
 function toggleDropdown() {
-  if (props.disabled) return
-  isOpen.value = !isOpen.value
-  if (isOpen.value && shouldTeleport.value) void nextTick(updateDropdownPosition)
+  if (isOpen.value) closeDropdown()
+  else openDropdown()
 }
 
 function selectOption(option: SelectOption) {
   if (option.disabled) return
   emit('update:modelValue', option.value)
   emit('change', option.value)
-  isOpen.value = false
+  closeDropdown()
 }
 
-// 点击外部关闭
-useEventListener(document as unknown as EventTarget, 'click', (e: Event) => {
-  const target = e.target as Node
-  if (
-    containerRef.value &&
-    !containerRef.value.contains(target) &&
-    !dropdownRef.value?.contains(target)
-  ) {
-    closeDropdown()
-  }
+const { show, close: closeDropdown } = useAnchoredPopup({
+  open: isOpen,
+  trigger: triggerRef,
+  panel: dropdownRef,
+  wrapper: containerRef,
+  disabled: () => props.disabled,
+  updatePosition: updateDropdownPosition,
+  onOpenKeydown: (event) => handleOpenKeydown(event),
 })
-useEventListener(window, 'resize', handleViewportChange)
-if (window.visualViewport) useEventListener(window.visualViewport, 'resize', handleViewportChange)
-useEventListener(document, 'scroll', handleViewportChange, { capture: true, passive: true })
-onBeforeUnmount(closeDropdown)
+
+const { activeIndex, revealActiveOption, handleTriggerKeydown, handleOpenKeydown } = useSelectKeyboard({
+  items: () => props.options,
+  isOpen,
+  triggerRef,
+  dropdownRef,
+  optionSelector: '.p-select-option',
+  open: openDropdown,
+  close: closeDropdown,
+  select: (index) => selectOption(props.options[index]!),
+})
+
+// 选项异步加载完时高度会变，重新量一次。
+watch(
+  () => props.options,
+  () => {
+    if (isOpen.value) updateDropdownPosition()
+  },
+  { flush: 'post' },
+)
 </script>
 
 <template>
@@ -125,10 +158,16 @@ onBeforeUnmount(closeDropdown)
 
     <div class="p-select-container">
       <button
+        ref="triggerRef"
         type="button"
         :class="['p-select-trigger', `p-select-${size}`, { 'p-select-open': isOpen }]"
         :disabled="disabled"
+        aria-haspopup="listbox"
+        :aria-expanded="isOpen"
+        :aria-controls="isOpen ? listId : undefined"
+        :aria-activedescendant="isOpen && activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined"
         @click="toggleDropdown"
+        @keydown="handleTriggerKeydown"
       >
         <span :class="selectedOption ? 'p-select-value' : 'p-select-placeholder'">
           <slot name="selected" :option="selectedOption">
@@ -143,24 +182,34 @@ onBeforeUnmount(closeDropdown)
         />
       </button>
 
-      <Teleport to="body" :disabled="!shouldTeleport">
+      <Teleport to="body">
         <Transition name="select-dropdown">
+          <!-- mousedown.prevent 让焦点留在触发器上，点选项或拖滚动条后方向键仍然有效。 -->
           <div
             v-if="isOpen"
+            :id="listId"
             ref="dropdownRef"
-            :class="['p-select-dropdown', { 'p-select-dropdown-teleported': shouldTeleport }]"
-            :style="shouldTeleport ? dropdownStyle : undefined"
+            role="listbox"
+            :class="['p-select-dropdown', { 'p-select-dropdown-above': openAbove }]"
+            :style="dropdownStyle"
+            @mousedown.prevent
           >
             <div class="p-select-options">
               <div
-                v-for="option in options"
+                v-for="(option, index) in options"
+                :id="`${listId}-${index}`"
                 :key="option.value"
+                role="option"
+                :aria-selected="modelValue === option.value"
+                :aria-disabled="option.disabled || undefined"
                 :class="[
                   'p-select-option',
                   { 'p-select-option-active': modelValue === option.value },
                   { 'p-select-option-disabled': option.disabled },
+                  { 'p-select-option-focused': index === activeIndex && !option.disabled },
                 ]"
                 @click="selectOption(option)"
+                @mouseenter="activeIndex = index"
               >
                 <div class="p-select-option-content">
                   <slot name="option" :option="option" :selected="modelValue === option.value">
@@ -284,10 +333,11 @@ onBeforeUnmount(closeDropdown)
 }
 
 .p-select-dropdown {
-  position: absolute;
-  z-index: 50;
-  width: 100%;
-  margin-top: 4px;
+  /* 高于 PDialog(10000)，在对话框里打开也能盖住。 */
+  position: fixed;
+  z-index: 10020;
+  /* 列表可能盖到标题栏拖动区上，声明 no-drag 才点得到。 */
+  -webkit-app-region: no-drag;
   background: var(--dash-panel-elevated);
   border: 2px solid var(--ui-border-strong);
   box-shadow: var(--ui-shadow-md);
@@ -297,9 +347,8 @@ onBeforeUnmount(closeDropdown)
   transform-origin: top center;
 }
 
-.p-select-dropdown-teleported {
-  z-index: 10020;
-  margin-top: 0;
+.p-select-dropdown-above {
+  transform-origin: bottom center;
 }
 
 .p-select-option {
@@ -315,7 +364,8 @@ onBeforeUnmount(closeDropdown)
     color var(--ui-duration-fast) var(--ui-ease-standard);
   color: var(--ui-text-secondary);
 }
-.p-select-option:hover:not(.p-select-option-disabled) {
+.p-select-option:hover:not(.p-select-option-disabled),
+.p-select-option-focused {
   background: var(--ui-bg-hover);
   color: var(--ui-accent-sky);
 }
@@ -353,5 +403,9 @@ onBeforeUnmount(closeDropdown)
 .select-dropdown-leave-to {
   opacity: 0;
   transform: translateY(calc(-1 * var(--ui-motion-distance-sm)));
+}
+.p-select-dropdown-above.select-dropdown-enter-from,
+.p-select-dropdown-above.select-dropdown-leave-to {
+  transform: translateY(var(--ui-motion-distance-sm));
 }
 </style>

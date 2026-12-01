@@ -33,6 +33,7 @@ export interface YsmConfig {
     width_scale?: number
     default_texture?: string
     preview_animation?: string
+    infos_preserve_skeleton?: boolean
     extra_animation_buttons?: YsmExtraButton[]
     [key: string]: unknown
   }
@@ -68,6 +69,7 @@ export interface YsmGeneratedManifest {
   retargetingMap: { mapping: Record<string, string> }
   scale?: number
   boneFilterPatterns: string[]
+  preserveSkeleton?: boolean
   mappingHealth: MappingHealth
   ysmFunctions?: string[]
 }
@@ -161,7 +163,8 @@ export class YsmManifestGenerator {
       featureButtons,
       retargetingMap: { mapping },
       scale: this.computeScale(properties.height_scale),
-      boneFilterPatterns: DEFAULT_BONE_FILTER,
+      boneFilterPatterns: properties.infos_preserve_skeleton === true ? [] : DEFAULT_BONE_FILTER,
+      ...(properties.infos_preserve_skeleton === true ? { preserveSkeleton: true } : {}),
       mappingHealth,
     }
   }

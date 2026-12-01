@@ -19,7 +19,8 @@ describe('ConversationTurnService 准备失败保留消息', () => {
       })
       const service = new ConversationTurnService({
         threadService: {
-          getThread: vi.fn().mockResolvedValue({
+          assertGeneration: vi.fn().mockResolvedValue(undefined),
+          getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
             id: 'thread',
             agentId: 'pero',
             channel: 'desktop',
@@ -29,7 +30,7 @@ describe('ConversationTurnService 准备失败保留消息', () => {
           appendAssistantMessage,
         },
         getThreadModelConfig,
-        contextCompiler: { compile: vi.fn().mockRejectedValue(new Error('上下文读取失败')) },
+        contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0), compile: vi.fn().mockRejectedValue(new Error('上下文读取失败')) },
         attachmentService: {
           validateForBinding: vi.fn().mockResolvedValue([]),
           bindOutgoing: vi.fn(),
@@ -51,6 +52,9 @@ describe('ConversationTurnService 准备失败保留消息', () => {
         'thread',
         '请保留这条消息',
         'queue_submission',
+        undefined,
+        undefined,
+        1,
         undefined,
       )
       expect(appendAssistantMessage).toHaveBeenCalledTimes(1)
@@ -75,7 +79,8 @@ describe('ConversationTurnService 准备失败保留消息', () => {
     const appendAssistantMessage = vi.fn()
     const service = new ConversationTurnService({
       threadService: {
-        getThread: vi.fn().mockResolvedValue({ agentId: 'pero', channel: 'desktop' }),
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side', agentId: 'pero', channel: 'desktop' }),
         appendUserMessage,
         appendAssistantMessage,
       },
@@ -109,7 +114,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
     const readContent = vi.fn().mockResolvedValue({ bytes: Buffer.from('audio') })
     const service = new ConversationTurnService({
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread',
           agentId: 'pero',
           channel: 'desktop',
@@ -120,7 +126,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
       getThreadModelConfig: vi
         .fn()
         .mockResolvedValue({ provider, modelId: 'gemini', apiKey: '', enableAudioInput: enabled }),
-      contextCompiler: {
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0),
         compile: vi.fn().mockResolvedValue({
           messages: [{ role: 'user', content: '听音频' }],
           currentMessageIndex: 0,
@@ -151,7 +157,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
     const run = vi.fn().mockResolvedValue('已接收结果，继续原任务')
     const service = new ConversationTurnService({
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'origin',
           agentId: 'pero',
           channel: 'desktop',
@@ -161,7 +168,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
         appendUserMessage,
         appendAssistantMessage,
       },
-      contextCompiler: {
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0),
         compile: vi.fn().mockResolvedValue({
           messages: [
             { role: 'system', content: '人格' },
@@ -207,7 +214,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
     ]
     const service = new ConversationTurnService({
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread',
           agentId: 'pero',
           channel: 'desktop',
@@ -223,6 +231,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
           return '我先确认了结果。'
         }),
       },
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0) },
       attachmentService: { bindOutgoing: vi.fn() },
     } as never)
     await service.executeTurn({
@@ -249,7 +258,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
     }
     const service = new ConversationTurnService({
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread-1',
           agentId: 'pero',
           channel: 'desktop',
@@ -257,7 +267,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
         }),
         appendUserMessage: vi.fn().mockResolvedValue({ id: 1 }),
       },
-      contextCompiler: {
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0),
         compile: vi.fn().mockResolvedValue({
           messages: [
             { role: 'system', content: '系统' },
@@ -301,7 +311,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
     const run = vi.fn().mockResolvedValue('完成')
     const service = new ConversationTurnService({
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread',
           agentId: 'pero',
           channel: 'desktop',
@@ -310,6 +321,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
         }),
       },
       getThreadModelConfig,
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0) },
       agentService: { chatWithCompiledMessages: run },
     } as never)
     const result = await service.executeTurn({
@@ -347,7 +359,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
       let fail = false
       const service = new ConversationTurnService({
         threadService: {
-          getThread: vi.fn().mockResolvedValue({
+          assertGeneration: vi.fn().mockResolvedValue(undefined),
+          getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
             id: 'thread',
             agentId: 'pero',
             channel: 'desktop',
@@ -357,7 +370,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
           appendUserMessage: vi.fn().mockResolvedValue({ id: 1 }),
           appendAssistantMessage,
         },
-        contextCompiler: {
+        contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0),
           compile: vi.fn().mockResolvedValue({
             messages: [{ role: 'user', content: '任务' }],
             manifest: { disabledTools: [] },
@@ -407,7 +420,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
       const onReplyReady = vi.fn()
       const service = new ConversationTurnService({
         threadService: {
-          getThread: vi.fn().mockResolvedValue({
+          assertGeneration: vi.fn().mockResolvedValue(undefined),
+          getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
             id: 'thread',
             agentId: 'pero',
             channel: 'desktop',
@@ -416,7 +430,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
           appendUserMessage: vi.fn().mockResolvedValue({ id: 1 }),
           appendAssistantMessage,
         },
-        contextCompiler: {
+        contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0),
           compile: vi.fn().mockResolvedValue({
             messages: [{ role: 'user', content: '任务' }],
             manifest: { disabledTools: [] },
@@ -477,7 +491,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
     let fail = true
     const service = new ConversationTurnService({
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread',
           agentId: 'pero',
           channel: 'desktop',
@@ -489,7 +504,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
           return { id: 2, status: 'active' }
         }),
       },
-      contextCompiler: {
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0),
         compile: vi.fn().mockResolvedValue({
           messages: [{ role: 'user', content: '问题' }],
           manifest: { disabledTools: [] },
@@ -523,6 +538,30 @@ describe('ConversationTurnService 初始提示词快照', () => {
     expect(commitPromptVariables).toHaveBeenCalledWith(change)
   })
 
+  it.each([
+    { query: undefined, expected: '完整据点场景输入' },
+    { query: '  小猫的故事  ', expected: '小猫的故事' },
+    { query: '  ', expected: null },
+  ])('独立检索输入按显式设置传入编译器 $query', async ({ query, expected }) => {
+    const compile = vi.fn().mockResolvedValue({ messages: [], manifest: { disabledTools: [] } })
+    const service = new ConversationTurnService({
+      threadService: {
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ id: 'main_pero', agentId: 'pero', threadKind: 'main',
+          generation: 1, channel: 'desktop', disabledTools: [] }),
+      },
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0), compile },
+      attachmentService: { validateForBinding: vi.fn().mockResolvedValue([]) },
+    } as never)
+    const prepared = await service.prepareTurn({ threadId: 'main_pero', content: '完整据点场景输入',
+      inputPersistence: 'ephemeral', outputPersistence: 'ephemeral', retrievalQuery: query,
+      internalScene: { roomId: 'living', pairId: 'scene', disabledTools: [] } })
+    expect(compile).toHaveBeenCalledWith('main_pero', 'pero', expect.objectContaining({
+      retrievalQuery: expected, currentInput: { role: 'user', content: '完整据点场景输入' },
+    }))
+    expect(prepared.messages.at(-1)).toEqual({ role: 'user', content: '完整据点场景输入' })
+  })
+
   it('历史后指令不抢占当前用户的图片附件，临时输入也不会重复追加', async () => {
     const input = { role: 'user', content: '请看图片' }
     const post = { role: 'user', content: '【系统指令】\n后置要求' }
@@ -539,7 +578,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
     }
     const deps = {
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread-1',
           agentId: 'pero',
           channel: 'desktop',
@@ -547,7 +587,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
         }),
         appendUserMessage: vi.fn().mockResolvedValue({ id: 1 }),
       },
-      contextCompiler: { compile },
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0), compile },
       attachmentService: {
         validateForBinding: vi.fn().mockResolvedValue([attachment]),
         toDto: vi.fn().mockReturnValue(attachment),
@@ -595,7 +635,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
     const deps = {
       onReplyReady,
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread-1',
           agentId: 'nana',
           channel: 'desktop',
@@ -604,7 +645,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
         appendUserMessage: vi.fn().mockResolvedValue({ id: 1 }),
         appendAssistantMessage,
       },
-      contextCompiler: {
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0),
         compile: vi.fn().mockResolvedValue({
           messages: initialMessages,
           manifest: { disabledTools: [] },
@@ -691,7 +732,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
     const appendAssistantMessage = vi.fn().mockResolvedValue({ id: 2 })
     const service = new ConversationTurnService({
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread-1',
           agentId: 'nana',
           channel: 'desktop',
@@ -700,7 +742,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
         appendUserMessage: vi.fn().mockResolvedValue({ id: 1 }),
         appendAssistantMessage,
       },
-      contextCompiler: {
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0),
         compile: vi.fn().mockResolvedValue({
           messages: [{ role: 'user', content: '执行任务' }],
           manifest: { disabledTools: [] },
@@ -743,7 +785,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
     const chatWithCompiledMessages = vi.fn().mockResolvedValue('Realm结果')
     const service = new ConversationTurnService({
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'task-thread',
           agentId: 'pero',
           channel: 'desktop',
@@ -752,7 +795,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
         appendUserMessage,
         appendAssistantMessage,
       },
-      contextCompiler: { compile },
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0), compile },
       agentService: { chatWithCompiledMessages },
       attachmentService: {
         bindOutgoing: vi.fn().mockResolvedValue(undefined),
@@ -788,7 +831,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
     })
     const service = new ConversationTurnService({
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread-1',
           agentId: 'nana',
           channel: 'desktop',
@@ -800,7 +844,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
           return { id: 2, timestamp: '2026-08-27T12:00:00.000Z' }
         }),
       },
-      contextCompiler: {
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0),
         compile: vi.fn().mockResolvedValue({
           messages: [{ role: 'user', content: '记住这件事' }],
           manifest: { disabledTools: [] },
@@ -839,7 +883,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
     const commit = vi.fn()
     const common = {
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread-1',
           agentId: 'nana',
           channel: 'desktop',
@@ -848,7 +893,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
         appendUserMessage: vi.fn().mockResolvedValue({ id: 1 }),
         appendAssistantMessage: vi.fn().mockRejectedValue(new Error('写入失败')),
       },
-      contextCompiler: {
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0),
         compile: vi.fn().mockResolvedValue({
           messages: [{ role: 'user', content: '内容' }],
           manifest: { disabledTools: [] },
@@ -881,40 +926,6 @@ describe('ConversationTurnService 初始提示词快照', () => {
     expect(commit).not.toHaveBeenCalled()
   })
 
-  it('仅在持久化回复后按Pair提交反馈，且反馈失败不影响回复', async () => {
-    const feedback = vi.fn().mockRejectedValue(new Error('反馈训练失败'))
-    const service = new ConversationTurnService({
-      threadService: {
-        getThread: vi.fn().mockResolvedValue({
-          id: 'thread-1',
-          agentId: 'nana',
-          channel: 'desktop',
-          disabledTools: [],
-        }),
-        appendUserMessage: vi.fn().mockResolvedValue({ id: 1 }),
-        appendAssistantMessage: vi.fn().mockResolvedValue({ id: 2 }),
-      },
-      contextCompiler: {
-        compile: vi.fn().mockResolvedValue({
-          messages: [{ role: 'user', content: '调用记忆' }],
-          manifest: { disabledTools: [] },
-        }),
-      },
-      agentService: { chatWithCompiledMessages: vi.fn().mockResolvedValue('已使用记忆') },
-      attachmentService: {
-        bindOutgoing: vi.fn().mockResolvedValue(undefined),
-        validateForBinding: vi.fn().mockResolvedValue([]),
-      },
-      imageUnderstandingService: { transcribe: vi.fn() },
-      retrievalFeedback: { applyRetrievalFeedback: feedback },
-    } as never)
-
-    const result = await service.executeTurn({ threadId: 'thread-1', content: '调用记忆' })
-
-    expect(result.reply).toBe('已使用记忆')
-    expect(feedback).toHaveBeenCalledWith(result.pairId, '已使用记忆')
-  })
-
   it('持久对话编译不再因窗口轮数同步触发后台补记', async () => {
     const ensureContextWindowCoverage = vi.fn().mockResolvedValue(undefined)
     const compile = vi.fn().mockResolvedValue({
@@ -923,7 +934,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
     })
     const service = new ConversationTurnService({
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread-1',
           agentId: 'pero',
           channel: 'desktop',
@@ -931,7 +943,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
         }),
         appendUserMessage: vi.fn().mockResolvedValue({ id: 1 }),
       },
-      contextCompiler: {
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0),
         getMessageWindow: vi.fn().mockResolvedValue(40),
         compile,
       },
@@ -962,7 +974,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
     const appendAssistantMessage = vi.fn().mockResolvedValue({ id: 2 })
     const service = new ConversationTurnService({
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread-1',
           agentId: 'pero',
           channel: 'desktop',
@@ -971,7 +984,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
         appendUserMessage: vi.fn().mockResolvedValue({ id: 1 }),
         appendAssistantMessage,
       },
-      contextCompiler: {
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0),
         compile: vi.fn().mockResolvedValue({
           messages: [{ role: 'user', content: '读取代码' }],
           manifest: { disabledTools: [] },
@@ -1024,14 +1037,15 @@ describe('ConversationTurnService 初始提示词快照', () => {
     const compile = vi.fn()
     const service = new ConversationTurnService({
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread-tsukinaga',
           agentId: 'tsukinaga',
           channel: 'desktop',
           disabledTools: [],
         }),
       },
-      contextCompiler: { compile },
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0), compile },
       getAgentModelConfig: vi.fn().mockResolvedValue({
         modelId: 'model-without-window',
         maxTokens: 8_192,
@@ -1064,14 +1078,15 @@ describe('ConversationTurnService 初始提示词快照', () => {
     })
     const service = new ConversationTurnService({
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread-pero',
           agentId: 'pero',
           channel: 'desktop',
           disabledTools: [],
         }),
       },
-      contextCompiler: { compile },
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0), compile },
       getAgentModelConfig,
     } as never)
 
@@ -1099,7 +1114,8 @@ describe('ConversationTurnService 初始提示词快照', () => {
     const appendUserMessage = vi.fn()
     const service = new ConversationTurnService({
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread-pero',
           agentId: 'pero',
           channel: 'desktop',
@@ -1149,7 +1165,8 @@ describe('首次有效对话成就', () => {
     const service = new ConversationTurnService({
       isHandoffRequested: () => handoff,
       threadService: {
-        getThread: vi.fn().mockResolvedValue({
+        assertGeneration: vi.fn().mockResolvedValue(undefined),
+        getThread: vi.fn().mockResolvedValue({ generation: 1, threadKind: 'side',
           id: 'thread',
           agentId: 'pero',
           channel: 'desktop',
@@ -1159,7 +1176,7 @@ describe('首次有效对话成就', () => {
         appendUserMessage: vi.fn().mockResolvedValue({ id: 1 }),
         appendAssistantMessage,
       },
-      contextCompiler: {
+      contextCompiler: { characterStateRevision: vi.fn().mockResolvedValue(0),
         compile: vi.fn().mockResolvedValue({
           messages: [{ role: 'user', content: '你好' }],
           currentMessageIndex: 0,

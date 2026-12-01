@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from 'vue'
+import { computed, nextTick, ref, useId, watch } from 'vue'
+import { flip, offset, shift, size, useFloating } from '@floating-ui/vue'
 import type { CSSProperties } from 'vue'
 import { t } from '../../i18n'
+import { useAnchoredPopup } from '../../composables/ui/useAnchoredPopup'
 import PixelIcon from '../pixel/PixelIcon.vue'
+import { focusFoldoutOption, isReachableFoldoutButton } from './inputFoldoutFocus'
 
 const props = withDefaults(
   defineProps<{
@@ -17,25 +20,73 @@ const props = withDefaults(
     compact?: boolean
     width?: number
     scopeKey: string
+    /** text 为紧凑文字入口，由 trigger 插槽提供内容。 */
+    variant?: 'block' | 'text'
+    /** 覆盖入口默认拼接的悬停提示。 */
+    hint?: string
+    /** 面板内使用滑块或分段控件时关闭上下方向键的按钮轮转。 */
+    arrowNavigation?: boolean
   }>(),
-  { width: 320, accent: 'var(--ui-accent-primary)' },
+  {
+    width: 320,
+    accent: 'var(--ui-accent-primary)',
+    variant: 'block',
+    summary: undefined,
+    badge: undefined,
+    hint: undefined,
+    arrowNavigation: true,
+  },
 )
-const emit = defineEmits<{ open: [] }>()
+const emit = defineEmits<{ open: []; close: [] }>()
 const id = `input-foldout-${useId()}`
 const open = ref(false)
 const trigger = ref<HTMLButtonElement | null>(null)
 const panel = ref<HTMLElement | null>(null)
-const position = ref<CSSProperties>({ visibility: 'hidden' })
 const material = ref<CSSProperties>({})
+const pendingFocus = ref<boolean>()
+const { floatingStyles, isPositioned, placement, update } = useFloating(trigger, panel, {
+  open,
+  strategy: 'fixed',
+  placement: 'top-start',
+  transform: false,
+  middleware: computed(() => [
+    offset(9),
+    flip({ padding: 12, fallbackPlacements: ['bottom-start'] }),
+    shift({ padding: 12 }),
+    size({
+      padding: 12,
+      apply({ availableWidth, availableHeight, elements }) {
+        Object.assign(elements.floating.style, {
+          width: `${Math.max(0, Math.min(props.width, availableWidth))}px`,
+          maxHeight: `${Math.max(0, availableHeight)}px`,
+        })
+      },
+    }),
+  ]),
+})
 
-function close(restoreFocus = false): void {
-  open.value = false
-  if (restoreFocus) trigger.value?.focus()
-}
+const { show, close } = useAnchoredPopup({
+  open,
+  trigger,
+  panel,
+  disabled: () => props.disabled === true,
+  updatePosition: update,
+})
+
+// update 发起异步定位，isPositioned 才表示结果已经可以用于显示和焦点。
+watch([open, isPositioned, pendingFocus], async ([expanded, positioned, last], _previous, onCleanup) => {
+  if (!expanded || !positioned || last === undefined) return
+  let cancelled = false
+  onCleanup(() => { cancelled = true })
+  await nextTick()
+  if (cancelled || !open.value || !isPositioned.value) return
+  pendingFocus.value = undefined
+  focusFoldoutOption(buttons(), last, panel.value)
+}, { flush: 'post' })
 
 /** Teleport 会离开自定义壁纸作用域，把当前输入台的材质变量带到浮层。 */
-function place(): void {
-  if (!open.value || !trigger.value || !panel.value) return
+function syncMaterial(): void {
+  if (!trigger.value) return
   const style = getComputedStyle(trigger.value)
   const variables: Record<string, string> = {}
   for (const name of [
@@ -43,67 +94,43 @@ function place(): void {
     '--app-soft-fill',
     '--app-reading-fill',
     '--app-material-blur',
+    '--app-material-saturate',
   ]) {
     const value = style.getPropertyValue(name).trim()
     if (value) variables[name] = value
   }
   material.value = variables
-  const rect = trigger.value.getBoundingClientRect()
-  const margin = 12
-  const gap = 9
-  const width = Math.max(0, Math.min(props.width, window.innerWidth - margin * 2))
-  const above = Math.max(0, rect.top - margin - gap)
-  const below = Math.max(0, window.innerHeight - rect.bottom - margin - gap)
-  const upwards = above >= Math.min(panel.value.scrollHeight, 360) || above >= below
-  position.value = {
-    left: `${Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin))}px`,
-    width: `${width}px`,
-    maxHeight: `${upwards ? above : below}px`,
-    ...(upwards
-      ? { bottom: `${window.innerHeight - rect.top + gap}px` }
-      : { top: `${rect.bottom + gap}px` }),
-    transformOrigin: upwards ? 'left bottom' : 'left top',
-    visibility: 'visible',
-  }
 }
 
 function buttons(): HTMLButtonElement[] {
-  return Array.from(panel.value?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])
+  return Array.from(
+    panel.value?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [],
+  ).filter(isReachableFoldoutButton)
 }
 
-async function expand(last = false): Promise<void> {
-  if (props.disabled) return
-  open.value = true
+function expand(last = false): void {
+  if (!show()) return
+  syncMaterial()
+  pendingFocus.value = last
   emit('open')
-  await nextTick()
-  if (!open.value || !trigger.value) return
-  place()
-  const options = buttons().filter((button) => !button.hasAttribute('data-foldout-close'))
-  const selected = options.find((button) => button.getAttribute('aria-pressed') === 'true')
-  ;(last ? options.at(-1) : (selected ?? options[0]))?.focus({ preventScroll: true })
 }
 
 function toggle(): void {
   if (open.value) close()
-  else void expand()
+  else expand()
 }
 
 function onTriggerKeydown(event: KeyboardEvent): void {
   if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return
   event.preventDefault()
-  void expand(event.key === 'ArrowUp')
+  expand(event.key === 'ArrowUp')
 }
 
-function onKeydown(event: KeyboardEvent): void {
-  if (!open.value) return
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    event.stopPropagation()
-    close(true)
-    return
-  }
+function onPanelKeydown(event: KeyboardEvent): void {
   if (
-    !panel.value?.contains(event.target as Node) ||
+    !open.value ||
+    event.defaultPrevented ||
+    !props.arrowNavigation ||
     !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)
   )
     return
@@ -120,65 +147,45 @@ function onKeydown(event: KeyboardEvent): void {
   items[next]?.focus()
 }
 
-function outside(event: Event): void {
-  if (!open.value || !(event.target instanceof Node)) return
-  if (!trigger.value?.contains(event.target) && !panel.value?.contains(event.target)) close()
-}
-
-function scroll(event: Event): void {
-  if (event.target instanceof Node && panel.value?.contains(event.target)) return
-  close()
-}
-
 function otherOpened(event: Event): void {
-  if ((event as CustomEvent<string>).detail !== id) close()
+  // 生活经历等独立入口向窗口发互斥通知。锚定面板之间的父子关系由公共逻辑处理。
+  if (event.target === window && (event as CustomEvent<string>).detail !== id) close()
 }
 
-watch(open, (value) => {
-  if (value) window.dispatchEvent(new CustomEvent('infos:input-foldout-open', { detail: id }))
+watch(open, (value, _previous, onCleanup) => {
+  if (value) {
+    trigger.value?.dispatchEvent(new CustomEvent('infos:input-foldout-open', { bubbles: true, detail: id }))
+    window.addEventListener('infos:input-foldout-open', otherOpened)
+    onCleanup(() => window.removeEventListener('infos:input-foldout-open', otherOpened))
+  } else {
+    pendingFocus.value = undefined
+    emit('close')
+  }
 })
 watch(
   () => props.scopeKey,
   () => close(),
 )
-watch(
-  () => props.disabled,
-  (disabled) => {
-    if (disabled) close()
-  },
-)
-onMounted(() => {
-  document.addEventListener('pointerdown', outside)
-  document.addEventListener('focusin', outside)
-  document.addEventListener('keydown', onKeydown)
-  document.addEventListener('scroll', scroll, true)
-  window.addEventListener('resize', place)
-  window.addEventListener('infos:input-foldout-open', otherOpened)
-})
-onBeforeUnmount(() => {
-  document.removeEventListener('pointerdown', outside)
-  document.removeEventListener('focusin', outside)
-  document.removeEventListener('keydown', onKeydown)
-  document.removeEventListener('scroll', scroll, true)
-  window.removeEventListener('resize', place)
-  window.removeEventListener('infos:input-foldout-open', otherOpened)
-})
-onDeactivated(() => close())
 defineExpose({ close })
 </script>
 
 <template>
   <span
     class="input-foldout"
-    :class="{ 'is-compact': compact }"
+    :class="{ 'is-compact': compact, 'input-foldout--text': variant === 'text' }"
     :style="{ '--foldout-accent': accent }"
   >
     <button
       ref="trigger"
       type="button"
       class="input-foldout__trigger"
-      :class="{ 'is-open': open, 'has-badge': badge }"
-      :title="[title, label, summary, badge].filter(Boolean).join(' · ')"
+      :class="{
+        'is-open': open,
+        'has-badge': badge,
+        'input-foldout__trigger--text': variant === 'text',
+        'input-tool-trigger': variant === 'text',
+      }"
+      :title="hint || [title, label, summary, badge].filter(Boolean).join(' · ')"
       :aria-label="title"
       :aria-controls="id"
       aria-haspopup="dialog"
@@ -188,14 +195,16 @@ defineExpose({ close })
       @click="toggle"
       @keydown="onTriggerKeydown"
     >
-      <span class="input-foldout__emblem" aria-hidden="true">
-        <PixelIcon v-if="busy" name="refresh" size="xs" animation="spin" />
-        <slot v-else name="icon"><PixelIcon :name="icon" size="xs" /></slot>
-      </span>
-      <span class="input-foldout__label">{{ label }}</span>
-      <span v-if="summary" class="input-foldout__summary">{{ summary }}</span>
-      <span v-if="badge" class="input-foldout__badge">{{ badge }}</span>
-      <PixelIcon name="chevron-up" size="xs" class="input-foldout__chevron" aria-hidden="true" />
+      <slot name="trigger" :open="open">
+        <span class="input-foldout__emblem" aria-hidden="true">
+          <PixelIcon v-if="busy" name="refresh" size="xs" animation="spin" />
+          <slot v-else name="icon"><PixelIcon :name="icon" size="xs" /></slot>
+        </span>
+        <span class="input-foldout__label">{{ label }}</span>
+        <span v-if="summary" class="input-foldout__summary">{{ summary }}</span>
+        <span v-if="badge" class="input-foldout__badge">{{ badge }}</span>
+        <PixelIcon name="chevron-up" size="xs" class="input-foldout__chevron" aria-hidden="true" />
+      </slot>
     </button>
     <Teleport to="body">
       <Transition name="input-foldout">
@@ -204,23 +213,31 @@ defineExpose({ close })
           :id="id"
           ref="panel"
           class="input-foldout-panel"
+          @keydown="onPanelKeydown"
           role="dialog"
+          tabindex="-1"
           :aria-label="title"
-          :style="[material, position, { '--foldout-accent': accent }]"
+          :style="[material, floatingStyles, {
+            '--foldout-accent': accent,
+            visibility: isPositioned ? 'visible' : 'hidden',
+            transformOrigin: placement.startsWith('top') ? 'left bottom' : 'left top',
+          }]"
         >
           <header class="input-foldout-panel__head">
             <span>
               <PixelIcon :name="icon" size="xs" />
               <strong>{{ title }}</strong>
             </span>
-            <button
-              type="button"
-              data-foldout-close
-              :aria-label="t('ui.input-controls', '收起选项')"
-              @click="close(true)"
-            >
-              <PixelIcon name="close" size="xs" />
-            </button>
+            <slot name="head-actions">
+              <button
+                type="button"
+                data-foldout-close
+                :aria-label="t('ui.input-controls', '收起选项')"
+                @click="close(true)"
+              >
+                <PixelIcon name="close" size="xs" />
+              </button>
+            </slot>
           </header>
           <div class="input-foldout-panel__body"><slot /></div>
         </section>
@@ -314,18 +331,22 @@ defineExpose({ close })
 .input-foldout-panel {
   position: fixed;
   z-index: 1000;
+  -webkit-app-region: no-drag;
   box-sizing: border-box;
   overflow-y: auto;
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
   overscroll-behavior: contain;
   border: 1px solid var(--ui-border-strong);
-  border-radius: 0;
-  background: var(--app-reading-fill, var(--ui-bg-elevated));
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--ui-bg-surface) 95%, transparent);
   color: var(--ui-text-primary);
-  backdrop-filter: blur(var(--app-material-blur, 12px));
+  backdrop-filter: blur(max(18px, var(--app-material-blur, 16px)))
+    saturate(var(--app-material-saturate, 172%));
   box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--ui-text-primary) 7%, transparent),
+    var(--ui-crystal-highlight, inset 0 1px 0 rgba(255, 255, 255, 0.9)),
     4px 4px 0 var(--ui-border-subtle),
-    0 14px 32px rgb(0 0 0 / 18%);
+    0 14px 32px rgb(15 23 42 / 16%);
 }
 .input-foldout-panel__head {
   display: flex;
@@ -347,7 +368,8 @@ defineExpose({ close })
   color: var(--ui-text-primary);
   font: 12px/1.5 var(--ui-font-pixel);
 }
-.input-foldout-panel__head > button {
+.input-foldout-panel__head > button,
+.input-foldout-panel__head :slotted(button) {
   display: grid;
   place-items: center;
   width: 24px;
@@ -359,12 +381,14 @@ defineExpose({ close })
   background: transparent;
   cursor: pointer;
 }
-.input-foldout-panel__head > button:hover {
+.input-foldout-panel__head > button:hover,
+.input-foldout-panel__head :slotted(button:hover:not(:disabled)) {
   border-color: var(--ui-border-default);
   color: var(--ui-text-primary);
   background: var(--ui-bg-hover);
 }
-.input-foldout-panel__head > button:focus-visible {
+.input-foldout-panel__head > button:focus-visible,
+.input-foldout-panel__head :slotted(button:focus-visible) {
   outline: 2px solid var(--foldout-accent);
   outline-offset: -2px;
 }
@@ -394,12 +418,14 @@ defineExpose({ close })
     transition: none;
   }
 }
-:global([data-motion='off']) .input-foldout__chevron,
-:global([data-motion='reduced']) .input-foldout__chevron {
+[data-motion='off'] .input-foldout__chevron,
+[data-motion='reduced'] .input-foldout__chevron {
   transition: none;
 }
-:global([data-motion='off']) .input-foldout-panel,
-:global([data-motion='reduced']) .input-foldout-panel {
+[data-motion='off'] .input-foldout-panel,
+[data-motion='reduced'] .input-foldout-panel {
   transition: none;
 }
 </style>
+
+<style scoped src="./input-foldout-text.css"></style>

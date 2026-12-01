@@ -35,6 +35,8 @@ flowchart LR
 
 任务可以由你在任务中心派发，也可以从对话、定时安排等入口创建。任务绑定执行伙伴，并有自己的后台会话、目标和状态；它使用该角色的工作区和适用工具，完成后按设置交付结果。
 
+想给后台工作单独选模型，打开「模型配置 → 任务指派 → 后台任务」。默认「跟随角色模型」，伙伴没有专用模型时使用主模型。
+
 普通会话和后台任务各有自己的执行会话，用来管理执行身份和终端等运行资源；属于同一角色的执行会话仍可使用该角色的工作区文件。因此，你在工作区里看到的文件可能随伙伴的后台工作而更新。
 
 任务执行可以分成多段。系统保存目标、进度、交接信息、工具记录和结果；需要等待时间、关联任务、你的回答或审批时，任务会进入相应等待状态。执行段数、模型调用和工具调用有累计上限，达到上限后可以在任务详情中检查并调整。
@@ -85,7 +87,7 @@ flowchart LR
 
 ## 源码入口
 
-- [工作区服务](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/workspace/workspaceService.ts)、[工作区文件运行时](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/execution/virtualWorkspace.ts)、[文件恢复记录](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/workspace/workspaceCheckpointService.ts)
-- [后台任务调度](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/task/backgroundTaskService.ts)、[任务生命周期](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/task/taskLifecycle.ts)、[结果投递](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/task/taskDeliveryService.ts)
-- [行动计划](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/task/taskPlanService.ts)、[定时调度](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/scheduler/schedulerService.ts)
-- [工作区界面](https://github.com/YoKONCy/infOS/blob/main/packages/frontend/src/components/main/tabs/WorkspaceTab.vue)、[任务中心](https://github.com/YoKONCy/infOS/blob/main/packages/frontend/src/components/dashboard/tabs/TasksTab.vue)
+- [工作区服务](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/workspace/workspaceService.ts)、[工作区文件运行时](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/execution/virtualWorkspace.ts)、[文件恢复记录](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/workspace/workspaceCheckpointService.ts)
+- [后台任务调度](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/task/backgroundTaskService.ts)、[任务生命周期](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/task/taskLifecycle.ts)、[结果投递](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/task/taskDeliveryService.ts)
+- [行动计划](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/task/taskPlanService.ts)、[定时调度](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/scheduler/schedulerService.ts)
+- [工作区界面](https://github.com/Astrmira/infOS/blob/main/packages/frontend/src/components/main/tabs/WorkspaceTab.vue)、[任务中心](https://github.com/Astrmira/infOS/blob/main/packages/frontend/src/components/dashboard/tabs/TasksTab.vue)

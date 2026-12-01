@@ -4,6 +4,8 @@
     "outDir": "./dist",
     "types": ["node"],
     "paths": {
+      "@infos/avatar-assets/authoring": ["../avatar-assets/src/authoring/index.ts"],
+      "@infos/avatar-assets/authoring/*": ["../avatar-assets/src/authoring/*"],
       "@infos/arca": ["../apps/arca/src"],
       "@infos/arca/*": ["../apps/arca/src/*"],
       "@infos/pictoria": ["../apps/pictoria/src"],

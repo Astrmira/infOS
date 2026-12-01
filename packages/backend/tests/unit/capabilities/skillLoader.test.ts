@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -138,6 +138,18 @@ tags: report, brief
       expect(second).toBe(first)
     })
 
+    it('同 ID 用户技能覆盖内置技能后，清单与完整正文来自同一份资源', () => {
+      mkdirSync(join(userDir, 'diary'), { recursive: true })
+      writeFileSync(
+        join(userDir, 'diary', 'SKILL.md'),
+        '---\nname: diary\ndescription: 用户自定义流程\n---\n先整理心情，再记录当天见闻。',
+        'utf-8',
+      )
+      const loader = new SkillLoader([builtinDir, userDir], userDir)
+      expect(loader.getManifest('diary')?.description).toBe('用户自定义流程')
+      expect(loader.loadSkillContent('diary')).toBe('先整理心情，再记录当天见闻。')
+    })
+
     it('loadSkillContentWithParams 应当替换已提供参数并保留未提供占位符', () => {
       const loader = new SkillLoader([builtinDir], userDir)
 
@@ -191,14 +203,16 @@ description: 生成图像
       const content = loader.loadSkillContent('diary')
 
       expect(loader.getManifest('diary')).toBeUndefined()
-      expect(content).toBe('无 frontmatter 内容')
+      expect(content).toBeNull()
     })
   })
 
   describe('导入与删除', () => {
     it('importFromPath 应当验证并复制本地 Skill 到用户目录', () => {
       const sourceDir = join(rootDir, 'source-skill')
-      mkdirSync(sourceDir, { recursive: true })
+      mkdirSync(join(sourceDir, 'references', 'nested'), { recursive: true })
+      const reference = Buffer.from([0, 1, 254, 255])
+      writeFileSync(join(sourceDir, 'references', 'nested', 'sample.bin'), reference)
       writeFileSync(
         join(sourceDir, 'SKILL.md'),
         `---
@@ -217,6 +231,8 @@ description: 用户导入
         name: 'source-skill',
         description: '用户导入',
       })
+      expect(readFileSync(join(userDir, folderName, 'references', 'nested', 'sample.bin')))
+        .toEqual(reference)
     })
 
     it('importFromPath 来源无效时应当抛出验证错误', () => {

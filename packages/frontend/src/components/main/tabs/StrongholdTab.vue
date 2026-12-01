@@ -20,6 +20,7 @@ import { useMobileLayout } from '../../../composables/ui/useMobileLayout'
 import { PixelIcon, PButton, PDialog } from '../../pixel'
 import HistoryExportDialog from '../../chat/HistoryExportDialog.vue'
 import StrongholdChat from '../../stronghold/StrongholdChat.vue'
+import StrongholdLifePanel from '../../stronghold/StrongholdLifePanel.vue'
 import { useStronghold } from '../../../composables/useStronghold'
 import type { Room } from '../../../api/modules/strongholdApi'
 import { strongholdApi } from '../../../api/modules/strongholdApi'
@@ -46,6 +47,8 @@ const {
   agentProfiles,
   currentRoomAgents,
   messages,
+  roomProjection,
+  fetchMessages,
   isLoadingMessages,
   isSendingMessage,
   isAwaitingReply,
@@ -57,6 +60,12 @@ const {
   deleteMessage,
   callButler,
 } = useStronghold()
+
+function participationLabel(agentId: string): string {
+  const state = roomProjection.value?.life?.participants.find((entry) => entry.agentId === agentId)?.state ?? 'available'
+  const labels = { available: '有空', listening: '旁听中', conversing: '交谈中', occupied: '专注中', resting: '休息中' }
+  return __t('ui.stronghold', labels[state])
+}
 
 async function exportCurrentHistory(_options: HistoryExportOptions): Promise<void> {
   if (!currentRoom.value) return
@@ -623,7 +632,7 @@ async function submitButler(): Promise<void> {
                   </div>
                   <div class="sh-roommate-info">
                     <span class="sh-roommate-name">{{ agent.name }}</span>
-                    <span class="sh-roommate-status">{{ __t('ui.navigation', '在本房间') }}</span>
+                    <span class="sh-roommate-status">{{ participationLabel(agent.agentId) }}</span>
                   </div>
                 </div>
               </div>
@@ -632,6 +641,15 @@ async function submitButler(): Promise<void> {
                 <span>{{ __t('ui.navigation', '这个房间还没人哦') }}</span>
               </div>
             </section>
+
+            <StrongholdLifePanel
+              v-if="currentRoom && roomProjection?.life"
+              :key="currentRoom.id"
+              :room-id="currentRoom.id"
+              :life="roomProjection.life"
+              :agents="currentRoomAgents"
+              @refresh="fetchMessages(currentRoom.id)"
+            />
 
             <!-- 据点全部居民 -->
             <section class="sh-section">
@@ -1207,9 +1225,10 @@ async function submitButler(): Promise<void> {
 
 .sh-main-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 8px 16px;
   padding: 14px 20px 12px;
   border-bottom: 1px solid var(--ui-border-subtle);
   background:
@@ -1224,6 +1243,7 @@ async function submitButler(): Promise<void> {
 
 .sh-main-room {
   display: flex;
+  flex: 1 1 180px;
   align-items: center;
   gap: 12px;
   min-width: 0;
@@ -1260,6 +1280,9 @@ async function submitButler(): Promise<void> {
   letter-spacing: 0.02em;
   color: var(--ui-text-primary);
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sh-main-fac-badge {
@@ -1284,12 +1307,14 @@ async function submitButler(): Promise<void> {
   max-width: 480px;
 }
 
-/* 右侧: 环境 chips + 成员堆叠 */
+/* 右侧: 环境 chips + 成员堆叠。窄窗口时整组换到房间名下方，不再越出中栏压住右侧「成员态势」。 */
 .sh-main-aside {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
-  flex-shrink: 0;
+  gap: 8px 14px;
+  min-width: 0;
+  margin-left: auto;
 }
 
 .sh-env-chips {
@@ -1380,7 +1405,7 @@ async function submitButler(): Promise<void> {
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 24px;
+  border-radius: var(--ui-radius-xl);
   background: linear-gradient(135deg, var(--ui-accent-purple-soft), var(--ui-accent-primary-soft));
   margin-bottom: 20px;
   color: var(--ui-accent-purple);
@@ -1388,7 +1413,7 @@ async function submitButler(): Promise<void> {
 
 .sh-empty-title {
   margin: 0;
-  font-family: var(--ui-font-pixel), 'Zpix', monospace;
+  font-family: var(--ui-font-pixel);
   font-size: 16px;
   font-weight: 900;
   color: var(--ui-text-secondary);
@@ -1425,6 +1450,7 @@ async function submitButler(): Promise<void> {
 
 .sh-right-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -1439,6 +1465,7 @@ async function submitButler(): Promise<void> {
 }
 
 .sh-right-title {
+  white-space: nowrap;
   font-size: 12px;
   font-weight: 700;
   color: var(--ui-text-primary);

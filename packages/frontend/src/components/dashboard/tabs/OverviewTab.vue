@@ -3,6 +3,7 @@ import PackageSlot from '../../integrations/PackageSlot.vue'
 import { getDisplayLocale } from '../../../i18n/index'
 
 import { t as __t } from '../../../i18n/index'
+import { threadDisplayName } from '../../../utils/threadPresentation'
 
 /**
  * OverviewTab — 总览 Tab (像素风)
@@ -13,12 +14,13 @@ import { t as __t } from '../../../i18n/index'
  * 3. 全局互斥的智能陪伴与自主行动设置
  * 4. 最近对话时间线
  */
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, onActivated, onMounted, onUnmounted, watch } from 'vue'
 import WeatherCard from '../../weather/WeatherCard.vue'
 import TokenUsageCard from '../../usage/TokenUsageCard.vue'
 import AchievementsCard from '../../achievements/AchievementsCard.vue'
 import { useDashboardContext } from '../../../composables/dashboard'
 import { PixelIcon, PCard } from '../../pixel'
+import MotionSkeleton from '../../motion/MotionSkeleton.vue'
 import { systemApi } from '../../../api/modules/systemApi'
 import { memoryApi } from '../../../api/modules/memoryApi'
 import { schedulerApi } from '../../../api/modules/schedulerApi'
@@ -35,6 +37,8 @@ const agentStore = useAgentStore()
 const petStateStore = usePetStateStore()
 
 const isLoading = ref(true)
+const hasLoadedOnce = ref(false)
+let lastLoadedAt = 0
 
 // ══════ 统计数据 ══════
 const stats = ref({
@@ -140,10 +144,10 @@ const recentChats = ref<
   Array<{
     id: string
     summary: string
+    threadKind: 'main' | 'side'
     agent: string
     time: string
     messageCount: number
-    pairCount: number
   }>
 >([])
 
@@ -159,7 +163,7 @@ const systemHealth = ref({
 
 // ══════ 加载 ══════
 async function loadOverview() {
-  isLoading.value = true
+  if (!hasLoadedOnce.value) isLoading.value = true
   try {
     const [sysRes, memRes, taskRes, sessRes] = await Promise.allSettled([
       systemApi.info(),
@@ -167,7 +171,9 @@ async function loadOverview() {
       schedulerApi.reminders(),
       threadsApi.list({ pageSize: 5 }),
     ])
-    await agentStore.fetchAgents()
+    if (!agentStore.agents.length) {
+      await agentStore.fetchAgents()
+    }
     ctx.activeAgentId.value = agentStore.activeAgentId
 
     // 系统信息
@@ -198,7 +204,8 @@ async function loadOverview() {
       stats.value.totalChats = threadItems.reduce((sum, t) => sum + (t.messageCount ?? 0), 0)
       recentChats.value = threadItems.map((thread) => ({
         id: thread.id,
-        summary: thread.title || '未命名会话',
+        summary: thread.title,
+        threadKind: thread.threadKind,
         agent: thread.agentId || 'Pero',
         time: new Date(thread.lastMessageAt || thread.updatedAt || thread.createdAt).toLocaleString(
           getDisplayLocale(),
@@ -210,12 +217,13 @@ async function loadOverview() {
           },
         ),
         messageCount: thread.messageCount ?? 0,
-        pairCount: thread.pairCount ?? 0,
       }))
     }
 
     // 加载当前角色状态
     await loadPetState()
+    hasLoadedOnce.value = true
+    lastLoadedAt = Date.now()
   } catch (err) {
     logger.error('OverviewTab', __t('logs.frontend.settings', '加载总览数据失败'), err)
   } finally {
@@ -233,6 +241,11 @@ onMounted(() => {
   void loadOverview()
   document.addEventListener('pointerdown', onAgentOutside)
 })
+onActivated(() => {
+  if (hasLoadedOnce.value && Date.now() - lastLoadedAt > 15_000) {
+    void loadOverview()
+  }
+})
 onUnmounted(() => document.removeEventListener('pointerdown', onAgentOutside))
 </script>
 
@@ -240,13 +253,12 @@ onUnmounted(() => document.removeEventListener('pointerdown', onAgentOutside))
   <div class="overview-tab p-6 space-y-6 overflow-y-auto h-full custom-scrollbar">
     <PackageSlot region="dashboard.overview" />
     <!-- 加载中 -->
-    <div
-      v-if="isLoading"
-      class="flex flex-col items-center justify-center gap-3 h-72 text-slate-400 font-bold"
-    >
-      <PixelIcon name="refresh" size="lg" animation="spin" />
-      <span class="font-pixel text-sm">{{ __t('ui.settings', '加载中...') }}</span>
-    </div>
+    <MotionSkeleton
+      v-if="isLoading && !hasLoadedOnce"
+      variant="card"
+      :rows="4"
+      :label="__t('ui.settings', '加载中...')"
+    />
 
     <template v-else>
       <div class="overview-utilities">
@@ -321,33 +333,39 @@ onUnmounted(() => document.removeEventListener('pointerdown', onAgentOutside))
                   :class="{ 'is-open': showAgentDropdown }"
                 />
               </button>
-              <div v-if="showAgentDropdown" id="overview-agent-options" class="overview-agent-menu">
-                <div class="overview-agent-menu-label">{{ __t('ui.settings', '切换角色') }}</div>
-                <button
-                  v-for="agent in agents"
-                  :key="agent.id"
-                  type="button"
-                  class="overview-agent-option"
-                  :aria-pressed="agent.id === activeAgent?.id"
-                  :disabled="isSwitchingAgent || agent.id === activeAgent?.id || !agent.isEnabled"
-                  @click="selectAgent(agent.id)"
+              <Transition name="motion-pop">
+                <div
+                  v-if="showAgentDropdown"
+                  id="overview-agent-options"
+                  class="overview-agent-menu"
                 >
-                  <span class="overview-agent-avatar">
-                    <img
-                      v-if="agent.avatarUrl"
-                      :src="`${getApiBaseUrl()}${agent.avatarUrl}`"
-                      alt=""
-                    />
-                    <PixelIcon v-else name="paw" size="xs" />
-                  </span>
-                  <span class="overview-agent-name">{{ agent.name }}</span>
-                  <span
-                    v-if="agent.id === activeAgent?.id"
-                    class="overview-agent-selected"
-                    aria-hidden="true"
-                  ></span>
-                </button>
-              </div>
+                  <div class="overview-agent-menu-label">{{ __t('ui.settings', '切换角色') }}</div>
+                  <button
+                    v-for="agent in agents"
+                    :key="agent.id"
+                    type="button"
+                    class="overview-agent-option"
+                    :aria-pressed="agent.id === activeAgent?.id"
+                    :disabled="isSwitchingAgent || agent.id === activeAgent?.id || !agent.isEnabled"
+                    @click="selectAgent(agent.id)"
+                  >
+                    <span class="overview-agent-avatar">
+                      <img
+                        v-if="agent.avatarUrl"
+                        :src="`${getApiBaseUrl()}${agent.avatarUrl}`"
+                        alt=""
+                      />
+                      <PixelIcon v-else name="paw" size="xs" />
+                    </span>
+                    <span class="overview-agent-name">{{ agent.name }}</span>
+                    <span
+                      v-if="agent.id === activeAgent?.id"
+                      class="overview-agent-selected"
+                      aria-hidden="true"
+                    ></span>
+                  </button>
+                </div>
+              </Transition>
             </div>
           </header>
           <dl class="overview-state-grid">
@@ -374,7 +392,7 @@ onUnmounted(() => document.removeEventListener('pointerdown', onAgentOutside))
         <!-- 最近对话 -->
         <PCard pixel>
           <h3
-            class="flex items-center gap-2 text-xs font-bold text-slate-400 uppercase tracking-wider mb-4 font-pixel"
+            class="flex items-center gap-2 text-xs font-bold text-[var(--ui-text-tertiary)] uppercase tracking-wider mb-4 font-pixel"
           >
             <PixelIcon name="chat" size="xs" />
             {{ __t('ui.settings', '最近对话') }}
@@ -383,16 +401,16 @@ onUnmounted(() => document.removeEventListener('pointerdown', onAgentOutside))
             <div
               v-for="chat in recentChats"
               :key="chat.id"
-              class="flex items-start gap-3 py-2.5 border-b border-slate-100 last:border-b-0"
+              class="flex items-start gap-3 py-2.5 border-b border-[var(--ui-border-subtle)] last:border-b-0"
             >
-              <div class="w-1.5 h-1.5 bg-sky-400 mt-1.5 flex-shrink-0" />
+              <div class="w-1.5 h-1.5 bg-[var(--ui-accent-sky)] mt-1.5 flex-shrink-0" />
               <div class="min-w-0">
-                <span class="text-sm font-bold text-slate-700 block truncate">
-                  {{ chat.summary }}
+                <span class="text-sm font-bold text-[var(--ui-text-primary)] block truncate">
+                  {{ threadDisplayName({ threadKind: chat.threadKind, title: chat.summary }) }}
                 </span>
-                <div class="flex gap-2.5 mt-0.5 text-[10px] text-slate-400 font-bold font-pixel">
+                <div class="flex gap-2.5 mt-0.5 text-[10px] text-[var(--ui-text-tertiary)] font-bold font-pixel">
                   <span>{{ chat.agent }}</span>
-                  <span>{{ chat.pairCount }} {{ __t('ui.settings', '轮') }}</span>
+                  <span>{{ chat.messageCount }} {{ __t('ui.settings', '条消息') }}</span>
                   <span>{{ chat.messageCount }} {{ __t('ui.settings', '条') }}</span>
                   <span>{{ chat.time }}</span>
                 </div>
@@ -404,7 +422,7 @@ onUnmounted(() => document.removeEventListener('pointerdown', onAgentOutside))
         <!-- 系统健康 -->
         <PCard pixel>
           <h3
-            class="flex items-center gap-2 text-xs font-bold text-slate-400 uppercase tracking-wider mb-4 font-pixel"
+            class="flex items-center gap-2 text-xs font-bold text-[var(--ui-text-tertiary)] uppercase tracking-wider mb-4 font-pixel"
           >
             <PixelIcon name="desktop" size="xs" />
             {{ __t('ui.settings', '系统健康') }}
@@ -412,28 +430,28 @@ onUnmounted(() => document.removeEventListener('pointerdown', onAgentOutside))
           <div class="flex flex-col gap-2.5">
             <!-- CPU -->
             <div class="flex items-center gap-2">
-              <span class="text-[10px] font-bold text-slate-400 min-w-8 font-pixel">CPU</span>
-              <div class="flex-1 h-1.5 bg-slate-100">
+              <span class="text-[10px] font-bold text-[var(--ui-text-tertiary)] min-w-8 font-pixel">CPU</span>
+              <div class="flex-1 h-1.5 bg-[var(--ui-bg-hover)]">
                 <div
                   class="h-full transition-all duration-500"
                   :class="
                     systemHealth.cpu > 80
-                      ? 'bg-rose-400'
+                      ? 'bg-[var(--ui-danger)]'
                       : systemHealth.cpu > 50
-                        ? 'bg-amber-400'
-                        : 'bg-emerald-400'
+                        ? 'bg-[var(--ui-warning)]'
+                        : 'bg-[var(--ui-success)]'
                   "
                   :style="{ width: systemHealth.cpu + '%' }"
                 />
               </div>
-              <span class="text-[10px] font-bold text-slate-500 min-w-12 text-right font-pixel">
+              <span class="text-[10px] font-bold text-[var(--ui-text-secondary)] min-w-12 text-right font-pixel">
                 {{ systemHealth.cpu }}%
               </span>
             </div>
             <!-- 内存 -->
             <div class="flex items-center gap-2">
-              <span class="text-[10px] font-bold text-slate-400 min-w-8 font-pixel">MEM</span>
-              <div class="flex-1 h-1.5 bg-slate-100">
+              <span class="text-[10px] font-bold text-[var(--ui-text-tertiary)] min-w-8 font-pixel">MEM</span>
+              <div class="flex-1 h-1.5 bg-[var(--ui-bg-hover)]">
                 <div
                   class="h-full bg-pink-face transition-all duration-500"
                   :style="{
@@ -444,28 +462,28 @@ onUnmounted(() => document.removeEventListener('pointerdown', onAgentOutside))
                   }"
                 />
               </div>
-              <span class="text-[10px] font-bold text-slate-500 min-w-12 text-right font-pixel">
+              <span class="text-[10px] font-bold text-[var(--ui-text-secondary)] min-w-12 text-right font-pixel">
                 {{ systemHealth.memoryUsed }}MB
               </span>
             </div>
             <!-- SQLite -->
             <div class="flex items-center gap-2">
-              <span class="text-[10px] font-bold text-slate-400 min-w-8 font-pixel">SQL</span>
-              <span class="text-[10px] font-bold text-slate-500 ml-auto font-pixel">
+              <span class="text-[10px] font-bold text-[var(--ui-text-tertiary)] min-w-8 font-pixel">SQL</span>
+              <span class="text-[10px] font-bold text-[var(--ui-text-secondary)] ml-auto font-pixel">
                 {{ systemHealth.sqliteSize }} MB
               </span>
             </div>
             <!-- TriviumDB -->
             <div class="flex items-center gap-2">
-              <span class="text-[10px] font-bold text-slate-400 min-w-8 font-pixel">TDB</span>
-              <span class="text-[10px] font-bold text-slate-500 ml-auto font-pixel">
+              <span class="text-[10px] font-bold text-[var(--ui-text-tertiary)] min-w-8 font-pixel">TDB</span>
+              <span class="text-[10px] font-bold text-[var(--ui-text-secondary)] ml-auto font-pixel">
                 {{ systemHealth.triviumSize }} MB
               </span>
             </div>
             <!-- 向量 -->
             <div class="flex items-center gap-2">
-              <span class="text-[10px] font-bold text-slate-400 min-w-8 font-pixel">VEC</span>
-              <span class="text-[10px] font-bold text-slate-500 ml-auto font-pixel">
+              <span class="text-[10px] font-bold text-[var(--ui-text-tertiary)] min-w-8 font-pixel">VEC</span>
+              <span class="text-[10px] font-bold text-[var(--ui-text-secondary)] ml-auto font-pixel">
                 {{ systemHealth.vectorCount }} {{ __t('ui.settings', '条') }}
               </span>
             </div>

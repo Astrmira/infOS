@@ -1,44 +1,23 @@
+import { createDrizzleConnection, closeDrizzleConnection } from '@infos/backend/database'
 import Database from 'better-sqlite3'
-import { drizzle } from 'drizzle-orm/better-sqlite3'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { KernelExecutionDescriptor, KernelExecutionId, KernelProcessId } from '@infos/shared'
-import { kernelOutboxEvents, threadMessages, threads } from '@infos/backend/database/schema'
+import { kernelOutboxEvents } from '@infos/backend/database/schema'
 import {
   ExecutionRuntime,
   KernelOutboxDispatcher,
   KernelOutboxRepository,
+  KernelScheduler,
 } from '@infos/backend/kernel'
 import { ThreadRepository } from '@infos/backend/repositories/thread.repo'
 
+let connection: ReturnType<typeof createDrizzleConnection> | undefined
 let sqlite: Database.Database | undefined
 
 function createDb() {
-  sqlite = new Database(':memory:')
-  sqlite.exec(`
-    CREATE TABLE threads (
-      id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, channel TEXT NOT NULL,
-      title TEXT DEFAULT '', message_count INTEGER DEFAULT 0, pair_count INTEGER DEFAULT 0,
-      status TEXT DEFAULT 'active', disabled_tools_json TEXT DEFAULT '[]',
-      auto_execute_tools INTEGER DEFAULT false NOT NULL, execution_mode TEXT DEFAULT 'manual' NOT NULL, purpose TEXT DEFAULT 'conversation'
-    );
-    CREATE TABLE thread_messages (
-      id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, role TEXT NOT NULL,
-      content TEXT NOT NULL, raw_content TEXT, pair_id TEXT, sender_id TEXT, agent_id TEXT,
-      revision INTEGER DEFAULT 1, status TEXT DEFAULT 'active', metadata_json TEXT DEFAULT '{}',
-      scorer_status TEXT DEFAULT 'pending', timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
-      deleted_at TEXT, deleted_by TEXT
-    );
-    CREATE TABLE kernel_outbox_events (
-      event_id TEXT PRIMARY KEY, event_type TEXT NOT NULL, durability TEXT NOT NULL,
-      principal_id TEXT NOT NULL, process_id TEXT, execution_id TEXT, correlation_id TEXT,
-      causation_id TEXT, object_type TEXT, object_id TEXT, object_generation INTEGER,
-      payload_json TEXT NOT NULL, occurred_at TEXT NOT NULL, status TEXT DEFAULT 'pending',
-      attempts INTEGER DEFAULT 0, last_error TEXT, next_attempt_at TEXT,
-      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-      published_at TEXT
-    );
-  `)
-  return drizzle(sqlite, { schema: { threads, threadMessages, kernelOutboxEvents } }) as never
+  connection = createDrizzleConnection(':memory:')
+  sqlite = connection.$client
+  return connection
 }
 
 function execution(): KernelExecutionDescriptor {
@@ -55,11 +34,32 @@ function execution(): KernelExecutionDescriptor {
 }
 
 afterEach(() => {
-  sqlite?.close()
+  if (connection) closeDrizzleConnection(connection)
+  connection = undefined
   sqlite = undefined
 })
 
 describe('消息事务 Outbox', () => {
+  it('运行时摘要淘汰和调度器重建后可读取持久终态，查询结果可独立修改', async () => {
+    const outbox = new KernelOutboxRepository(createDb())
+    const runtime = new ExecutionRuntime(outbox)
+    const scheduler = new KernelScheduler(runtime, {
+      maxQueued: 8, maxRunning: 1, classConcurrency: {}, agingIntervalMs: 100, maxCompleted: 1,
+    })
+    const first = await scheduler.submitAndWait({ principalId: 'pero', class: 'interactive', run: async (context) => {
+      context.consume({ llmCalls: 1, inputTokens: 30, outputTokens: 10 })
+    } })
+    await scheduler.submitAndWait({ principalId: 'nana', class: 'interactive', run: async () => undefined })
+    const restored = scheduler.get(first.descriptor.executionId)!
+    expect(restored).toEqual(first)
+    restored.usage.inputTokens = 999
+    const restarted = new KernelScheduler(new ExecutionRuntime(outbox))
+    expect(restarted.get(first.descriptor.executionId)).toMatchObject({
+      state: 'completed', usage: { llmCalls: 1, inputTokens: 30, outputTokens: 10 },
+    })
+    expect(restarted.get('missing-execution' as KernelExecutionId)).toBeNull()
+  })
+
   it('Execution状态、WaitReason、Usage与timed_out终态应持久化为Durable Event', async () => {
     const db = createDb()
     const outbox = new KernelOutboxRepository(db)
@@ -147,9 +147,7 @@ describe('消息事务 Outbox', () => {
       principalId: 'nana',
       payload: {},
     })
-    await (db as unknown as ReturnType<typeof drizzle>)
-      .insert(kernelOutboxEvents)
-      .values(outbox.toRow(fixed))
+    await db.insert(kernelOutboxEvents).values(outbox.toRow(fixed))
     createEvent.mockReturnValue(fixed)
 
     await expect(

@@ -1,4 +1,9 @@
 {
+  "请上传文件原件": "Send the original file as binary data.",
+  "单个文件不能超过 100 MiB": "Each file must be 100 MiB or smaller.",
+  "文件名或工作区目录无效": "Invalid filename or workspace folder.",
+  "已有同名文件或文件夹：{0}": "A file or folder named {0} already exists.",
+  "文件传输不完整，请重新上传": "The transfer was incomplete. Please upload the file again.",
   "无权访问此文件": "Access to this file is denied",
   "文件不存在或已移动": "The file does not exist or has been moved",
   "文件正忙，请稍后重试": "The file is busy; please try again later",
@@ -9,5 +14,6 @@
   "查找范围较大，请使用完整工作区路径": "The search area is too large; use a full workspace path",
   "任务资源引用无效": "Invalid task resource reference",
   "资源会话与角色不匹配": "The resource conversation does not belong to this character",
-  "请在本机桌面客户端打开文件，远程文件可预览或下载": "Open files in the local desktop client; remote files can be previewed or downloaded"
+  "请在本机桌面客户端打开文件，远程文件可预览或下载": "Open files in the local desktop client; remote files can be previewed or downloaded",
+  "找不到文件：{0}。已在当前工作区（含子目录）中查找，文件可能已被删除、改名或不在工作区内": "File not found: {0}. Searched the current workspace (including subfolders); the file may have been deleted, renamed or be outside the workspace"
 }

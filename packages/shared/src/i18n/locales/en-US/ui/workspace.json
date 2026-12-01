@@ -1,4 +1,10 @@
 {
+  "上传到根目录": "Upload to root",
+  "上传到此文件夹": "Upload to this folder",
+  "已上传 {0}": "Uploaded {0}",
+  "上传失败，请重试": "Upload failed. Please try again.",
+  "操作：{0}": "Actions for {0}",
+  "单个文件不能超过 100 MiB": "Each file must be 100 MiB or smaller.",
   "全屏浏览": "View fullscreen",
   "无法进入全屏，请重试": "Unable to enter fullscreen. Please try again.",
   "阅读布局": "Reading layout",

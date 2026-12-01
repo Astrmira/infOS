@@ -11,8 +11,9 @@ import { copyClientText } from '../../lib/clientPlatform'
 import { inject, onActivated, onDeactivated, onBeforeUnmount, shallowRef, ref, watch } from 'vue'
 import EmbeddedWebPreview from './EmbeddedWebPreview.vue'
 import StreamText from './StreamText.vue'
+import { chatTextLayout as vChatTextLayout } from '../../compositor/chatTextLayout'
 import { segmentChatContent } from '../../lib/embeddedWebPreview'
-import { queueTextRender } from '../../compositor/renderQueue'
+import { onChatMathReady, renderChatRichTextResult } from '../../lib/chatRichRenderer'
 import {
   matchesRichTextSnapshot,
   readRichTextSnapshot,
@@ -24,6 +25,7 @@ import { useNotificationStore } from '../../stores/useNotificationStore'
 import ResourceReferenceCard from '../resources/ResourceReferenceCard.vue'
 import { splitResourceCards } from '../../lib/resourceLinks'
 import { openResource, openResourceLink } from '../../composables/resources/useResources'
+import { isMissingReference, markMissingReference } from '../../lib/missingResourceReference'
 
 const props = withDefaults(
   defineProps<{
@@ -33,6 +35,7 @@ const props = withDefaults(
     cache?: boolean
     stable?: boolean
     webPreview?: boolean
+    measureLayout?: boolean
     agentId?: string
     threadId?: string
   }>(),
@@ -41,103 +44,156 @@ const props = withDefaults(
     cache: true,
     stable: true,
     webPreview: true,
+    measureLayout: false,
     agentId: undefined,
     threadId: undefined,
   },
 )
 const notify = useNotificationStore()
 const mainVisible = inject('infos:main-surface-visible', shallowRef(true))
-const segments = shallowRef<readonly RichTextSegment[]>([
-  { type: 'rich-text', source: props.content },
-])
+const segments = shallowRef<readonly RichTextSegment[]>([])
 let residentSnapshot: RichTextSnapshot | undefined
-let cancelRender: (() => void) | undefined
-let generation = 0
+let tailFrame = 0
+let tailInitialized = false
 let disposed = false
+let mathPending = false
+let stopMathReady: (() => void) | undefined
 const pageActive = ref(true)
-// 按需加载解析器，避免首次切屏必须同步初始化公式和全部高亮语言。
-let rendererPromise: Promise<typeof import('../../lib/chatRichRenderer')> | undefined
+
+function cancelTailFrame(): void {
+  if (tailFrame) {
+    cancelAnimationFrame(tailFrame)
+    tailFrame = 0
+  }
+}
+
+function buildRichSegments(
+  content: string,
+  stable: boolean,
+  webPreview: boolean,
+  useCache: boolean,
+): { segments: readonly RichTextSegment[]; mathReady: boolean } {
+  let mathReady = true
+  const rawSegments =
+    webPreview && stable
+      ? segmentChatContent(content)
+      : [{ type: 'rich-text' as const, source: content }]
+  const nextSegments = rawSegments
+    .flatMap<{
+      type: 'rich-text' | 'web-preview' | 'resource-reference'
+      source: string
+      label?: string
+    }>((segment) =>
+      segment.type === 'rich-text' && stable ? splitResourceCards(segment.source) : [segment],
+    )
+    .map((segment) => {
+      if (segment.type !== 'rich-text') return { ...segment, html: '' }
+      const result = renderChatRichTextResult(segment.source, {
+        cache: useCache && stable,
+      })
+      mathReady &&= result.mathReady
+      return { ...segment, html: result.html }
+    })
+  return { segments: nextSegments, mathReady }
+}
+
+function ensureMathSubscription(): void {
+  if (disposed || stopMathReady) return
+  stopMathReady = onChatMathReady(() => {
+    if (!disposed && mathPending) updateSegments()
+  })
+}
+
+function renderStreamingTailNow(): void {
+  try {
+    const { segments: nextSegments, mathReady } = buildRichSegments(
+      props.content,
+      false,
+      false,
+      false,
+    )
+    mathPending = !mathReady
+    if (mathPending) ensureMathSubscription()
+    segments.value = nextSegments
+  } catch {
+    segments.value = [{ type: 'rich-text', source: props.content }]
+  }
+}
+
+/**
+ * 首帧同步渲染富文本 HTML，彻底消除 StreamText -> v-html 的版式与行高抽搐；
+ * 流式尾部按动画帧（16ms）节流合并更新，且在段落稳定时不发生样式跳变。
+ */
 function updateSegments(): void {
-  const current = ++generation
-  cancelRender?.()
-  if (!pageActive.value || !props.active || !mainVisible.value) return
+  if (disposed) return
   if (!props.stable) {
     residentSnapshot = undefined
-    segments.value = [{ type: 'rich-text', source: props.content }]
+    if (!pageActive.value || !mainVisible.value) {
+      if (!segments.value.length) renderStreamingTailNow()
+      return
+    }
+    if (!tailInitialized || !segments.value.length) {
+      tailInitialized = true
+      cancelTailFrame()
+      renderStreamingTailNow()
+      return
+    }
+    if (tailFrame) return
+    tailFrame = requestAnimationFrame(() => {
+      tailFrame = 0
+      if (!disposed && !props.stable) renderStreamingTailNow()
+    })
     return
   }
+
+  cancelTailFrame()
+  tailInitialized = false
   const input = { content: props.content, webPreview: props.webPreview, locale: appLocale.value }
   if (matchesRichTextSnapshot(residentSnapshot, input)) return
   const cached = props.cache ? readRichTextSnapshot(input) : undefined
   if (cached) {
+    mathPending = false
     residentSnapshot = cached
     segments.value = cached.segments
     return
   }
-  rendererPromise ??= import('../../lib/chatRichRenderer')
-  void rendererPromise
-    .then(({ renderChatRichText }) => {
-      if (disposed || current !== generation) return
-      cancelRender = queueTextRender(() => {
-        if (disposed || current !== generation) return
-        try {
-          segments.value =
-            // 流式尾部先显示源码；内容稳定后才创建 iframe，避免每个增量都取消并重启导航。
-            (
-              props.webPreview && props.stable
-                ? segmentChatContent(props.content)
-                : [{ type: 'rich-text' as const, source: props.content }]
-            )
-              .flatMap<{
-                type: 'rich-text' | 'web-preview' | 'resource-reference'
-                source: string
-                label?: string
-              }>((segment) =>
-                segment.type === 'rich-text' ? splitResourceCards(segment.source) : [segment],
-              )
-              .map((segment) => ({
-                ...segment,
-                html:
-                  segment.type === 'rich-text'
-                    ? renderChatRichText(segment.source, { cache: props.cache && props.stable })
-                    : '',
-              }))
-          residentSnapshot = { ...input, segments: segments.value }
-          if (props.cache) writeRichTextSnapshot(residentSnapshot)
-        } catch {
-          segments.value = [{ type: 'rich-text', source: props.content }]
-        }
-      })
-    })
-    .catch(() => {
-      if (!disposed && current === generation)
-        segments.value = [{ type: 'rich-text', source: props.content }]
-      rendererPromise = undefined
-    })
+  try {
+    const { segments: nextSegments, mathReady } = buildRichSegments(
+      props.content,
+      true,
+      props.webPreview,
+      props.cache,
+    )
+    segments.value = nextSegments
+    mathPending = !mathReady
+    if (mathPending) ensureMathSubscription()
+    // 降级结果不能进入组件驻留或共享快照，否则依赖恢复后仍会命中源码。
+    residentSnapshot = mathReady ? { ...input, segments: nextSegments } : undefined
+    if (props.cache && residentSnapshot) writeRichTextSnapshot(residentSnapshot)
+  } catch {
+    segments.value = [{ type: 'rich-text', source: props.content }]
+  }
 }
+
 watch(
-  () => [
-    props.content,
-    props.stable,
-    props.active,
-    props.cache,
-    props.webPreview,
-    appLocale.value,
-    mainVisible.value,
-    pageActive.value,
-  ],
+  () => [props.content, props.stable, props.cache, props.webPreview, appLocale.value] as const,
   updateSegments,
   { immediate: true },
 )
+watch(
+  () => [mainVisible.value, pageActive.value] as const,
+  ([visible, active]) => {
+    if (visible && active && (!props.stable || mathPending)) updateSegments()
+  },
+)
 onBeforeUnmount(() => {
   disposed = true
-  generation++
-  cancelRender?.()
+  stopMathReady?.()
+  cancelTailFrame()
 })
 onDeactivated(() => {
   pageActive.value = false
-  generation++
-  cancelRender?.()
+  cancelTailFrame()
 })
 onActivated(() => {
   pageActive.value = true
@@ -147,27 +203,30 @@ async function handleClick(event: MouseEvent) {
   const link = (event.target as HTMLElement).closest<HTMLElement>('[data-resource-source]')
   if (link) {
     event.preventDefault()
+    const source = link.dataset.resourceSource || ''
     if (!props.agentId || !props.threadId) {
-      const source = (link.dataset.resourceSource || '').replace(/^resource:/i, '')
-      if (/^https?:\/\//i.test(source))
+      const plain = source.replace(/^resource:/i, '')
+      if (/^https?:\/\//i.test(plain))
         openResource({
           kind: 'web',
           name: '网页',
           mimeType: 'text/html',
           sizeBytes: 0,
-          origin: { type: 'url', value: source },
+          origin: { type: 'url', value: plain },
         })
       else notify.toast(__t('ui.chat', '请从所属会话打开文件'), { type: 'warning' })
       return
     }
     try {
-      await openResourceLink(link.dataset.resourceSource || '', {
+      await openResourceLink(source, {
         agentId: props.agentId,
         threadId: props.threadId,
       })
     } catch (error) {
+      // 确认找不到的引用不再显示为可点链接，提示里写明查找过哪里。
+      if (isMissingReference(error)) markMissingReference(link, (error as Error).message)
       notify.toast(error instanceof Error ? error.message : __t('ui.chat', '无法打开资源'), {
-        type: 'error',
+        type: isMissingReference(error) ? 'warning' : 'error',
       })
     }
     return
@@ -208,6 +267,7 @@ async function handleClick(event: MouseEvent) {
     <!-- eslint-disable-next-line vue/no-v-html -->
     <div
       v-else
+      v-chat-text-layout="{ enabled: measureLayout && stable, html: segment.html, locale: appLocale }"
       :class="['chat-rich-text', { 'chat-rich-text--compact': compact }]"
       @click="handleClick"
       v-html="segment.html"
@@ -239,6 +299,16 @@ async function handleClick(event: MouseEvent) {
 }
 .chat-resource-chip:hover {
   background: color-mix(in srgb, var(--ui-accent-purple) 14%, transparent);
+}
+.chat-resource-chip--missing {
+  color: var(--ui-text-tertiary);
+  border-bottom-style: dashed;
+  background: transparent;
+  box-shadow: none;
+  cursor: help;
+}
+.chat-resource-chip--missing:hover {
+  background: transparent;
 }
 :root,
 [data-theme='light'] {
