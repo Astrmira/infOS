@@ -601,6 +601,7 @@ export const threadMessages = sqliteTable(
   },
   (table) => [
     index('idx_thread_messages_thread_id').on(table.threadId),
+    index('idx_thread_messages_thread_time').on(table.threadId, table.timestamp),
     index('idx_thread_messages_pair_id').on(table.pairId),
     uniqueIndex('idx_thread_message_publication').on(table.publicationId),
     index('idx_thread_message_execution').on(table.executionId),

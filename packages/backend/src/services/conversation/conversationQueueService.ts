@@ -19,7 +19,6 @@ export interface QueuedTurnOutcome {
 /** 服务端独立驱动队列，客户端只提交和观察；浏览器断线不会改变派发权。 */
 export class ConversationQueueService {
   private running = new Map<string, symbol>()
-  private historyChanging = new Set<string>()
   private live = new Map<string, ConversationSurfaceSession>()
   private timer?: ReturnType<typeof setInterval>
   private runner?: (
@@ -79,17 +78,11 @@ export class ConversationQueueService {
 
   /** 历史修改期间禁止其他客户端重新派发旧分支消息。 */
   beginHistoryChange(threadId: string): () => void {
-    this.assertQueueMutable(threadId)
-    this.repo.pause(threadId, true)
-    this.historyChanging.add(threadId)
-    this.onQueueChange?.(threadId)
-    return () => {
-      this.historyChanging.delete(threadId)
-    }
+    return this.repo.beginHistoryChange(threadId)
   }
 
   private assertQueueMutable(threadId: string): void {
-    if (this.historyChanging.has(threadId))
+    if (this.repo.isHistoryChanging(threadId))
       throw new AppError('CONFLICT', { message: '历史正在更新，请稍后操作' })
   }
   assertHistoryStable(threadId: string): void {
@@ -217,7 +210,7 @@ export class ConversationQueueService {
     if (
       !this.timer ||
       !this.runner ||
-      this.historyChanging.has(threadId) ||
+      this.repo.isHistoryChanging(threadId) ||
       this.running.has(threadId) ||
       this.runtime.getTaskInfo(threadId)
     )
@@ -256,7 +249,7 @@ export class ConversationQueueService {
       return
     }
     // 异步查询后重新检查并同步注册，避免多客户端或普通发送插队到同一 Thread。
-    if (this.running.get(threadId) !== owner || this.runtime.getTaskInfo(threadId) || this.historyChanging.has(threadId)) return
+    if (this.running.get(threadId) !== owner || this.runtime.getTaskInfo(threadId)) return
     const entry = this.repo.claim(threadId)
     if (!entry) return
     if (entry.input.expectedGeneration !== undefined && entry.input.expectedGeneration !== thread.generation) {

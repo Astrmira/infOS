@@ -16,6 +16,7 @@ import type {
   ReasoningEffort,
 } from '@infos/shared'
 import { apiClient } from '../client'
+import type { AgentToolDisplay } from './agentApi'
 
 /** Thread 频道类型 */
 export type ThreadChannel = 'desktop' | 'group' | 'social'
@@ -116,7 +117,7 @@ export interface ThreadToolSetting {
   packageId?: string
   label: string
   description: string
-  display?: { label?: string; icon?: string; color?: string; style?: string }
+  display?: AgentToolDisplay
   enabled: boolean
   userEnabled: boolean
   modeAllowed: boolean

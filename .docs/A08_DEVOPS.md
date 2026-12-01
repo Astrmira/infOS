@@ -88,9 +88,9 @@ packages/backend/src/database/
 - **向前兼容**：新增列给默认值，不删除现有列（可标记 deprecated）
 - **不可逆操作需确认**：删表、改列类型等操作需要人工审批
 - **迁移目的明确、顺序稳定**：每个迁移聚焦相关结构变化；多迁移按 journal 顺序执行，不改写已发布迁移
-**TriviumDB 首次启动升级**。后端持有实例租约时，先恢复上次中断的文件替换，再应用待恢复的备份或云存档。打开业务数据库前，逐个检查 `agent_<id>/{memory,social}.tdb` 与 `knowledge/{facts,knowledge}.tdb`。TriviumDB 0.9.2 使用 v15，v5–v14 交给独立迁移器，空数据目录和已完成的库只做发现与文件头检查。
+**TriviumDB 首次启动升级**。后端持有实例租约时，先恢复上次中断的文件替换，再应用待恢复的备份或云存档。打开业务数据库前，逐个检查 `agent_<id>/{memory,social}.tdb` 与 `knowledge/{facts,knowledge}.tdb`。0.9.4 可直接打开 0.9.2 的 v15 库，沿用 WAL v7 和索引容器 v1。升级后的首次可写检查点会写入 WAL 基准封条。如需退回 0.9.2，请恢复升级前的完整快照。v5–v14 的库在首次启动时通过独立迁移器转换。
 
-升级按原文件组的 SHA-256 在 `@data/.store-upgrades/0.9.2/<原库相对路径>/<摘要>/` 保存可回退副本与 `backup.json`。迁移器取得来源排他锁，在工作副本恢复旧 WAL，比较两端的节点、向量、正文、图关系、登记文本、关键词和约束。只有验证通过才写入本机切换记录、替换文件并清理旧索引。中途退出后再次启动会接着处理，数据库处于正常可写状态后产生的新记录会保留。源码入口为 `repositories/triviumMigration.ts`、`triviumFiles.ts` 与 `startup.ts`。[上游迁移说明](https://github.com/YoKONCy/TriviumDB/blob/v0.9.2/docs/migration.md)
+迁移按原文件组的 SHA-256 在 `@data/.store-upgrades/<引擎版本>/<原库相对路径>/<摘要>/` 保存可回退副本与 `backup.json`。迁移器取得来源排他锁，在工作副本恢复旧 WAL，比较两端的节点、向量、正文、图关系、登记文本、关键词和约束。验证通过后写入本机切换记录、替换文件并清理旧索引。重启按发起迁移的版本查找候选库，0.9.2 留下的无版本切换记录仍从 0.9.2 目录恢复。源码入口为 `repositories/triviumMigration.ts`、`triviumFiles.ts` 与 `startup.ts`。[上游迁移说明](https://github.com/Astrmira/TriviumDB/blob/v0.9.4/docs/migration.md)
 
 首次升级需要磁盘空间。除原库和回退副本外，迁移器按单库来源大小的六倍、迁移内存预算的八倍以及 64 MiB 固定余量检查工作盘。若空间不足或库被占用，启动日志会给出路径和底层原因。释放空间或关闭占用进程后重新启动即可。需要回退时先停机，另存升级后的完整库，再从同一份 `backup.json` 对应的目录恢复整组旧文件，使用原版本启动。回退副本只存在本机；角色清空、永久删除与索引重建按对应库定向清理。
 

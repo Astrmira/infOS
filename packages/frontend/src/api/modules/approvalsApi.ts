@@ -127,10 +127,20 @@ export const workspaceApi = {
     apiClient.get<WorkspaceFileDescriptor>(
       `/workspace/file?${new URLSearchParams({ ...session, path })}`,
     ),
-  contentUrl: (session: SessionRef, path: string, version: string, download = false) =>
+  contentUrl: (session: SessionRef, path: string, version?: string, download = false) =>
     getApiResourceUrl(
       '/workspace/content',
-      new URLSearchParams({ ...session, path, version, ...(download ? { download: '1' } : {}) }),
+      new URLSearchParams({
+        ...session,
+        path,
+        ...(version ? { version } : {}),
+        ...(download ? { download: '1' } : {}),
+      }),
+    ),
+  upload: (session: SessionRef, directory: string, file: File, signal: AbortSignal) =>
+    apiClient.request<{ path: string; sizeBytes: number }>(
+      '/workspace/upload?' + new URLSearchParams({ ...session, directory, name: file.name }),
+      { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file, signal },
     ),
   fileContent: (session: SessionRef, path: string, version: string, signal?: AbortSignal) =>
     requestApiResource(

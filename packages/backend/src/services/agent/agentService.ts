@@ -279,7 +279,8 @@ export class AgentService {
       thread?.enabledSkills ?? [],
     )?.filter((tool) => isMemoryToolAllowed(tool.name, thread?.threadKind) && (tool.name !== 'conversation' || !!params.conversation) &&
       (tool.name !== 'ask_user' || !params.conversation) &&
-      (tool.name !== 'clear_work_context' || !!params.workContextBase))
+      (tool.name !== 'clear_work_context' || !!params.workContextBase) &&
+      (tool.name !== 'search_chat_history' || (thread?.purpose === 'conversation' && !params.taskId && !params.realmId)))
 
     const replay =
       channel === 'desktop' &&
@@ -501,7 +502,9 @@ export class AgentService {
         input.threadId,
         input.interactionMode,
         thread?.enabledSkills ?? [],
-      )?.filter((tool) => isMemoryToolAllowed(tool.name, thread?.threadKind) && (tool.name !== 'conversation' || continuous) && (tool.name !== 'ask_user' || !continuous)) ?? [],
+      )?.filter((tool) => isMemoryToolAllowed(tool.name, thread?.threadKind) &&
+        (tool.name !== 'conversation' || continuous) && (tool.name !== 'ask_user' || !continuous) &&
+        (tool.name !== 'search_chat_history' || thread?.purpose === 'conversation')) ?? [],
       false,
       messages,
       continuous || input.interactionMode === 'work' || input.interactionMode === 'minimal',

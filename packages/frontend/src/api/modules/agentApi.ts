@@ -56,6 +56,9 @@ export type AgentUpdatePayload = Pick<
 /** 工具显示元数据（后端 manifest display 字段透传，前端 ReAct 轨迹区渲染用） */
 export interface AgentToolDisplay {
   label?: string
+  description?: string
+  labelKey?: string
+  descriptionKey?: string
   icon?: string
   color?: string
   style?: string

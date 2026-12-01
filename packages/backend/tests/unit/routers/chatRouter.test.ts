@@ -2,6 +2,8 @@ import { errorHandler } from '@infos/backend/middleware/errorHandler'
 import { AppError } from '@infos/backend/lib/appError'
 import { describe, expect, it, vi } from 'vitest'
 import { createChatRouter as rawcreateChatRouter } from '@infos/backend/routers/chat.router'
+import { createAgentRouter } from '@infos/backend/routers/agent.router'
+import { integrationDefinitions } from '@infos/backend/services/integrations/integrationDefinitions'
 
 async function readJson(response: Response) {
   return response.json() as Promise<Record<string, unknown>>
@@ -294,6 +296,34 @@ describe('ChatRouter', () => {
     expect(ctx.runtimeDebug.close).toHaveBeenCalledTimes(3)
     expect(ctx.runtimeDebug.close).toHaveBeenLastCalledWith('t1')
   })
+  it('同一后端的角色与会话工具清单分别按请求语言返回联网搜索文案', async () => {
+    const ctx = createCtx()
+    ctx.toolRegistry.getDefinitions.mockReturnValue([integrationDefinitions.search])
+    ctx.capabilityGate.resolve.mockReturnValue({ allowedTools: new Set(['web_search']) })
+    const chat = createChatRouter(ctx as never)
+    const agents = createAgentRouter({ ...ctx, applicationTools: new Map() } as never)
+
+    for (const [language, label, description] of [
+      ['en-US', 'Internet search', 'Search the web and related sources.'],
+      ['zh-TW', '聯網搜索', '搜索網頁和相關來源。'],
+      ['zh-CN', '联网搜索', '搜索网页和相关来源。'],
+    ] as const) {
+      const headers = { 'Accept-Language': language }
+      const [agentResponse, chatResponse] = await Promise.all([
+        agents.request('/tools', { headers }),
+        chat.request('/threads/t1/tools', { headers }),
+      ])
+      const tool = {
+        name: 'web_search',
+        label,
+        description,
+        display: { label, description, labelKey: '联网搜索', descriptionKey: '搜索网页和相关来源。' },
+      }
+      expect(await readJson(agentResponse)).toMatchObject({ code: 'OK', data: [tool] })
+      expect(await readJson(chatResponse)).toMatchObject({ code: 'OK', data: { tools: [tool] } })
+    }
+  })
+
   it('group 会话工具应严格限制为 Channel 白名单，不得回退注册表全量工具', async () => {
     const ctx = createCtx()
     const registryTools = Array.from({ length: 44 }, (_, index) => ({

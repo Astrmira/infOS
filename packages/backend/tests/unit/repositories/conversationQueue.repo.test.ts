@@ -147,6 +147,55 @@ describe('消息队列持久派发与恢复', () => {
     expect(db.select().from(threadMessages).all()).toEqual([])
   })
 
+  it('修改历史只暂停本会话仍待发的消息，最后一条退回草稿后即可继续', () => {
+    repo.enqueue('other', { threadId: 'other', content: '另一个会话' })
+    repo.enqueue('sent', input('已经发送'))
+    repo.claim('t')
+    repo.settle('sent', 'completed')
+    repo.historyChanged('t')
+    expect(repo.snapshot('t')).toMatchObject({ paused: false, reason: undefined })
+
+    repo.enqueue('waiting', input('稍后发送'))
+    repo.historyChanged('t')
+    expect(repo.snapshot('t').paused).toBe(true)
+    expect(repo.claim('t')).toBeUndefined()
+    expect(repo.claim('other')?.id).toBe('other')
+    const waiting = repo.get('waiting')!
+    repo.mutate('t', waiting.id, waiting.revision, { draft: true })
+    expect(repo.snapshot('t')).toMatchObject({
+      paused: false, reason: undefined, items: [], drafts: [{ id: 'waiting' }],
+    })
+  })
+
+  it('恢复旧存档仅解除空队列的历史暂停，有待发项仍需核对，其他暂停原因保留', () => {
+    const oldReason = '会话历史已变更，请核对待发送消息'
+    repo.pause('empty', true, oldReason)
+    repo.pause('failed', true, '执行失败，队列已暂停')
+    repo.enqueue('waiting', input('核对后发送'))
+    repo.pause('t', true, oldReason)
+    repo.recover()
+    expect(repo.snapshot('empty')).toMatchObject({ paused: false, reason: undefined })
+    expect(repo.snapshot('failed')).toMatchObject({ paused: true, reason: '执行失败，队列已暂停' })
+    expect(repo.claim('t')).toBeUndefined()
+    const waiting = repo.get('waiting')!
+    repo.mutate('t', waiting.id, waiting.revision, { cancel: true })
+    expect(repo.snapshot('t')).toMatchObject({ paused: false, items: [] })
+  })
+
+  it('历史写锁阻止在途补话落盘，放弃修改后仍可按原版本接收', () => {
+    const initial = { ...input('整理资料'), expectedGeneration: 1 }
+    repo.enqueue('start', initial, true)
+    repo.claim('t')
+    const execution = 'conversation:t:1:start'
+    const extra = repo.enqueue('extra', { ...initial, content: '先整理今天的' }, true)
+    const release = repo.beginHistoryChange('t')
+    expect(repo.acceptSupplement('t', execution, extra, () => { throw new Error('补话越过历史写锁') })).toBe(false)
+    release()
+    expect(repo.snapshot('t').paused).toBe(false)
+    expect(repo.acceptSupplement('t', execution, extra, () => {})).toBe(true)
+    expect(repo.get('extra')?.state).toBe('completed')
+  })
+
   it('旧回合结束后用户可正常发送原文，不复制旧输入或新建合成续接项', () => {
     repo.enqueue('a', input('上一条消息'))
     repo.claim('t')
@@ -224,7 +273,7 @@ describe('消息队列持久派发与恢复', () => {
     repo.mutate('t', draft.id, draft.revision, { draft: true })
     repo.enqueue('other', { threadId: 'other', content: '另一个会话' })
     repo.historyChanged('t', false, true)
-    repo.pause('t', false)
+    expect(repo.snapshot('t').paused).toBe(false)
     expect(repo.snapshot('t').items).toEqual([])
     expect(repo.snapshot('t').drafts).toEqual([])
     expect(repo.claim('t')).toBeUndefined()

@@ -24,7 +24,7 @@ import { z } from 'zod'
 import { AppError } from '../lib/appError'
 import { disposeExecutionOwner } from '../tools/productivityRuntimeHolder'
 import type { AppContext } from '../container'
-import { resolveToolUserDescription, resolveToolUserLabel } from '../tools/toolUserLabels'
+import { toolListPresentation } from '../tools/toolUserLabels'
 import { isAdvancedTool } from '../tools/advancedTools'
 import { isSystemProtocolTool } from '../tools/systemProtocolTools'
 
@@ -131,12 +131,11 @@ export function createAgentRouter(ctx: AppContext) {
         const application = ctx.applicationTools.get(d.name)
         return {
           name: d.name,
-          description: resolveToolUserDescription(d.name, d.display?.description, d.description),
+          ...toolListPresentation(d, c.req.header('Accept-Language')),
           channels: channelNames.filter((channel) =>
             ctx.toolRegistry.getDefinitions(channel).some((item) => item.name === d.name),
           ),
           locked: isSystemProtocolTool(d.name),
-          display: { ...d.display, label: resolveToolUserLabel(d.name, d.display?.label) },
           ...(application && {
             source: {
               kind: 'application' as const,

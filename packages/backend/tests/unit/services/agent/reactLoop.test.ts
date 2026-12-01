@@ -1358,6 +1358,76 @@ describe('runReActLoop', () => {
       second.result.contentBlocks.find((block) => block.kind === 'native_reasoning')?.blockId,
     ).not.toBe(blocks[0]!.blockId)
   })
+  it.each(['vision', 'relay', 'unavailable'] as const)(
+    '造型草稿检查按 %s 能力交给模型，原图留在执行内',
+    async (mode) => {
+      const output = JSON.stringify({ source: 'fox.ts', columns: 1, frames: [{ view: 'side' }] })
+      const dataUri = 'data:image/png;base64,cHJpdmF0ZS1kcmFmdA=='
+      const summary = '尾巴与后腿分离'
+      const requests: ChatMessage[][] = []
+      const checkpoints: string[] = []
+      const observations: string[] = []
+      const onImageTranscription = vi.fn()
+      const inspect = {
+        index: 0,
+        id: 'draft',
+        function: {
+          name: 'make_avatar_model',
+          arguments: '{"action":"inspect","source":"fox.ts"}',
+        },
+      }
+      const { yields, result } = await collectLoop({
+        llmService: {
+          chatStream: (_config: ModelConfig, messages: ChatMessage[]) => {
+            requests.push(structuredClone(messages))
+            return streamFrom(
+              requests.length === 1
+                ? [{ choices: [{ delta: { toolCalls: [inspect] } }] }]
+                : [{ choices: [{ delta: { content: '收到' }, finishReason: 'stop' }] }],
+            )
+          },
+        } as never,
+        modelConfig: { ...modelConfig, enableVision: mode === 'vision' },
+        messages: [{ role: 'user', content: '检查草稿' }],
+        tools: [{ name: 'make_avatar_model', description: '制作造型', parameters: {} }],
+        toolExecutor: {
+          execute: async () => ({
+            output,
+            durationMs: 1,
+            isError: false,
+            shouldTerminate: false,
+            metadata: {
+              avatarInspection: true,
+              image: { dataUri, sourceRef: 'fox.ts', name: 'side' },
+            },
+          }),
+        },
+        source: 'desktop',
+        transcribeImages:
+          mode === 'relay' ? async () => ({ summary, modelId: 'vision' }) : undefined,
+        onImageTranscription,
+        onToolObserved: async (observation) => {
+          observations.push(JSON.stringify(observation))
+        },
+        onCheckpoint: async (state) => {
+          checkpoints.push(JSON.stringify(state))
+        },
+      })
+      expect(requests).toHaveLength(2)
+      const nextRequest = JSON.stringify(requests[1])
+      if (mode === 'vision') expect(nextRequest).toContain(dataUri)
+      if (mode === 'relay') expect(nextRequest).toContain(summary)
+      expect(result.toolCalls[0]?.isError).toBe(mode === 'unavailable')
+      expect(checkpoints.length).toBeGreaterThan(0)
+      expect(observations.length).toBeGreaterThan(0)
+      expect(
+        JSON.stringify({ checkpoints, observations, yields, calls: result.toolCalls }),
+      ).not.toContain(dataUri)
+      expect(JSON.stringify({ yields, calls: result.toolCalls })).not.toContain(summary)
+      expect(onImageTranscription).not.toHaveBeenCalled()
+    },
+  )
+
   it.each(['vision', 'relay'] as const)(
     '批量读图的 %s 路径交付全部图片且不泄漏二进制',
     async (mode) => {

@@ -23,13 +23,6 @@ const running = computed(() => props.snapshot.items.find((item) => item.state ==
 const order = computed(() =>
   pending.value.filter((item) => item.state === 'queued' && !item.immediate),
 )
-// 队列暂停时（例如回合失败后自动暂停）即使没有待发消息也显示，让用户看得到「已暂停」并能恢复
-const hasWaiting = computed(
-  () =>
-    props.snapshot.paused ||
-    (pending.value.length > 0 &&
-      Boolean(props.snapshot.active || running.value || pending.value.length > 1)),
-)
 const isCompactPaused = computed(
   () => props.snapshot.paused && pending.value.length === 0 && !running.value,
 )
@@ -40,6 +33,12 @@ const notice = computed(() =>
     props.snapshot.reason,
     pending.value.length > 0,
   ),
+)
+const hasWaiting = computed(
+  () =>
+    (props.snapshot.paused && Boolean(notice.value)) ||
+    (pending.value.length > 0 &&
+      Boolean(props.snapshot.active || running.value || pending.value.length > 1)),
 )
 const labels = {
   get queued() {

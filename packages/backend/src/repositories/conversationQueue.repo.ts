@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, sql } from 'drizzle-orm'
+import { and, asc, eq, exists, inArray, notExists, sql } from 'drizzle-orm'
 import type {
   ConversationQueueItem,
   ConversationQueueSnapshot,
@@ -17,10 +17,35 @@ import { t as __t } from '../lib/i18n'
 
 type Row = typeof items.$inferSelect
 const visibleStates = ['queued', 'running']
+const historyReviewReason = '会话历史已变更，请核对待发送消息'
 
 /** 所有改变派发权的操作均同步落盘；HTTP 确认不早于事务提交。 */
 export class ConversationQueueRepository {
+  private readonly historyLocks = new Set<string>()
   constructor(private readonly db: DrizzleDb) {}
+
+  isHistoryChanging(threadId: string): boolean {
+    return this.historyLocks.has(threadId)
+  }
+
+  beginHistoryChange(threadId: string): () => void {
+    if (this.isHistoryChanging(threadId))
+      throw new AppError('CONFLICT', { message: '历史正在更新，请稍后操作' })
+    this.historyLocks.add(threadId)
+    return () => { this.historyLocks.delete(threadId) }
+  }
+
+  private queuedItemsForThread() {
+    return this.db.select({ id: items.id }).from(items)
+      .where(and(eq(items.threadId, threads.threadId), eq(items.state, 'queued')))
+  }
+
+  private clearEmptyHistoryPauses(threadId?: string): void {
+    this.db.update(threads).set({ paused: false, reason: null })
+      .where(and(threadId === undefined ? undefined : eq(threads.threadId, threadId),
+        eq(threads.reason, historyReviewReason), notExists(this.queuedItemsForThread())))
+      .run()
+  }
 
   private dto(row: Row): ConversationQueueItem {
     return {
@@ -211,6 +236,7 @@ export class ConversationQueueRepository {
         })
         .where(eq(items.id, id))
         .run()
+      if (change.cancel || change.draft) this.clearEmptyHistoryPauses(threadId)
     })
   }
 
@@ -263,11 +289,11 @@ export class ConversationQueueRepository {
         .set({
           checkpointJson: null,
           revision: sql`${items.revision} + 1`,
+          immediate: false,
           ...(deleted
             ? {
                 state: 'cancelled',
                 inputJson: JSON.stringify({ threadId, content: '' }),
-                immediate: false,
               }
             : {}),
         })
@@ -281,20 +307,23 @@ export class ConversationQueueRepository {
             and(eq(items.threadId, threadId), inArray(items.state, ['queued', 'running', 'draft'])),
           )
           .run()
-      this.db
-        .insert(threads)
-        .values({ threadId, paused: true, reason: '会话历史已变更，请核对待发送消息' })
-        .onConflictDoUpdate({
-          target: threads.threadId,
-          set: { paused: true, reason: '会话历史已变更，请核对待发送消息' },
-        })
+      if (deleted || discardPending) {
+        this.db.update(threads).set({ paused: false, reason: null })
+          .where(eq(threads.threadId, threadId)).run()
+        return
+      }
+      this.db.update(threads).set({ paused: true, reason: historyReviewReason })
+        .where(and(eq(threads.threadId, threadId), eq(threads.paused, false),
+          exists(this.queuedItemsForThread())))
         .run()
+      this.clearEmptyHistoryPauses(threadId)
     })
   }
 
   /** 只接收队首连续属于本次执行的消息；下一轮、暂停、人工交接都是明确的顺序边界。 */
   supplements(threadId: string, executionId: string, limit = 100): ConversationQueueItem[] {
     const batch: ConversationQueueItem[] = []
+    if (this.isHistoryChanging(threadId)) return batch
     if (this.db.select({ paused: threads.paused }).from(threads).where(eq(threads.threadId, threadId)).get()?.paused)
       return batch
     const rows = this.db.select().from(items).where(and(eq(items.threadId, threadId), eq(items.state, 'queued')))
@@ -325,6 +354,7 @@ export class ConversationQueueRepository {
   }
 
   claim(threadId: string): ConversationQueueItem | undefined {
+    if (this.isHistoryChanging(threadId)) return
     return this.db.transaction(() => {
       const snapshot = this.snapshot(threadId)
       if (snapshot.paused || snapshot.items.some((entry) => entry.state === 'running')) return
@@ -377,6 +407,7 @@ export class ConversationQueueRepository {
         .from(items)
         .where(inArray(items.state, ['queued', 'running']))
         .all()
+      this.clearEmptyHistoryPauses()
       for (const row of unfinished) {
         if (row.state === 'running') {
           const input = JSON.parse(row.inputJson) as QueuedConversationInput
@@ -421,6 +452,7 @@ export class ConversationQueueRepository {
           .onConflictDoUpdate({
             target: threads.threadId,
             set: { paused: true, reason: '重启后未发送消息已保留，请确认是否发送' },
+            setWhere: sql`${threads.reason} IS NOT ${historyReviewReason}`,
           })
           .run()
       }

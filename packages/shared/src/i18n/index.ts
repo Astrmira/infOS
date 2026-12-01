@@ -144,6 +144,8 @@ export function translate(
   const entry = catalogs.get(scope)
   const text =
     entry?.[language]?.[source] ??
+    // 前端省略整份与原文相同的简中词库时，切回简中仍应使用原文。
+    (language === 'zh-CN' && !entry?.['zh-CN'] ? source : undefined) ??
     entry?.['en-US']?.[source] ??
     entry?.['zh-CN']?.[source] ??
     source

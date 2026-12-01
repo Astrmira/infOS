@@ -246,6 +246,8 @@ function discoverModelPackages(root: ModelRoot, issues: DesktopModelScanIssue[])
     }
 
     for (const entry of fs.readdirSync(container, { withFileTypes: true })) {
+      // 建模导出器只在整套资源写完后才将临时包改为正式目录名。
+      if (entry.isDirectory() && /^\.infos-ysm-stage-[a-zA-Z0-9]{6}$/.test(entry.name)) continue
       const candidate = path.join(container, entry.name)
       const local = root.source === 'local'
       const relative = path.relative(root.dirPath, candidate)

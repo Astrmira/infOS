@@ -3,6 +3,7 @@ import { t as __t } from '../../i18n/index'
 
 /** Agent 绑定的 Workspace 懒加载资源栏，提供文件浏览与全文搜索两种工作模式。 */
 import { onBeforeUnmount, ref, watch } from 'vue'
+import { MAX_WORKSPACE_UPLOAD_BYTES } from '@infos/shared'
 import { PDialog, PixelIcon } from '../pixel'
 import WorkspaceTreeBranch, { type WorkspaceTreeNode } from './WorkspaceTreeBranch.vue'
 import { workspaceApi, type WorkspaceFileNode } from '../../api/modules/approvalsApi'
@@ -35,6 +36,10 @@ const contextMenu = ref<{ x: number; y: number; node: WorkspaceTreeNode } | null
 const pendingRename = ref<WorkspaceTreeNode | null>(null)
 const pendingDelete = ref<WorkspaceTreeNode | null>(null)
 const fileOperationPending = ref(false)
+const filePicker = ref<HTMLInputElement | null>(null)
+const uploading = ref(false)
+let uploadTarget: { agentId: string; threadId: string; directory: string } | undefined
+let uploadController: AbortController | undefined
 let searchRevision = 0
 const {
   roots,
@@ -92,15 +97,62 @@ function selectMode(nextMode: 'files' | 'search'): void {
 }
 
 function openContextMenu(event: MouseEvent, node: WorkspaceTreeNode): void {
+  const anchor = (event.currentTarget as HTMLElement).getBoundingClientRect()
   contextMenu.value = {
-    x: Math.min(event.clientX, window.innerWidth - 170),
-    y: Math.min(event.clientY, window.innerHeight - 100),
+    x: Math.max(0, Math.min(event.clientX || anchor.left, window.innerWidth - 170)),
+    y: Math.max(0, Math.min(event.clientY || anchor.bottom, window.innerHeight - 120)),
     node,
   }
 }
 
 function closeContextMenu(): void {
   contextMenu.value = null
+}
+
+function pickUpload(directory: string): void {
+  closeContextMenu()
+  if (uploading.value || !props.threadId || !props.agentId) return
+  uploadTarget = { agentId: props.agentId, threadId: props.threadId, directory }
+  filePicker.value?.click()
+}
+
+async function uploadPicked(): Promise<void> {
+  const file = filePicker.value?.files?.[0]
+  if (filePicker.value) filePicker.value.value = ''
+  const target = uploadTarget
+  uploadTarget = undefined
+  if (!file || !target || uploading.value) return
+  if (file.size > MAX_WORKSPACE_UPLOAD_BYTES) {
+    notification.toast(__t('ui.workspace', '单个文件不能超过 100 MiB'), { type: 'error' })
+    return
+  }
+  const controller = new AbortController()
+  uploadController = controller
+  uploading.value = true
+  try {
+    const { agentId, threadId, directory } = target
+    await workspaceApi.upload({ agentId, threadId }, directory, file, controller.signal)
+    if (controller.signal.aborted) return
+    notification.toast(__t('ui.workspace', '已上传 {0}', [file.name]), { type: 'success' })
+    await loadRoot()
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      const message = error instanceof Error ? error.message : __t('ui.workspace', '上传失败，请重试')
+      notification.toast(message, { type: 'error' })
+    }
+  } finally {
+    if (uploadController === controller) {
+      uploadController = undefined
+      uploading.value = false
+    }
+  }
+}
+
+function cancelUpload(): void {
+  uploadTarget = undefined
+  uploadController?.abort()
+  uploadController = undefined
+  uploading.value = false
 }
 
 /** 打开应用内重命名对话框，避免 Electron 中不可靠的 window.prompt。 */
@@ -194,6 +246,7 @@ defineExpose({ refresh: loadRoot })
 window.addEventListener('click', closeContextMenu)
 window.addEventListener('blur', closeContextMenu)
 onBeforeUnmount(() => {
+  cancelUpload()
   ++searchRevision
   window.removeEventListener('click', closeContextMenu)
   window.removeEventListener('blur', closeContextMenu)
@@ -202,6 +255,7 @@ onBeforeUnmount(() => {
 watch(
   () => [props.agentId, props.threadId],
   () => {
+    cancelUpload()
     ++searchRevision
     contextMenu.value = null
     pendingRename.value = null
@@ -213,12 +267,24 @@ watch(
 
 <template>
   <div class="workspace-tree">
+    <input ref="filePicker" type="file" hidden @change="uploadPicked" />
     <header class="workspace-tree__header">
       <div class="workspace-tree__identity">
         <span class="workspace-tree__eyebrow">RESOURCE RAIL</span>
         <strong>{{ agentName }} {{ __t('ui.workspace', '的工作区') }}</strong>
       </div>
       <div class="workspace-tree__actions">
+        <button
+          v-if="mode === 'files'"
+          class="workspace-tree__icon-button"
+          :title="__t('ui.workspace', '上传到根目录')"
+          :aria-label="__t('ui.workspace', '上传到根目录')"
+          :aria-busy="uploading"
+          :disabled="uploading || !rootPath"
+          @click="pickUpload('.')"
+        >
+          <PixelIcon :name="uploading ? 'refresh' : 'upload'" size="xs" :animation="uploading ? 'spin' : ''" />
+        </button>
         <button
           v-if="allowReveal"
           class="workspace-tree__icon-button"
@@ -375,6 +441,23 @@ watch(
           :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
           @click.stop
         >
+          <button
+            v-if="contextMenu.node.type === 'directory'"
+            :disabled="uploading"
+            @click="pickUpload(contextMenu.node.path)"
+          >
+            <PixelIcon name="upload" size="xs" />
+            {{ __t('ui.workspace', '上传到此文件夹') }}
+          </button>
+          <a
+            v-else
+            :href="workspaceApi.contentUrl({ agentId, threadId }, './' + contextMenu.node.path, undefined, true)"
+            :download="contextMenu.node.name"
+            @click="closeContextMenu"
+          >
+            <PixelIcon name="download" size="xs" />
+            {{ __t('ui.workspace', '下载') }}
+          </a>
           <button @click.stop="renameSelected">
             <PixelIcon name="edit" size="xs" />
             {{ __t('ui.workspace', '重命名') }}
@@ -710,7 +793,7 @@ watch(
   background: var(--ui-bg-elevated);
   box-shadow: var(--ui-shadow-lg);
 }
-.workspace-context-menu button {
+.workspace-context-menu :is(button, a) {
   display: flex;
   min-height: 30px;
   align-items: center;
@@ -721,10 +804,11 @@ watch(
   background: transparent;
   color: var(--ui-text-secondary);
   font-size: 11px;
+  text-decoration: none;
   text-align: left;
   cursor: pointer;
 }
-.workspace-context-menu button:hover {
+.workspace-context-menu :is(button, a):hover {
   background: var(--ui-bg-hover);
   color: var(--ui-text-primary);
 }

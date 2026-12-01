@@ -75,6 +75,16 @@
 
 ---
 
+### 4.3 查聊天原文（`search_chat_history`）
+
+聊天与工作模式的前台私聊可按需翻查原话。工具说明要求优先使用当前对话和已有记忆，定位原话、日期或约定时再查询。资料来自 SQLite 的 `thread_messages.content`。查询只读，也不产生后台记忆任务。
+
+- 默认范围是当前 Thread。主会话由用户发起的回合可指定 `scope: "agent"`，并通过 `user_request` 引用用户本轮要求跨会话查找的原话。模型负责判断请求含义，后端核验引用确实来自本轮有效用户消息，按实际 Thread 的角色、类型、代次、用途与通道限定查询。
+- `date` 查询单日，`from`、`to` 表示含首尾的日期区间，`keyword` 匹配连续文字，区分大小写。日期和关键词可单用或合用。带时区的时间按 `time_zone` 换算，省略时采用后端本地时区。历史墙上时间沿用记录中的日期。`(thread_id, timestamp)` 索引缩小时间范围，正文按字面匹配。
+- 匹配按消息 ID 从新到旧取数，默认 5 条，上限 10 条。同一会话的前后各一条可见发言提供上下文，重叠片段合并，命中由 `matchIds` 标记。有更多结果时用 `nextBeforeMessageId` 作为下一页的 `before_message_id`。正文片段、时间、发言方与消息 ID 来自同一读事务。撤回与重置记录、当前执行的提问和补话、系统事件、工具过程及原始推理转写都在查询范围外。
+
+源码见 [查询与范围校验](../packages/backend/src/repositories/chatHistory.repo.ts) 和 [工具契约](../packages/backend/src/tools/chatHistory/manifest.json)。
+
 ## 5. 生命周期、重置与角色共享状态
 
 ### 5.1 生命周期与主线重置

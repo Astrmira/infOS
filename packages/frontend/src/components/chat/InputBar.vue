@@ -36,7 +36,12 @@ import {
   type ThreadToolsData,
   type TokenBudgetPreview,
 } from '../../api/modules/threadsApi'
-import { toolDisplayColor, toolDisplayIcon } from '../../composables/tools/useToolDisplay'
+import {
+  toolDisplayColor,
+  toolDisplayIcon,
+  toolListDescription,
+  toolListLabel,
+} from '../../composables/tools/useToolDisplay'
 import { logger } from '../../lib/logger'
 import { sortThreadTools } from '../../lib/threadToolOrder'
 import { useMobileLayout } from '../../composables/ui/useMobileLayout'
@@ -459,7 +464,7 @@ const visibleThreadTools = computed(() => {
   const query = toolQuery.value.trim().toLowerCase()
   return sortedThreadTools.value.filter(
     (tool) =>
-      !query || `${tool.name} ${tool.label} ${tool.description}`.toLowerCase().includes(query),
+      !query || `${tool.name} ${toolListLabel(tool)} ${toolListDescription(tool)}`.toLowerCase().includes(query),
   )
 })
 const filteredCommands = computed(() => {
@@ -619,7 +624,7 @@ async function changeExecutionMode(nextMode: ExecutionMode): Promise<void> {
 async function toggleThreadTool(tool: ThreadToolSetting): Promise<void> {
   if (!tool.modeAllowed) return
   if (tool.locked) {
-    notify.toast(__t('ui.chat', '{0}属于系统协议，始终启用', [tool.label]), { type: 'info' })
+    notify.toast(__t('ui.chat', '{0}属于系统协议，始终启用', [toolListLabel(tool)]), { type: 'info' })
     return
   }
   if (toolsSaving.value || props.isSending || !threadStore.threadId) return
@@ -640,7 +645,7 @@ async function toggleThreadTool(tool: ThreadToolSetting): Promise<void> {
     scheduleTokenBudgetRefresh()
     notify.toast(
       __t('ui.chat', '{0}已{1}，仅影响本会话', [
-        tool.label,
+        toolListLabel(tool),
         tool.enabled ? __t('ui.chat', '启用') : __t('ui.chat', '禁用'),
       ]),
       {
@@ -2351,14 +2356,14 @@ defineExpose({
               <PixelIcon :name="toolDisplayIcon(tool.display)" size="xs" />
             </span>
             <span class="tool-manager__meta">
-              <strong>{{ tool.label }}</strong>
+              <strong>{{ toolListLabel(tool) }}</strong>
               <small>
-                {{ tool.description }}
+                {{ toolListDescription(tool) }}
               </small>
               <span class="tool-manager__tooltip" role="tooltip">
-                <b>{{ tool.label }}</b>
+                <b>{{ toolListLabel(tool) }}</b>
                 <span>
-                  {{ tool.description || __t('ui.chat', '暂无工具介绍') }}
+                  {{ toolListDescription(tool) || __t('ui.chat', '暂无工具介绍') }}
                 </span>
               </span>
             </span>

@@ -127,7 +127,7 @@ describe('DistributedSyncService 完整快照', () => {
     expect(paths.some((file) => file.startsWith('.store-upgrades/'))).toBe(false)
     expect(bundle.manifest).toMatchObject({
       bundleVersion: 3,
-      triviumVersion: '0.9.2',
+      triviumVersion: '0.9.4',
       triviumFormat: 15,
     })
   })

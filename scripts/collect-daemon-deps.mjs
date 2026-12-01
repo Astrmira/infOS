@@ -33,6 +33,7 @@ const OUT_NODE_MODULES = path.join(root, 'dist-daemon', 'node_modules')
 
 /** 候选查找基目录（pnpm 会把 workspace 包依赖链接在包自身 node_modules 下） */
 const LOOKUP_BASES = [
+  path.join(root, 'packages', 'avatar-assets', 'node_modules'),
   path.join(root, 'packages', 'backend', 'node_modules'),
   path.join(root, 'packages', 'apps', 'social', 'node_modules'),
   path.join(root, 'packages', 'apps', 'arca', 'node_modules'),
@@ -42,6 +43,7 @@ const LOOKUP_BASES = [
 
 /** 需要收集依赖的入口包清单（仓库内固定路径） */
 const ENTRY_MANIFESTS = [
+  path.join(root, 'packages', 'avatar-assets', 'package.json'),
   path.join(root, 'packages', 'backend', 'package.json'),
   path.join(root, 'packages', 'apps', 'social', 'package.json'),
   path.join(root, 'packages', 'apps', 'arca', 'package.json'),

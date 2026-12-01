@@ -889,10 +889,9 @@ export class VirtualWorkspace {
         `路径超出${mode === 'read' ? '可读' : '可写'}范围: ${inputPath}`,
       )
     }
-    const relative = path.relative(session.workspaceRoot, resolved).replaceAll('\\', '/')
     if (
       session.sandboxProfile.protectedPaths.some(
-        (part) => relative === part || relative.startsWith(`${part}/`),
+        (part) => this.isWithin(path.resolve(session.workspaceRoot, part), resolved),
       )
     ) {
       throw new WorkspaceError(WS_ERROR.PATH_PROTECTED, `路径受保护，禁止访问: ${inputPath}`)
@@ -938,7 +937,7 @@ export class VirtualWorkspace {
 
   private isWithin(root: string, target: string): boolean {
     const relative = path.relative(path.resolve(root), target)
-    return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))
+    return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)
   }
 
   private normalizePrincipalPath(inputPath: string): string {

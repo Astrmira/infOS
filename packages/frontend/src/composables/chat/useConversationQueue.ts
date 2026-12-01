@@ -499,13 +499,9 @@ export function useConversationQueue() {
     historyVersion.value++
     mutationVersion++
     submittedIds.clear()
-    snapshot.value = {
-      ...snapshot.value,
-      paused: true,
-      reason: '历史已更新',
-      ...(detail.discardPending ? { items: [], drafts: [], active: false } : {}),
-    }
-    if (detail.discardPending) {
+    // 暂停原因由服务端队列快照决定；主会话修改单条历史后仍可保留待发消息。
+    if (detail.discardPending && threads.threadKind !== 'main') {
+      snapshot.value = { threadId: detail.threadId, paused: false, items: [] }
       liveSurfaces.clear()
       queuedRunObserved = false
       lastRunId = ''

@@ -5,8 +5,8 @@ import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
-const version = '0.9.2'
-const commit = '04a9bcb656c82202c63e073dfda2ce9f74867535'
+const version = '0.9.4'
+const commit = '1da05f5e2ccc958f6996f27179b72bb82a361d36'
 const extension = process.platform === 'win32' ? '.exe' : ''
 const target = path.join(root, 'dist-daemon', 'bin', `${process.platform}-${process.arch}`, `triviumdb-migrate-${version}${extension}`)
 
@@ -29,7 +29,7 @@ export function prepareTriviumMigrator() {
     const checkout = path.join(working, 'source')
     const output = path.join(working, 'target')
     try {
-      execFileSync('git', ['clone', '--depth', '1', '--branch', `v${version}`, 'https://github.com/YoKONCy/TriviumDB.git', checkout], { stdio: 'inherit' })
+      execFileSync('git', ['clone', '--depth', '1', '--branch', `v${version}`, 'https://github.com/Astrmira/TriviumDB.git', checkout], { stdio: 'inherit' })
       if (execFileSync('git', ['-C', checkout, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() !== commit)
         throw new Error('TRIVIUM_MIGRATOR_SOURCE_MISMATCH')
       execFileSync('cargo', ['build', '--locked', '--release', '--manifest-path', path.join(checkout, 'crates/triviumdb-migrate/Cargo.toml'), '--target-dir', output], { cwd: checkout, stdio: 'inherit' })

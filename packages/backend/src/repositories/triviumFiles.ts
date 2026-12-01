@@ -16,9 +16,10 @@ import {
   writeFileSync,
 } from 'node:fs'
 
-export const TRIVIUM_VERSION = '0.9.2'
+export const TRIVIUM_VERSION = '0.9.4'
 export const TRIVIUM_FORMAT = 15
 export const TRIVIUM_BACKUP_DIRECTORY = '.store-upgrades'
+const backupVersion = /^\d+\.\d+\.\d+(?:-[\da-z.-]+)?$/i
 
 const suffixes = new Set([
   '',
@@ -47,6 +48,8 @@ const suffixes = new Set([
   '.publish.9',
   '.idx',
   '.qssd',
+  '.pelorus',
+  '.pelorus.meta',
   '.migration',
 ])
 
@@ -107,11 +110,17 @@ export function assertManagedFilePath(dataRoot: string, target: string): void {
   }
 }
 
-export function upgradeBackupPath(dataRoot: string, databasePath: string): string {
+export function upgradeBackupPath(
+  dataRoot: string,
+  databasePath: string,
+  version = TRIVIUM_VERSION,
+): string {
+  if (typeof version !== 'string' || !backupVersion.test(version))
+    throw new Error('TRIVIUM_MIGRATION_INVALID_VERSION')
   return path.join(
     dataRoot,
     TRIVIUM_BACKUP_DIRECTORY,
-    TRIVIUM_VERSION,
+    version,
     managedRelative(dataRoot, databasePath),
   )
 }
@@ -126,7 +135,7 @@ export function upgradeBackupRoots(dataRoot: string): string[] {
       (entry) =>
         entry.isDirectory() &&
         !entry.isSymbolicLink() &&
-        /^\d+\.\d+\.\d+(?:-[\da-z.-]+)?$/i.test(entry.name),
+        backupVersion.test(entry.name),
     )
     .map((entry) => path.join(root, entry.name))
     .sort()

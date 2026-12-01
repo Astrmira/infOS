@@ -38,7 +38,7 @@ import {
   isAdvancedTool,
   type AdvancedToolAccess,
 } from '../../tools/advancedTools'
-import { isStructuredToolResult } from '../execution/toolResult'
+import { isStructuredToolResult, toolObservationMetadata } from '../execution/toolResult'
 import type { ApprovalService } from '../execution/approvalService'
 import {
   ALWAYS_APPROVE_EACH_CALL_TOOLS,
@@ -99,7 +99,9 @@ const SKIP_TRUNCATE_TOOLS = new Set<string>([
   'read_file',
   'read_file_range',
   'document',
+  'make_avatar_model',
   'search_knowledge',
+  'search_chat_history',
   // 搜索已限制条数；保留 JSON 完整性，数量和预览由下游单独处理。
   'search_files',
   'glob_files',
@@ -551,7 +553,7 @@ export class RegistryToolExecutor implements ToolExecutor {
         displayOutput: result.displayOutput,
         isError: result.isError,
         callId: runtimeContext?.toolCallId ?? '',
-        metadata: result.metadata,
+        metadata: toolObservationMetadata(result.metadata),
         durationMs: result.durationMs,
       })
     } catch (error) {

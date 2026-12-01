@@ -34,7 +34,7 @@ import type { AppContext } from '../container'
 import { AppError } from '../lib/appError'
 import { ipcPayloadBytes } from '../lib/metrics'
 import { disposeExecutionOwner } from '../tools/productivityRuntimeHolder'
-import { resolveToolUserDescription, resolveToolUserLabel } from '../tools/toolUserLabels'
+import { toolListPresentation } from '../tools/toolUserLabels'
 import { isAdvancedTool } from '../tools/advancedTools'
 import { isSystemProtocolTool } from '../tools/systemProtocolTools'
 import { isToolAllowedInInteractionMode } from '../tools/interactionMode'
@@ -488,7 +488,7 @@ export function createChatRouter(ctx: AppContext) {
   }
 
   /** 计算 Thread 可配置工具：Registry 通道声明 ∩ Agent/Channel 能力矩阵。 */
-  async function resolveThreadTools(threadId: string) {
+  async function resolveThreadTools(threadId: string, acceptLanguage?: string) {
     const thread = await ctx.threadService.getThread(threadId)
     if (!thread) throw new AppError('NOT_FOUND', { message: `Thread 不存在: ${threadId}` })
     const registryTools = ctx.toolRegistry
@@ -513,13 +513,7 @@ export function createChatRouter(ctx: AppContext) {
       .map((tool) => ({
         name: tool.name,
         packageId: tool.packageId,
-        label: resolveToolUserLabel(tool.name, tool.display?.label),
-        description: resolveToolUserDescription(
-          tool.name,
-          tool.display?.description,
-          tool.description,
-        ),
-        display: tool.display ?? undefined,
+        ...toolListPresentation(tool, acceptLanguage),
         enabled:
           isToolAllowedInInteractionMode(
             tool.name, thread.interactionMode, ctx.toolRegistry, thread.threadKind,
@@ -659,7 +653,7 @@ export function createChatRouter(ctx: AppContext) {
 
   /** GET /threads/:id/tools — 仅返回当前 Channel 合法且可由会话控制的工具。 */
   router.get('/threads/:id/tools', async (c) => {
-    const { thread, tools } = await resolveThreadTools(c.req.param('id'))
+    const { thread, tools } = await resolveThreadTools(c.req.param('id'), c.req.header('Accept-Language'))
     return c.json({
       code: 'OK',
       message: __t('server.routers', '获取成功'),
@@ -688,7 +682,7 @@ export function createChatRouter(ctx: AppContext) {
       const { interactionMode } = c.req.valid('json')
       if (interactionMode !== 'work') await ctx.runtimeDebug.close(threadId)
       await ctx.threadService.updateInteractionMode(threadId, interactionMode)
-      const { thread: updated, tools } = await resolveThreadTools(threadId)
+      const { thread: updated, tools } = await resolveThreadTools(threadId, c.req.header('Accept-Language'))
       return c.json({
         code: 'OK',
         message: __t('server.routers', '会话模式已保存'),
@@ -733,7 +727,7 @@ export function createChatRouter(ctx: AppContext) {
     if (ctx.runtimeStateService.listActiveTasks().some((task) => task.threadId === threadId)) {
       throw new AppError('INVALID_PARAMETER', { message: '会话正在生成中，请停止后再修改工具配置' })
     }
-    const { thread, tools } = await resolveThreadTools(threadId)
+    const { thread, tools } = await resolveThreadTools(threadId, c.req.header('Accept-Language'))
     const configurable = new Set([...tools.map((tool) => tool.name), ...thread.disabledTools])
     const requestedDisabled = [...new Set(c.req.valid('json').disabledTools)]
     const advancedTools = requestedDisabled.filter(isAdvancedTool)
@@ -756,7 +750,7 @@ export function createChatRouter(ctx: AppContext) {
       })
     }
     await ctx.threadService.updateDisabledTools(threadId, disabledTools)
-    const { thread: updatedThread, tools: updatedTools } = await resolveThreadTools(threadId)
+    const { thread: updatedThread, tools: updatedTools } = await resolveThreadTools(threadId, c.req.header('Accept-Language'))
     return c.json({
       code: 'OK',
       message: __t('server.routers', '本会话工具配置已保存'),
@@ -928,7 +922,6 @@ export function createChatRouter(ctx: AppContext) {
     historyMutation,
     async (c) => {
       const threadId = c.req.param('id')
-      ctx.conversationQueue.pause(threadId, true)
       await assertThreadMutable(threadId)
       const body = c.req.valid('json')
       const preview = body.wholeThread
@@ -975,7 +968,6 @@ export function createChatRouter(ctx: AppContext) {
   /** DELETE /api/threads/:id — 删除会话历史，保留全部文件。 */
   router.delete('/threads/:id', historyMutation, async (c) => {
     const threadId = c.req.param('id')
-    ctx.conversationQueue.pause(threadId, true)
     await assertThreadMutable(threadId)
     await ctx.threadService.rewindThread(threadId)
     await ctx.runtimeDebug.close(threadId)
@@ -999,7 +991,6 @@ export function createChatRouter(ctx: AppContext) {
     historyMutation,
     async (c) => {
       const threadId = c.req.param('id')
-      ctx.conversationQueue.pause(threadId, true)
       await assertThreadMutable(threadId)
       const msgId = Number(c.req.param('msgId'))
       if (!Number.isInteger(msgId) || msgId <= 0) {
@@ -1049,7 +1040,6 @@ export function createChatRouter(ctx: AppContext) {
 
   router.delete('/threads/:id/messages/:msgId', historyMutation, async (c) => {
     const threadId = c.req.param('id')
-    ctx.conversationQueue.pause(threadId, true)
     await assertThreadMutable(threadId)
     const msgId = Number(c.req.param('msgId'))
     if (!Number.isInteger(msgId) || msgId <= 0) {
@@ -1081,7 +1071,6 @@ export function createChatRouter(ctx: AppContext) {
       })
     }
     const threadId = c.req.param('id')
-    ctx.conversationQueue.pause(threadId, true)
     await assertThreadMutable(threadId)
     const result = await ctx.threadService.rewindMessage(threadId, msgId)
     ctx.conversationQueue.historyChanged(threadId, false,

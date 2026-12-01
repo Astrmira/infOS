@@ -111,6 +111,9 @@ describe('迁移执行记录对齐', () => {
       }
       expect(sqlite.prepare('SELECT content FROM thread_messages WHERE id = 7').get())
         .toEqual({ content: '保留早期主会话消息' })
+      expect(sqlite.pragma('index_info(idx_thread_messages_thread_time)')).toMatchObject([
+        { name: 'thread_id' }, { name: 'timestamp' },
+      ])
       expect(sqlite.prepare('SELECT COUNT(*) AS count FROM __drizzle_migrations').get())
         .toEqual({ count: currentEntries.length })
       sqlite.exec(`

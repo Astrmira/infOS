@@ -170,6 +170,7 @@ import { ContextRegionRegistry } from './services/context/contextRegionRuntime'
 import { NotebookContextProvider } from './services/memory/notebook'
 import { WorkContextClearRepository } from './repositories/workContextClear.repo'
 import { setWorkContextClearDeps } from './tools/clearWorkContext'
+import { setChatHistoryDatabase } from './tools/chatHistory'
 import { ConversationTurnService } from './services/conversation/conversationTurnService'
 import { AchievementRepository } from './repositories/achievement.repo'
 import { AchievementService } from './services/system/achievementService'
@@ -197,6 +198,7 @@ import { createSocialTaskExecutor } from './applications/socialTaskExecutor'
 import { DocumentPdfCapabilityRuntime } from './capabilities/documentPdfCapabilityRuntime'
 import { DocumentService } from './services/document/documentService'
 import { setDocumentService } from './tools/document'
+import { setAvatarModelService } from './tools/avatarModel'
 import { ArcaCapabilityRuntime } from './capabilities/arcaCapabilityRuntime'
 import { ArcaCollaborationService } from './capabilities/arcaCollaborationService'
 import { DesktopCapabilityRuntime } from './capabilities/desktopCapabilityRuntime'
@@ -745,6 +747,7 @@ export async function createAppContext(config: AppConfig): Promise<AppContext> {
   const mcpConfigService = new McpConfigService(mcpRepo, mcpManager)
   // AIOS: Thread 仓储（替代旧 Session 持久层）
   const threadRepo = new ThreadRepository(db, kernelOutboxRepo)
+  setChatHistoryDatabase(db)
   const workContextClears = new WorkContextClearRepository(db)
   threadRepo.conversations.recover()
   const flowStateRepo = new FlowStateRepository(db)
@@ -1817,6 +1820,7 @@ export async function createAppContext(config: AppConfig): Promise<AppContext> {
     return new URL(path, `http://127.0.0.1:${SERVER_PORT}`).href
   })
   setResourceService(resourceService)
+  setAvatarModelService(resourceService, pathResolver.resolve('@data/principals'))
   const documentService = new DocumentService(
     resourceService,
     workspaceCheckpointService,

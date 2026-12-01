@@ -31,6 +31,7 @@ interface ModelConfig {
 
 /** Bedrock 几何体 JSON 中的骨骼定义 */
 interface RawBedrockBone {
+  neverRender?: boolean
   name: string
   parent?: string
   pivot?: number[]
@@ -141,6 +142,7 @@ export class StandardBedrockProvider implements IModelProvider {
       textureHeight,
       bones: rawBones.map((b) => ({
         name: b.name,
+        neverRender: b.neverRender,
         parent: b.parent,
         pivot: (b.pivot || [0, 0, 0]) as [number, number, number],
         rotation: b.rotation as [number, number, number] | undefined,

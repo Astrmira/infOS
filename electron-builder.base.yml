@@ -94,6 +94,10 @@ extraResources:
   # daemon 单文件 bundle（由 scripts/build-daemon-bundle.mjs 产出）
   - from: dist-daemon/daemon.mjs
     to: daemon/daemon.mjs
+  - from: dist-daemon/avatar-model-worker.mjs
+    to: daemon/avatar-model-worker.mjs
+  - from: dist-daemon/avatar-sdk
+    to: daemon/avatar-sdk
   - from: dist-daemon/recovery.mjs
     to: daemon/recovery.mjs
   # daemon 运行所需生产依赖（由 scripts/collect-daemon-deps.mjs 产出）

@@ -9,6 +9,7 @@ import { t as __t } from '../../../i18n/index'
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { isRoleToolEnabled, toggleRoleTool } from '../../../lib/roleToolSelection'
+import { toolListLabel, toolListDescription } from '../../../composables/tools/useToolDisplay'
 import { PButton, PCheckbox, PDialog, PEmpty, PInput, PTextarea, PixelIcon } from '../../pixel'
 import {
   agentApi,
@@ -1250,7 +1251,7 @@ onBeforeUnmount(() => {
                     :key="tool.name"
                     class="protocol-tool-chip"
                   >
-                    {{ tool.display?.label || tool.name }}
+                    {{ toolListLabel(tool) }}
                   </span>
                 </p>
                 <p v-else>{{ __t('ui.settings', '暂无常驻工具。') }}</p>
@@ -1280,10 +1281,10 @@ onBeforeUnmount(() => {
                   />
                   <span>
                     <b>
-                      {{ tool.display?.label }}
+                      {{ toolListLabel(tool) }}
                       <em v-if="tool.source" class="tool-source">{{ tool.source.appName }}</em>
                     </b>
-                    <small>{{ tool.description }}</small>
+                    <small>{{ toolListDescription(tool) }}</small>
                   </span>
                   <i>{{ isToolEnabled(tool) ? 'ON' : 'OFF' }}</i>
                 </label>

@@ -45,6 +45,8 @@ ENV NODE_ENV=production \
 WORKDIR /app
 
 COPY --from=builder --chown=node:node /build/dist-daemon/daemon.mjs ./backend/daemon.mjs
+COPY --from=builder --chown=node:node /build/dist-daemon/avatar-model-worker.mjs ./backend/avatar-model-worker.mjs
+COPY --from=builder --chown=node:node /build/dist-daemon/avatar-sdk/ ./backend/avatar-sdk/
 COPY --from=builder --chown=node:node /build/dist-daemon/recovery.mjs ./backend/recovery.mjs
 COPY --from=builder --chown=node:node /build/dist-daemon/social-runtime.mjs ./backend/apps/social/runtime/index.js
 COPY --from=builder --chown=node:node /build/dist-daemon/node_modules/ ./node_modules/

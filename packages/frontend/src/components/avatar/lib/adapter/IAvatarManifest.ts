@@ -87,6 +87,8 @@ export interface IAvatarManifest {
 
   /** 骨骼过滤模式（glob 匹配，用于移除 GUI/辅助骨骼） */
   boneFilterPatterns?: string[]
+  /** 作者明确交付整副骨架时，保留远离躯干的部件和自定义骨骼名。 */
+  preserveSkeleton?: boolean
   /** 害羞部件配置 */
   shyParts?: ShyPartConfig[]
   /** 害羞触发部件名列表 */

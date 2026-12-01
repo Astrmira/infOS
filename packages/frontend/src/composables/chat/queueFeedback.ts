@@ -42,15 +42,15 @@ export function queueNotice(
         return __t('ui.chat', '发送失败，队列已暂停')
       },
     }
-  if (/历史/.test(reason))
+  if (/历史/.test(reason)) {
+    if (!hasPending) return undefined
     return {
       icon: 'info',
       get text() {
-        return hasPending
-          ? __t('ui.chat', '历史已更新，请核对待发消息')
-          : __t('ui.chat', '对话历史已更新，队列已暂停')
+        return __t('ui.chat', '历史已更新，请核对待发消息')
       },
     }
+  }
   if (/重启/.test(reason))
     return {
       icon: 'info',

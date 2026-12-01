@@ -56,6 +56,13 @@ describe('分类翻译运行时', () => {
     expect(translate('unknown', '未知原文')).toBe('未知原文')
   })
 
+  it('省略简中原文词库时，切回简中可从工具名称原文键恢复显示', () => {
+    const scope = 'test.tool-catalog'
+    registerCatalog(scope, 'en-US', { 联网搜索: 'Internet search' })
+    expect(translate(scope, '联网搜索', [], 'en-US')).toBe('Internet search')
+    expect(translate(scope, '联网搜索', [], 'zh-CN')).toBe('联网搜索')
+  })
+
   it('插值参数保持原样，不二次解释用户文本、HTML、路径或占位符', () => {
     registerCatalog('test.parameters', 'en-US', { '文件 {0}：{1}': 'File {0}: {1}' })
     setLocale('en-US')

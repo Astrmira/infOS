@@ -74,7 +74,7 @@
 
 节点总量统计复用已打开 Store，冷库通过 `describeStore()` 使用临时只读句柄并及时关闭。统计沿库自身维度读取，角色库按业务访问打开。
 
-- **引擎与存储**。后端与 Social 同步使用 npm 包 `triviumdb@0.9.2`。应用维护 TypeScript 适配，原生 SDK 与独立迁移器由 TriviumDB 上游维护。主文件格式为 v15，文本、关键词及索引由统一的 `.idx` 文件随库保存。Mmap 库还包含向量、分代 Payload、WAL 和检查点文件。常驻 Store 的 Payload 缓存上限为 32 MiB，单条上限 4 MiB，只读临时 Store 的缓存上限为 8 MiB。
+- **引擎与存储**。后端与 Social 同步使用 npm 包 `triviumdb@0.9.4`。应用维护 TypeScript 适配，原生 SDK 与独立迁移器由 TriviumDB 上游维护。主文件格式为 v15，文本、关键词及索引由统一的 `.idx` 文件随库保存。Mmap 库还包含向量、分代 Payload、WAL 和检查点文件。常驻 Store 的 Payload 缓存上限为 32 MiB，单条上限 4 MiB，只读临时 Store 的缓存上限为 8 MiB。
 - **升级时机**。后端持有数据目录租约时，先于业务读写迁移角色记忆、社交图谱、公共事实与知识库。已有向量原样迁移，无需重新调用 Embedding 模型。备份、清空、重建和永久遗忘使用同一套文件组识别规则。升级、失败续迁与回退见 [A08 部署运维](./A08_DEVOPS.md#23-迁移原则)，运行期重建见 [B29 索引维护](./B29_INDEX_MAINTENANCE.md)。
 - **只读锁与快照边界**（`openExistingReader()`）：备份排除 `.lock` 运行锁，而引擎 `readOnly` 要求锁文件已存在。`openExistingReader()` 在确认主库存在后校验锁路径在受管数据根内且无符号链接（验证快照副本时由 `captureSnapshot()` 传入快照目标根），再以 `wx` / `0600` 补建空锁由引擎获取共享锁，既保留已有锁也不退回可写打开或创建空主库；缺锁时文档知识库仍可从 SQLite 恢复检索状态。
 - **边界类型、文本索引与错误恢复**：`JsEdge / JsIncomingEdge` 保留 `metadata: unknown`；安全整数范围外 TQL 整数返回十进制字符串，`details` 整数需按实际 `number | string` 处理。WAL 写入、映射替换或约束发布故障可能隔离 writer/共享句柄，恢复须释放句柄重开后核实状态，而非盲目重放。`indexText(id, text)` 整体替换节点 BM25 正文（多字段需合并一次性登记，修改 Payload 不自动更新文本索引），常驻 Store 开启 `loadTextIndex: true` 并可通过 `buildTextIndex()` 预热，持久化依赖 flush/close 并继续保留 SQLite 备份重放；JSON 边界拒绝 `undefined`（构图与自动修订按删字段或省略字段处理），领域层统一经 `eventMemoryService.ts`、`facts.repo.ts` 与 `storeRegistry.ts` 协调落盘。

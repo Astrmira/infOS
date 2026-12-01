@@ -1,4 +1,6 @@
-import { t } from '../lib/i18n'
+import { normalizeLocale } from '@infos/shared/i18n'
+import { getLocale, t } from '../lib/i18n'
+import type { ToolDefinition } from '../services/pipeline/types'
 
 /** 官方工具面向用户的名称。模型使用的函数名不会受这里影响。 */
 export const TOOL_USER_LABELS: Record<string, string> = {
@@ -6,6 +8,7 @@ export const TOOL_USER_LABELS: Record<string, string> = {
   clear_work_context: '清理工作上下文',
   send_file: '发送文件',
   document: '处理文档',
+  make_avatar_model: '制作造型',
   finish_task: '完成任务',
   skill_list_resources: '查看技能资源',
   skill_read_resource: '读取技能资源',
@@ -189,26 +192,22 @@ export const TOOL_USER_DESCRIPTIONS: Record<string, string> = {
   stronghold_call_butler: '呼叫据点管家协助处理事务。',
 }
 
-/** 解析工具的用户可见名称，未知扩展也不再暴露英文函数名。 */
-export function resolveToolUserLabel(name: string, declared?: string): string {
-  if (declared?.trim()) return t('common.tools', declared.trim())
-  if (TOOL_USER_LABELS[name]) return t('common.tools', TOOL_USER_LABELS[name])
-  return t('common.tools', '扩展工具')
-}
-
-/** 解析工具的用户可见说明；开发者描述只保留给模型和开发界面。 */
-export function resolveToolUserDescription(
-  name: string,
-  declared?: string,
-  legacyDescription?: string,
-): string {
-  if (declared?.trim()) return t('common.tools', declared.trim())
-  if (TOOL_USER_DESCRIPTIONS[name]) return t('common.tools', TOOL_USER_DESCRIPTIONS[name])
-  if (
-    legacyDescription?.trim() &&
-    !/\b(Channel|AgentApplication|SubAgent|command|API|DOM|CDP)\b/i.test(legacyDescription)
-  ) {
-    return t('common.tools', legacyDescription.trim())
+/** 清单按请求语言返回文案，同时保留原文键供客户端切换语言。 */
+export function toolListPresentation(tool: ToolDefinition, acceptLanguage?: string) {
+  const language = acceptLanguage ? normalizeLocale(acceptLanguage) : getLocale()
+  const labelKey = tool.display?.label?.trim() || TOOL_USER_LABELS[tool.name] || '扩展工具'
+  const legacy = tool.description?.trim()
+  const descriptionKey =
+    tool.display?.description?.trim() ||
+    TOOL_USER_DESCRIPTIONS[tool.name] ||
+    (legacy && !/\b(Channel|AgentApplication|SubAgent|command|API|DOM|CDP)\b/i.test(legacy)
+      ? legacy
+      : '为当前任务提供额外能力。关闭后，助手将无法使用这项功能。')
+  const label = t('common.tools', labelKey, [], language)
+  const description = t('common.tools', descriptionKey, [], language)
+  return {
+    label,
+    description,
+    display: { ...tool.display, label, description, labelKey, descriptionKey },
   }
-  return t('common.tools', '为当前任务提供额外能力。关闭后，助手将无法使用这项功能。')
 }

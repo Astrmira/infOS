@@ -26,6 +26,8 @@ import appInteractionManifest from './appInteraction/manifest.json'
 import codeSearcherManifest from './codeSearcher/manifest.json'
 import desktopAutomationManifest from './desktopAutomation/manifest.json'
 import eventMemoryManifest from './eventMemory/manifest.json'
+import chatHistoryManifest from './chatHistory/manifest.json'
+import { searchChatHistoryTool } from './chatHistory'
 import factsManifest from './facts/manifest.json'
 import workContextManifest from './clearWorkContext/manifest.json'
 import { clearWorkContextTool } from './clearWorkContext'
@@ -56,6 +58,8 @@ import webFetchManifest from './webFetch/manifest.json'
 import workspaceProductivityManifest from './workspaceProductivity/manifest.json'
 import sendFileManifest from './sendFile/manifest.json'
 import { sendFileTool } from './sendFile'
+import avatarModelManifest from './avatarModel/manifest.json'
+import { avatarModelTool } from './avatarModel'
 import documentManifest from './document/manifest.json'
 import runtimeDebugManifest from './runtimeDebug/manifest.json'
 import { runtimeDebugTool } from './runtimeDebug'
@@ -211,6 +215,7 @@ const ALL_BUILTIN_TOOLS: BuiltinTool[] = [
 
   // ── 文件系统 ──
   sendFileTool,
+  avatarModelTool,
   documentTool,
   runtimeDebugTool,
   readFileTool,
@@ -303,6 +308,7 @@ const ALL_BUILTIN_TOOLS: BuiltinTool[] = [
   strongholdActivityTool,
   strongholdWatchTool,
   queryEventNotesTool,
+  searchChatHistoryTool,
   clearWorkContextTool,
 
   // ── 共享事实库 ──
@@ -460,6 +466,7 @@ for (const manifest of [
   codeSearcherManifest,
   desktopAutomationManifest,
   eventMemoryManifest,
+  chatHistoryManifest,
   workContextManifest,
   factsManifest,
   knowledgeManifest,
@@ -486,6 +493,7 @@ for (const manifest of [
   webFetchManifest,
   workspaceProductivityManifest,
   sendFileManifest,
+  avatarModelManifest,
   documentManifest,
   runtimeDebugManifest,
   shellManifest,

@@ -1,8 +1,23 @@
 # 第三方许可声明
 
+## YSM AI Engine 与建模样例
+
+`packages/avatar-assets/src/authoring/` 的骨骼、镜像、逐面纹理、装箱、静态姿态和投影算法移植自 chenx5452321 的 YSM AI Engine。TypeScript 版增加了桌宠目录导出和整副骨架加载约定。[上游固定版本 51ec9f5](https://github.com/chenx5452321/ysm-ai-engine/tree/51ec9f534fa2cb5a52d2dcadea39184a769bc21e)
+
+```text
+"THE BEER-WARE LICENSE" (Revision 42):
+chenx5452321 wrote this file. As long as you retain this notice you
+can do whatever you want with this stuff. If we meet some day, and you think
+this stuff is worth it, you can buy me a beer in return.       chenx5452321
+```
+
+开发样例 `packages/avatar-assets/examples/skull-hoodie-girl/` 来自该版本的 Skull Hoodie Girl。上游清单署名 **Antigravity Designer**（建模、像素贴图、绑定、基础动作），模型标注 **CC BY-NC-SA 4.0**。本仓库将建模脚本移植为 TypeScript，保留原动作、语言文件和模型署名，衍生样例沿用同一许可。该模型仅作开发对照，未列入桌宠内置模型。[样例来源](https://github.com/chenx5452321/ysm-ai-engine/tree/51ec9f534fa2cb5a52d2dcadea39184a769bc21e/examples/skull_hoodie_girl) · [模型许可](https://creativecommons.org/licenses/by-nc-sa/4.0/)
+
+造型工具通过 quickjs-emscripten 0.32.0 在独立工作线程中执行建模源稿。后端随附 MIT 许可的 `quickjs-emscripten-core` 与同步 QuickJS WebAssembly 发行包，许可随依赖分发。[quickjs-emscripten](https://github.com/justjake/quickjs-emscripten)
+
 ## TriviumDB
 
-后端与 Social 使用 TriviumDB 0.9.2。桌面版与 Docker 另随附同一版本的 `triviumdb-migrate` 原生迁移器。项目采用 Apache-2.0，许可证随 `triviumdb` 包分发。[上游源码与许可证](https://github.com/YoKONCy/TriviumDB/blob/v0.9.2/LICENSE)
+后端与 Social 使用 TriviumDB 0.9.4。桌面版与 Docker 另随附同一版本的 `triviumdb-migrate` 原生迁移器。项目采用 Apache-2.0，许可证随 `triviumdb` 包分发。[上游源码与许可证](https://github.com/Astrmira/TriviumDB/blob/v0.9.4/LICENSE)
 
 本仓库的部分源码移植或改编自以下开源项目。各文件头注明了具体来源；原许可证全文如下。
 

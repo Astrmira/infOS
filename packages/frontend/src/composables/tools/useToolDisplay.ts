@@ -80,6 +80,8 @@ const FALLBACK_TOOL_STYLE: Record<string, string> = {
   terminal_kill: 'terminal',
   terminal_close: 'terminal',
   web_fetch: 'web',
+  web_search: 'search',
+  search_chat_history: 'search',
   browser_open_url: 'browser',
   browser_click: 'browser',
   browser_type: 'browser',
@@ -287,6 +289,18 @@ const FALLBACK_TOOL_LABEL: Record<string, string> = {
   get web_fetch() {
     return __t('ui.tools', '获取网页')
   },
+  get web_search() {
+    return __t('common.tools', '联网搜索')
+  },
+  get search_chat_history() {
+    return __t('common.tools', '查聊天原文')
+  },
+  get deepwiki_query() {
+    return __t('common.tools', '查询代码仓库')
+  },
+  get sciverse_search() {
+    return __t('common.tools', '检索学术资料')
+  },
   get browser_open_url() {
     return __t('ui.tools', '打开网页')
   },
@@ -411,14 +425,30 @@ const FALLBACK_TOOL_LABEL: Record<string, string> = {
 }
 
 /** 工具名 → 显示名；任何情况下都不向用户暴露 snake_case 函数标识。 */
-export function toolDisplayLabel(name: string, display?: AgentToolDisplay): string {
-  if (display?.label) return __t('common.tools', display.label)
+export function toolDisplayLabel(name: string, display?: AgentToolDisplay, label?: string): string {
+  const source = display?.labelKey || label || display?.label
+  if (source) return __t('common.tools', source)
   if (FALLBACK_TOOL_LABEL[name]) return FALLBACK_TOOL_LABEL[name]
   return name
     .split(/[_-]+/)
     .filter(Boolean)
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
     .join(' ')
+}
+
+export function toolListLabel(tool: {
+  name: string
+  display?: AgentToolDisplay
+  label?: string
+}): string {
+  return toolDisplayLabel(tool.name, tool.display, tool.label)
+}
+
+export function toolListDescription(tool: {
+  display?: AgentToolDisplay
+  description: string
+}): string {
+  return __t('common.tools', tool.display?.descriptionKey || tool.description)
 }
 
 /** 工具名 → 图标（display.icon 优先，缺省回退 tool） */

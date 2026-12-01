@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
@@ -117,13 +117,13 @@ describe('MemoryStoreRegistry维度联动', () => {
         expect(readFileSync(join(backupRoot, backups[0]!, name))).toEqual(bytes)
       expect(
         JSON.parse(readFileSync(join(backupRoot, backups[0]!, 'backup.json'), 'utf8')),
-      ).toMatchObject({ targetVersion: '0.9.2', format: 9 })
+      ).toMatchObject({ targetVersion: '0.9.4', format: 9 })
     } finally {
       registry.closeAll()
     }
   })
 
-  it('v10 已确认的 WAL 经中断续迁后可检索，后续启动保留新增数据', async () => {
+  it.each(['0.9.2', '0.9.4'])('续迁 %s 的中断记录，保留 v10 已确认的 WAL 和升级后的新增数据', async (version) => {
     const registry = fixture(2)
     const target = registry.resolveSharedStorePath('facts')
     const root = join(target, '../..')
@@ -141,8 +141,13 @@ describe('MemoryStoreRegistry维度联动', () => {
     mkdirSync(journal + '.install')
     await expect(migrateTriviumStores(root)).rejects.toThrow()
     expect(databaseFormat(target)).toBe(10)
-    const { backup } = JSON.parse(readFileSync(journal, 'utf8')) as { backup: string }
-    const archive = join(upgradeBackupPath(root, target), backup)
+    const { backup, checksum } = JSON.parse(readFileSync(journal, 'utf8'))
+    if (version === '0.9.2') {
+      // 旧版切换记录只有摘要，候选库仍按当时的版本归档。
+      writeFileSync(journal, JSON.stringify({ backup, checksum }))
+      renameSync(join(root, '.store-upgrades', '0.9.4'), join(root, '.store-upgrades', version))
+    }
+    const archive = join(root, '.store-upgrades', version, 'knowledge', 'facts.tdb', backup)
     expect(readFileSync(join(archive, 'facts.tdb.wal'))).toEqual(Buffer.from(saved.files['sample.tdb.wal']!, 'base64'))
     rmSync(journal + '.install', { recursive: true })
     // 模拟主文件已替换、索引和 WAL 尚未替换时掉电。

@@ -53,9 +53,12 @@ function readJson(root: string, file: string) {
 
 // 切换意图先于任何业务文件替换落盘。原始备份、转换结果、业务库三者各自独立。
 function publish(root: string, target: string, journal: string, verified?: Inventory): void {
-  const { backup, checksum } = readJson(root, journal) as { backup: string; checksum: string }
+  // 0.9.2 的切换记录未写入版本，其候选仍位于原版本的备份目录。
+  const { backup, checksum, version = '0.9.2' } = readJson(root, journal) as {
+    backup: string; checksum: string; version?: string
+  }
   if (!hex.test(backup) || !hex.test(checksum)) throw new Error('TRIVIUM_MIGRATION_INVALID_JOURNAL')
-  const converted = path.join(upgradeBackupPath(root, target), backup, 'converted')
+  const converted = path.join(upgradeBackupPath(root, target, version), backup, 'converted')
   const base = path.join(converted, 'database.tdb')
   assertManagedFilePath(root, base)
   const files = verified ?? inventory(base)
@@ -159,7 +162,7 @@ async function convert(root: string, target: string, format: number, binary: str
   const pending = journal + '.new'
   assertManagedFilePath(root, pending)
   rmSync(pending, { force: true })
-  const intent = { backup: path.basename(backup), checksum: fingerprint(files) }
+  const intent = { version: TRIVIUM_VERSION, backup: path.basename(backup), checksum: fingerprint(files) }
   writeFileSync(pending, JSON.stringify(intent), { flag: 'wx', mode: 0o600, flush: true })
   renameSync(pending, journal)
   syncDirectory(path.dirname(target))
