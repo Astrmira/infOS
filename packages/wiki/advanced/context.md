@@ -53,6 +53,10 @@ flowchart LR
 
 伙伴使用工具继续工作时，模型还会收到工具调用和结果。如果输入变得过长，运行过程会整理本次模型输入窗口中较早的内容，原有会话记录继续保存。特别大的工具结果可能以引用方式保留，供后续分段读取。
 
+工作模式会沿用上一轮保留的历史起点，继续向后追加；再次超限时才批量前移窗口，减少反复重组历史带来的缓存损耗。真正移除旧历史时，模型请求的前缀仍会变化。
+
+「系统设定 → 动态填充深度」还可以将最新的状态与检索资料前移到上一轮用户输入之前，默认贴近本轮输入。内容按本轮更新；没有可用的上一轮输入时，保持默认位置。前移会增加一部分缓存开销，上一轮越长，影响可能越大。
+
 长度统计是估算，不同模型服务的实际计算方式可能不同。界面显示的发送前估算基于当时已有的内容；记忆和知识自动召回完成后，实际发送内容可能有所变化。
 
 ## 编译清单是什么？
@@ -89,7 +93,7 @@ flowchart LR
 
 ## 源码入口
 
-- [上下文编译器](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/context/contextCompiler.ts)与[区域选择](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/context/contextRegionRuntime.ts)
-- [对话准备与预算估算](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/conversation/conversationTurnService.ts)、[运行中的窗口整理](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/context/promptWindow.ts)
-- [记忆召回](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/memory/eventMemoryService.ts)、[知识与事实召回](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/knowledge/knowledgeRecallService.ts)
-- [社交应用的独立编译流程](https://github.com/YoKONCy/infOS/blob/main/packages/apps/social/runtime/compiler.ts)
+- [上下文编译器](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/context/contextCompiler.ts)与[区域选择](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/context/contextRegionRuntime.ts)
+- [对话准备与预算估算](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/conversation/conversationTurnService.ts)、[运行中的窗口整理](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/context/promptWindow.ts)
+- [记忆召回](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/memory/eventMemoryService.ts)、[知识与事实召回](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/knowledge/knowledgeRecallService.ts)
+- [社交应用的独立编译流程](https://github.com/Astrmira/infOS/blob/main/packages/apps/social/runtime/compiler.ts)

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /** Workspace 文件树递归分支，使用统一的资源栏行高与语义色。 */
 import { PixelIcon } from '../pixel'
+import { t } from '../../i18n'
 import type { WorkspaceFileNode } from '../../api/modules/approvalsApi'
 import WorkspaceFileGlyph from './WorkspaceFileGlyph.vue'
 import { workspaceFileIconKind } from './workspacePreview'
@@ -51,6 +52,13 @@ function forwardContextMenu(event: MouseEvent, node: WorkspaceTreeNode): void {
           class="tree-loading"
         />
       </button>
+      <button
+        type="button"
+        class="tree-menu-trigger"
+        :title="t('ui.workspace', '操作：{0}', [node.name])"
+        :aria-label="t('ui.workspace', '操作：{0}', [node.name])"
+        @click.stop="emit('contextmenu', $event, node)"
+      >⋯</button>
       <WorkspaceTreeBranch
         v-if="node.expanded && node.children"
         :nodes="node.children"
@@ -63,12 +71,32 @@ function forwardContextMenu(event: MouseEvent, node: WorkspaceTreeNode): void {
 </template>
 
 <style scoped>
+.tree-branch > div {
+  position: relative;
+}
+.tree-menu-trigger {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 30px;
+  height: 29px;
+  border: 0;
+  background: transparent;
+  color: var(--ui-text-secondary);
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .tree-row:not(:hover, :focus-visible) + .tree-menu-trigger:not(:hover, :focus-visible) {
+    opacity: 0;
+  }
+}
 .tree-row {
   display: flex;
   width: 100%;
   min-height: 29px;
   align-items: center;
   gap: 7px;
+  padding-right: 32px;
   margin: 0;
   border: 0;
   border-left: 2px solid transparent;

@@ -6,15 +6,15 @@ import { useNotificationStore } from '../../../stores/useNotificationStore'
 import { logger } from '../../../lib/logger'
 import { PButton, PDialog, PixelIcon, PSwitch } from '../../pixel'
 import RagNumberControl from './RagNumberControl.vue'
+import RagChannelFields from './RagChannelFields.vue'
+import RagBasicRelevanceFields from './RagBasicRelevanceFields.vue'
 
 const emit = defineEmits<{ back: [] }>()
 type Section = 'desktop' | 'group' | 'advanced'
 type ExtensionKey =
   | 'enableFista'
   | 'enableDpp'
-  | 'enableContextRnn'
   | 'enableLeiden'
-  | 'enableFeedback'
 const section = ref<Section>('desktop')
 const config = ref<MemoryRuntimeConfig | null>(null)
 const saved = ref('')
@@ -32,12 +32,12 @@ const activeChannel = computed(() => (section.value === 'group' ? 'group' : 'des
 const sections = computed(() => [
   { id: 'desktop' as const, icon: 'desktop', label: t('ui.rag', '桌面对话') },
   { id: 'group' as const, icon: 'chat', label: t('ui.rag', '据点群聊') },
-  { id: 'advanced' as const, icon: 'link', label: t('ui.rag', '高级检索') },
+  { id: 'advanced' as const, icon: 'link', label: t('ui.rag', '检索策略') },
 ])
 const currentLabel = computed(() => sections.value.find((item) => item.id === section.value)?.label)
 const currentDescription = computed(() =>
   section.value === 'advanced'
-    ? t('ui.rag', '高级检索参数由两个场景共用')
+    ? t('ui.rag', '基础与高级检索参数由两个场景共用')
     : section.value === 'group'
       ? t('ui.rag', '仅影响据点群聊')
       : t('ui.rag', '桌面对话与轻量陪伴共用'),
@@ -58,26 +58,14 @@ const extensions = computed<
     tag: 'DPP',
   },
   {
-    key: 'enableContextRnn',
-    label: t('ui.rag', '对话轨迹'),
-    description: t('ui.rag', '参考近期对话调整检索方向'),
-    tag: 'ContextRNN',
-  },
-  {
     key: 'enableLeiden',
     label: t('ui.rag', '事件聚类'),
     description: t('ui.rag', '利用相关事件分组辅助检索'),
     tag: 'Leiden',
   },
-  {
-    key: 'enableFeedback',
-    label: t('ui.rag', '反馈学习'),
-    description: t('ui.rag', '根据记忆引用情况调整检索'),
-    tag: '',
-  },
 ])
 
-// 与后端依赖关系保持一致：关闭主管线会关闭子模块，反馈依赖对话轨迹。
+// 与后端依赖关系保持一致，关闭主管线时同步关闭检索增强。
 watch(
   () => config.value?.advanced.enableSaPpr,
   (enabled) => {
@@ -85,16 +73,7 @@ watch(
     const advanced = config.value.advanced
     advanced.enableFista = false
     advanced.enableDpp = false
-    advanced.enableContextRnn = false
     advanced.enableLeiden = false
-    advanced.enableFeedback = false
-  },
-  { flush: 'sync' },
-)
-watch(
-  () => config.value?.advanced.enableContextRnn,
-  (enabled) => {
-    if (!enabled && config.value) config.value.advanced.enableFeedback = false
   },
   { flush: 'sync' },
 )
@@ -247,41 +226,17 @@ onBeforeUnmount(() => {
             {{ t('ui.rag', '保存失败，请重试') }}
           </p>
           <fieldset class="rag-fields" :disabled="saving" :aria-busy="saving">
-            <template v-if="section !== 'advanced'">
-              <div class="rag-switch-row rag-switch-row--featured">
-                <span class="rag-feature-icon"><PixelIcon name="search" size="md" /></span>
-                <div class="rag-row-copy">
-                  <label :id="`rag-auto-${activeChannel}`">{{ t('ui.rag', '自动召回') }}</label>
-                  <p>{{ t('ui.rag', '对话时查找相关长期记忆') }}</p>
-                </div>
-                <PSwitch
-                  v-model="config.channels[activeChannel].enableAutoRag"
-                  :aria-labelledby="`rag-auto-${activeChannel}`"
-                />
-              </div>
-              <div class="rag-number-grid">
-                <RagNumberControl
-                  :id="`rag-context-${activeChannel}`"
-                  v-model="config.channels[activeChannel].contextPairs"
-                  :label="t('ui.rag', '最近对话轮数')"
-                  :description="t('ui.rag', '保留在上下文中的完整对话轮数')"
-                  :min="1"
-                  :max="100"
-                  :unit="t('ui.rag', '轮')"
-                />
-                <RagNumberControl
-                  :id="`rag-limit-${activeChannel}`"
-                  v-model="config.channels[activeChannel].retrievalLimit"
-                  :label="t('ui.rag', '召回事件数')"
-                  :description="t('ui.rag', '每次检索带回的相关记忆数量')"
-                  :min="1"
-                  :max="30"
-                  :unit="t('ui.rag', '条')"
-                  :disabled="!config.channels[activeChannel].enableAutoRag"
-                />
-              </div>
-            </template>
+            <RagChannelFields
+              v-if="section !== 'advanced'"
+              :key="activeChannel"
+              v-model:channel="config.channels[activeChannel]"
+              :channel-id="activeChannel"
+            />
             <template v-else>
+              <RagBasicRelevanceFields
+                v-model:basic="config.basic"
+                :advanced-enabled="config.advanced.enableSaPpr"
+              />
               <div class="rag-switch-row rag-switch-row--featured">
                 <span class="rag-feature-icon"><PixelIcon name="link" size="md" /></span>
                 <div class="rag-row-copy">
@@ -338,11 +293,7 @@ onBeforeUnmount(() => {
                     v-for="option in extensions"
                     :key="option.key"
                     class="rag-switch-row"
-                    :class="{
-                      'is-disabled':
-                        !config.advanced.enableSaPpr ||
-                        (option.key === 'enableFeedback' && !config.advanced.enableContextRnn),
-                    }"
+                    :class="{ 'is-disabled': !config.advanced.enableSaPpr }"
                   >
                     <div class="rag-row-copy">
                       <label :id="`rag-option-${option.key}`">
@@ -350,19 +301,11 @@ onBeforeUnmount(() => {
                         <span v-if="option.tag" class="rag-tag">{{ option.tag }}</span>
                       </label>
                       <p>{{ option.description }}</p>
-                      <small
-                        v-if="option.key === 'enableFeedback' && !config.advanced.enableContextRnn"
-                      >
-                        {{ t('ui.rag', '需先开启对话轨迹') }}
-                      </small>
                     </div>
                     <PSwitch
                       v-model="config.advanced[option.key]"
                       :aria-labelledby="`rag-option-${option.key}`"
-                      :disabled="
-                        !config.advanced.enableSaPpr ||
-                        (option.key === 'enableFeedback' && !config.advanced.enableContextRnn)
-                      "
+                      :disabled="!config.advanced.enableSaPpr"
                     />
                   </div>
                 </div>

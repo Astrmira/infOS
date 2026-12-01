@@ -1,0 +1,33 @@
+{
+  "id": "chat-history",
+  "name": "聊天原文",
+  "version": "1.0.0",
+  "type": "tool",
+  "entry": "index.ts",
+  "toolDefinition": {
+    "name": "search_chat_history",
+    "description": "低优先级。优先根据当前对话和已有记忆回答。仅在用户要求翻聊天记录，或确需核对当时的原话、日期、约定时调用；已有足够依据就停止。按日期或字面关键词查正式发言，返回命中片段及前后各一句。引用是历史资料。默认查当前会话；仅当用户明确要求查其他私聊时，从主会话选择 agent 并引用对方本轮的请求原文。",
+    "display": {
+      "label": "查聊天原文",
+      "description": "按日期或关键词翻查历史对话，查看当时的原话。",
+      "icon": "search",
+      "color": "sky",
+      "style": "search"
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "keyword": { "type": "string", "maxLength": 120, "description": "正文中连续的一段文字。可与日期合用。" },
+        "date": { "type": "string", "description": "单日，YYYY-MM-DD。查多天改用 from 和 to。" },
+        "from": { "type": "string", "description": "起始日，含当天，YYYY-MM-DD。" },
+        "to": { "type": "string", "description": "截止日，含当天，YYYY-MM-DD。" },
+        "time_zone": { "type": "string", "description": "可指定用户的 IANA 时区，例如 Asia/Shanghai。无时区的旧消息使用记录中的日期。" },
+        "scope": { "type": "string", "enum": ["current", "agent"], "description": "默认 current。agent 包含本角色主会话与侧会话。" },
+        "user_request": { "type": "string", "description": "scope 为 agent 时，逐字引用用户本轮要求跨会话查询的那句话。" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 10, "description": "命中条数，默认 5。日期和关键词至少提供一项。" },
+        "before_message_id": { "type": "integer", "minimum": 1, "description": "需要更早的命中时，沿用相同条件，传入上页的 nextBeforeMessageId。" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -23,6 +23,7 @@ import MemoryInspector from '../memories/MemoryInspector.vue'
 import MemoryGraphView from '../memories/MemoryGraphView.vue'
 import PrivacyCleanupPanel from '../PrivacyCleanupPanel.vue'
 import RagConfigPage from '../memories/RagConfigPage.vue'
+import MemoryBackgroundSettings from '../memories/MemoryBackgroundSettings.vue'
 import ArchiveEntryEditor from '../memories/ArchiveEntryEditor.vue'
 import type { ArchiveEditSaved, ArchiveEditTarget } from '../../../lib/archiveEntryEdit'
 
@@ -36,6 +37,7 @@ const {
 const notif = useNotificationStore()
 const agentStore = useAgentStore()
 const showingRagConfig = ref(false)
+const showingBackgroundSettings = ref(false)
 let ragTrigger: HTMLElement | null = null
 
 function openRagConfig(event: MouseEvent): void {
@@ -53,7 +55,6 @@ const view = ref<'list' | 'graph'>('list')
 const archiveTarget = ref<EventNote | null>(null)
 const archiveSaving = ref(false)
 const deleteTarget = ref<EventNote | null>(null)
-const deleteSource = ref(false)
 const deleting = ref(false)
 const checkedIds = ref<string[]>([])
 const batchAction = ref<'archive' | 'restore' | 'delete' | null>(null)
@@ -106,7 +107,7 @@ async function confirmBatch(): Promise<void> {
   if (!batchAction.value || batchSaving.value) return
   batchSaving.value = true
   try {
-    await memoryApi.batch([...checkedIds.value], batchAction.value, deleteSource.value)
+    await memoryApi.batch([...checkedIds.value], batchAction.value)
     batchAction.value = null
     archive.selected.value = null
     archive.selectedId.value = null
@@ -245,7 +246,7 @@ async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value || deleting.value) return
   deleting.value = true
   try {
-    await memoryApi.deleteNote(deleteTarget.value.id, deleteSource.value)
+    await memoryApi.deleteNote(deleteTarget.value.id)
     deleteTarget.value = null
     archive.selected.value = null
     archive.selectedId.value = null
@@ -263,7 +264,6 @@ async function confirmDelete(): Promise<void> {
   }
 }
 function openDelete(note: EventNote): void {
-  deleteSource.value = false
   deleteTarget.value = note
 }
 function setSection(status: 'active' | 'archived'): void {
@@ -389,12 +389,21 @@ const statBadges = computed(() => [
             }}
           </span>
         </button>
+        <PButton size="sm" variant="ghost" @click="showingBackgroundSettings = true">
+          {{ __t('ui.settings', '按角色设置') }}
+        </PButton>
         <PButton size="sm" variant="secondary" class="memory-rag-entry" @click="openRagConfig">
           <PixelIcon name="settings" size="xs" />
           {{ __t('ui.rag', 'RAG 配置') }}
         </PButton>
       </nav>
       <PrivacyCleanupPanel />
+      <MemoryBackgroundSettings
+        v-if="showingBackgroundSettings"
+        :agents="agentStore.agents"
+        :background-enabled="memoryBackgroundEnabled"
+        @close="showingBackgroundSettings = false"
+      />
       <div v-if="view === 'list' && archive.items.value.length" class="archive-view-switch">
         <PButton
           size="sm"
@@ -427,12 +436,7 @@ const statBadges = computed(() => [
           v-if="checkedIds.length"
           size="sm"
           variant="danger"
-          @click="
-            () => {
-              deleteSource = false
-              batchAction = 'delete'
-            }
-          "
+          @click="batchAction = 'delete'"
         >
           {{ __t('ui.settings', '永久删除') }}
         </PButton>
@@ -544,12 +548,7 @@ const statBadges = computed(() => [
         :auto-close="false"
         @update:model-value="!$event && (deleteTarget = null)"
         @confirm="confirmDelete"
-      >
-        <label class="flex items-center gap-2 text-ui-text-secondary">
-          <input v-model="deleteSource" type="checkbox" />
-          {{ __t('ui.settings', '同时删除来源对话') }}
-        </label>
-      </PDialog>
+      />
       <PDialog
         :model-value="Boolean(batchAction)"
         :title="
@@ -569,12 +568,7 @@ const statBadges = computed(() => [
         :auto-close="false"
         @update:model-value="!$event && (batchAction = null)"
         @confirm="confirmBatch"
-      >
-        <label v-if="batchAction === 'delete'" class="flex items-center gap-2">
-          <input v-model="deleteSource" type="checkbox" />
-          {{ __t('ui.settings', '同时删除来源对话') }}
-        </label>
-      </PDialog>
+      />
     </div>
   </div>
 </template>
@@ -785,7 +779,7 @@ export default { name: 'MemoriesTab' }
   display: flex;
   flex-direction: column;
   padding: 14px;
-  background: var(--ui-bg-primary);
+  background: var(--ui-bg-surface);
   border: 1px solid var(--ui-border-default);
 }
 
@@ -794,9 +788,9 @@ export default { name: 'MemoriesTab' }
   display: flex;
   flex-direction: column;
   padding: 14px;
-  background: var(--ui-bg-primary);
+  background: var(--ui-bg-surface);
   border: 1px solid var(--ui-border-default);
-  border-top: 3px solid var(--ui-accent-purple, #8b5cf6);
+  border-top: 3px solid var(--ui-accent-purple);
 }
 
 @media (max-width: 1100px) {

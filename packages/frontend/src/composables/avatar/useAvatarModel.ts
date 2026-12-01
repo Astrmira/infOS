@@ -556,9 +556,8 @@ export function useAvatarModel() {
       ensureCurrent()
       loading.value = true
       errorMsg.value = ''
-      // YSM 模型强制合并通用场景摆件过滤模式：不依赖落盘 manifest 是否已用
-      // 最新模式重新生成，保证"纯人物"通用机制对任何 YSM 模型始终生效。
-      if (manifest.source === 'ysm') {
+      // 传统游戏模型剔除场景摆件，完整桌宠骨架按作者交付的几何加载。
+      if (manifest.source === 'ysm' && !manifest.preserveSkeleton) {
         manifest = {
           ...manifest,
           boneFilterPatterns: mergeSceneFilters(manifest.boneFilterPatterns),
@@ -604,7 +603,7 @@ export function useAvatarModel() {
       ensureCurrent()
 
       // 几何启发式：移除离角色主体过远的场景组件（命名过滤的通用兜底）
-      if (effectiveManifest.source === 'ysm') {
+      if (effectiveManifest.source === 'ysm' && !effectiveManifest.preserveSkeleton) {
         const removedCount = removeDistantSceneryBones(rootGroup)
         if (removedCount > 0) {
           logger.info(

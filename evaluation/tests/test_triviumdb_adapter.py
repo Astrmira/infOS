@@ -97,5 +97,5 @@ def test_TDB缺少绑定时给出安装提示(monkeypatch, tmp_path):
         raise ModuleNotFoundError(name)
 
     monkeypatch.setattr("infos_eval.adapter.triviumdb.importlib.import_module", missing_module)
-    with pytest.raises(RuntimeError, match="pip install triviumdb==0.7.4"):
+    with pytest.raises(RuntimeError, match=r'pip install "\.\[triviumdb\]"'):
         adapter.build(tuple(dataset.corpus()), artifact_dir=tmp_path / "index")

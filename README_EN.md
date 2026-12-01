@@ -11,13 +11,13 @@
   <h3>Let AI become a truly warm companion</h3>
   <p>A digital home for personality, memory, and action. A companion to talk with — and bring your ideas to life.</p>
   <p>
-    <a href="https://github.com/YoKONCy/infOS/releases/latest"><img src="https://img.shields.io/github/v/release/YoKONCy/infOS?style=flat-square&amp;label=Release&amp;labelColor=252737&amp;color=9b87cf" alt="Latest release" /></a>
-    <a href="https://github.com/YoKONCy/infOS/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/YoKONCy/infOS/ci.yml?branch=main&amp;style=flat-square&amp;logo=githubactions&amp;logoColor=white&amp;label=CI&amp;labelColor=252737" alt="CI workflow status" /></a>
-    <a href="./LICENSE"><img src="https://img.shields.io/github/license/YoKONCy/infOS?style=flat-square&amp;label=License&amp;labelColor=252737&amp;color=789cce" alt="Apache-2.0 license" /></a>
-    <a href="https://github.com/YoKONCy/infOS/releases"><img src="https://img.shields.io/github/downloads/YoKONCy/infOS/total?style=flat-square&amp;label=Downloads&amp;labelColor=252737&amp;color=c78faf" alt="Total release downloads" /></a>
-    <a href="https://github.com/YoKONCy/infOS/stargazers"><img src="https://img.shields.io/github/stars/YoKONCy/infOS?style=flat-square&amp;logo=github&amp;labelColor=252737&amp;color=b5a0da" alt="GitHub Stars" /></a>
+    <a href="https://github.com/Astrmira/infOS/releases/latest"><img src="https://img.shields.io/github/v/release/Astrmira/infOS?style=flat-square&amp;label=Release&amp;labelColor=252737&amp;color=9b87cf" alt="Latest release" /></a>
+    <a href="https://github.com/Astrmira/infOS/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Astrmira/infOS/ci.yml?branch=main&amp;style=flat-square&amp;logo=githubactions&amp;logoColor=white&amp;label=CI&amp;labelColor=252737" alt="CI workflow status" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/github/license/Astrmira/infOS?style=flat-square&amp;label=License&amp;labelColor=252737&amp;color=789cce" alt="Apache-2.0 license" /></a>
+    <a href="https://github.com/Astrmira/infOS/releases"><img src="https://img.shields.io/github/downloads/Astrmira/infOS/total?style=flat-square&amp;label=Downloads&amp;labelColor=252737&amp;color=c78faf" alt="Total release downloads" /></a>
+    <a href="https://github.com/Astrmira/infOS/stargazers"><img src="https://img.shields.io/github/stars/Astrmira/infOS?style=flat-square&amp;logo=github&amp;labelColor=252737&amp;color=b5a0da" alt="GitHub Stars" /></a>
   </p>
-  <p><a href="#quick-start"><b>Download</b></a>　 /　 <a href="https://wiki.perofamily.top"><b>Documentation</b></a>　 /　 <a href="#sub-apps"><b>Explore sub-apps</b></a>　 /　 <a href="https://github.com/YoKONCy/infOS/issues"><b>Feedback</b></a></p>
+  <p><a href="#quick-start"><b>Download</b></a>　 /　 <a href="https://wiki.perofamily.top"><b>Documentation</b></a>　 /　 <a href="#sub-apps"><b>Explore sub-apps</b></a>　 /　 <a href="https://github.com/Astrmira/infOS/issues"><b>Feedback</b></a></p>
 </div>
 
 <br />
@@ -364,9 +364,7 @@ Vector and graph storage use the upstream **TriviumDB** npm package; TypeScript 
                                             ├─ SA-PPR diffusion          node count/token budget enforced
                                             ├─ FISTA residual search
                                             ├─ DPP diversity
-                                            ├─ ContextRNN bias
-                                            ├─ Leiden community boost
-                                            └─ Online feedback learning
+                                            └─ Leiden community boost
                          │                         │
                          └────────────┬────────────┘
                                       ▼
@@ -409,64 +407,31 @@ infOS separates “automatic memory recall” from “Agent-initiated graph quer
 | **Automatic RAG** | Context compilation for each turn | Vector + BM25 by default; optional SA-PPR pipeline under Core Memory → RAG Configuration → Advanced Retrieval | Always adds the physical timeline tail and each hit's direct predecessor without consuming `top_k` |
 | **Active graph query** | `query_event_notes` tool | Deterministic BFS | Strict direction, edge-label, maximum-depth, maximum-node, and return-token budgets; unaffected by the SA-PPR switch |
 
-Advanced automatic RAG calls TriviumDB `searchAdvanced()`. `Enable SA-PPR advanced pipeline` is the master switch. When it is off, both frontend and backend force FISTA, DPP, ContextRNN, Leiden, and the feedback loop off.
+Advanced automatic RAG calls TriviumDB `searchAdvanced()`. `Enable SA-PPR advanced pipeline` is the master switch, with separate switches for FISTA, DPP, and Leiden.
 
-| Module | Purpose | Configuration relationship |
-| :--- | :--- | :--- |
-| SA-PPR | Diffuse from vector anchors through event relations to recall graph-related but semantically distant events | Master switch; diffusion depth, teleport probability, and minimum score are configurable |
-| FISTA | Recover weak residual signals unexplained by the base candidates | Depends on SA-PPR; independently switchable |
-| DPP | Reduce semantic redundancy among final candidates | Depends on SA-PPR; independently switchable |
-| ContextRNN | Generate an Embedding-sized `diffusionBias` from the current dialog trajectory | Depends on SA-PPR; independently switchable |
-| Leiden | Discover event communities and boost them using the Query or ContextRNN direction | Depends on SA-PPR; independently switchable |
-| Feedback loop | After a reply is successfully persisted, train minGRU and output weights from implicit memory-use signals | Depends on SA-PPR; independently switchable |
+| Module | Responsibility | Configuration |
+| --- | --- | --- |
+| SA-PPR | Retrieve through the event graph using the current query vector | Advanced pipeline master switch |
+| FISTA | Supplement weaker associations from residual signals | Requires SA-PPR; independently switchable |
+| DPP | Reduce semantic repetition among retrieved results | Requires SA-PPR; independently switchable |
+| Leiden | Discover event communities and weight them using the current query vector | Requires SA-PPR; independently switchable |
 
 <details>
-<summary><b>Go deeper: ContextRNN, Leiden, and the retrieval feedback loop</b></summary>
+<summary><b>Go deeper — query-driven advanced retrieval</b></summary>
 
-### Three Cognitive Components of Advanced Automatic RAG
-
-Each component handles one thing: **ContextRNN** senses "what we're talking about now", **Leiden clustering** automatically groups memories by topic, and the **feedback loop** corrects itself afterward.
-
-#### A. ContextRNN — Dialog Trajectory Awareness (minGRU)
-
-It acts as a continuously updated dialog-direction sensor. When SA-PPR and ContextRNN are enabled, each automatic RAG query updates a lightweight **minGRU** hidden state (256 dimensions), then projects it into a diffusion bias matching the current Embedding dimension:
-
-```
-  z_t = σ(W_z @ x_t)                    Gate
-  h̃_t = W_h @ x_t                      Candidate state
-  h_{t+1} = (1 - z_t) ⊙ h_t + z_t ⊙ h̃_t   State update
-```
-
-- **Generate diffusion bias**: `diffusionBias = W_out × h_t`, passed to TriviumDB to steer SA-PPR diffusion
-- **Dynamic input dimension**: Projection matrices follow the current Memory Store Embedding dimension instead of assuming 1536
-- **State persistence**: Checkpoint every minute and save hidden states plus online-learned weights on shutdown
-- **Implementation**: Retrieval-domain TypeScript minGRU + `ContextRnn`
-
-#### B. Leiden Clustering — Automatic Community Discovery
-
-Automatic RAG can call TriviumDB `leidenCluster()` to discover event communities. It measures each centroid against the Query/ContextRNN direction and uses that affinity as an advanced-candidate ranking boost. When ContextRNN is disabled, Leiden still works independently with the Query Embedding.
-
-#### C. Retrieval Feedback Loop — Implicit Signal Collection
-
-Feedback applies only to advanced automatic-RAG hits for the current Pair. Traces are isolated by Pair ID so concurrent Threads cannot overwrite each other. After the Assistant reply is successfully persisted, the system derives implicit positive or negative feedback from whether event topics/participants appear in the reply, then updates minGRU and the output matrix online. Ephemeral turns do not train, and training failures never fail an already completed reply.
-
-#### Advanced Automatic-RAG Real-time Flow
+Leiden clustering uses TriviumDB `leidenCluster()` to obtain event communities and their centroids. Affinity between the current query vector and those centroids contributes to candidate ranking. Each query reads the current retrieval configuration. Retrieval revisions invalidate in-flight results when memories are deleted or restored.
 
 ```text
-  User input ──→ Query Embedding
-                 ├─ Optional ContextRNN update and diffusionBias
-                 ├─ TriviumDB searchAdvanced
-                 │  ├─ Vector/text anchoring
-                 │  ├─ Optional FISTA
-                 │  ├─ SA-PPR graph diffusion
-                 │  └─ Optional DPP
-                 ├─ Optional Leiden community boost
-                 ├─ Select top_k
-                 ├─ Add timeline tail and direct predecessors
-                 └─ Prompt injection → LLM → optional Pair-level feedback training
+Current query → Embedding → searchAdvanced()
+                              ├─ SA-PPR graph diffusion
+                              ├─ Optional FISTA residual expansion
+                              └─ Optional DPP diversity selection
+                            → Optional Leiden community weighting
+                            → Timeline supplements and token-budget selection
+                            → ContextCompiler assembly
 ```
 
-> This flow belongs only to automatic RAG. `query_event_notes` always uses deterministic BFS and never passes through ContextRNN, SA-PPR, Leiden, FISTA, DPP, or feedback training.
+The `query_event_notes` tool performs deterministic BFS graph queries with edge-type, direction, and output-budget controls.
 
 </details>
 
@@ -606,7 +571,7 @@ infOS provides a one-command Docker Compose deployment backed by prebuilt GHCR i
 
 ```bash
 # Download the deployment file from the latest Release
-curl -LO https://github.com/YoKONCy/infOS/releases/latest/download/docker-compose.yml
+curl -LO https://github.com/Astrmira/infOS/releases/latest/download/docker-compose.yml
 
 # Pull and start the pinned Backend + Frontend images
 docker compose up -d
@@ -624,8 +589,8 @@ docker compose up -d
 
 | Container | Image | Default ports |
 | :--- | :--- | :--- |
-| `backend` | `ghcr.io/yokoncy/infos-backend:<version>` | `:9120` (API), `:9121` (capability channel) |
-| `frontend` | `ghcr.io/yokoncy/infos-frontend:<version>` | `:3000` (Web) |
+| `backend` | `ghcr.io/astrmira/infos-backend:<version>` | `:9120` (API), `:9121` (capability channel) |
+| `frontend` | `ghcr.io/astrmira/infos-frontend:<version>` | `:3000` (Web) |
 
 Data is persisted in the `infos-data` and `infos-workspaces` Docker volumes. You may set `INFOS_WEB_PORT`, `INFOS_PORT`, `INFOS_CAPABILITY_PORT`, `INFOS_LOG_LEVEL`, and `INFOS_API_TOKEN` before startup. The repository-root `docker-compose.yml` remains available for developers who want to build local images from source.
 
@@ -641,11 +606,11 @@ Data is persisted in the `infos-data` and `infos-workspaces` Docker volumes. You
       <sub>08 / HELLO, COMPANION</sub>
       <h3>Choose a companion. Start your story.</h3>
       <ol>
-        <li>Download the latest <a href="https://github.com/YoKONCy/infOS/releases/latest">Windows release</a>.</li>
+        <li>Download the latest <a href="https://github.com/Astrmira/infOS/releases/latest">Windows release</a>.</li>
         <li>Install to a path without CJK characters.</li>
         <li>Run <b>萌动链接：PeroperoChat！.exe</b>, then choose a companion and launch mode in the launcher.</li>
       </ol>
-      <p><a href="https://github.com/YoKONCy/infOS/releases/latest"><b>Get the latest release →</b></a></p>
+      <p><a href="https://github.com/Astrmira/infOS/releases/latest"><b>Get the latest release →</b></a></p>
     </td>
     <td width="66%" valign="top"><a href=".github/assets/showcase-launcher.png"><img src=".github/assets/showcase-launcher.png" width="100%" alt="Light infOS launcher showing companion selection and service checks" /></a></td>
   </tr>
@@ -663,7 +628,7 @@ Data is persisted in the `infos-data` and `infos-workspaces` Docker volumes. You
 #### Step 1: Clone the repository
 
 ```bash
-git clone https://github.com/YoKONCy/infOS.git
+git clone https://github.com/Astrmira/infOS.git
 cd infOS
 ```
 
@@ -732,7 +697,7 @@ Create an empty `.portable` file in the same directory as the `.exe`. The app wi
 
 ## 11 · Love & Community
 
-<p><a href="./LICENSE"><img src="https://img.shields.io/badge/Open_Source-Apache_2.0-9b87cf?style=flat-square&amp;labelColor=252737" alt="Apache-2.0 open source project" /></a>　<a href="https://github.com/YoKONCy/infOS/pulls">Contribute code</a> · <a href="https://github.com/YoKONCy/infOS/issues">Share ideas</a> · <a href="https://wiki.perofamily.top">Improve the docs</a></p>
+<p><a href="./LICENSE"><img src="https://img.shields.io/badge/Open_Source-Apache_2.0-9b87cf?style=flat-square&amp;labelColor=252737" alt="Apache-2.0 open source project" /></a>　<a href="https://github.com/Astrmira/infOS/pulls">Contribute code</a> · <a href="https://github.com/Astrmira/infOS/issues">Share ideas</a> · <a href="https://wiki.perofamily.top">Improve the docs</a></p>
 
 **infOS and PeroperoChat are completely non-profit open source projects.**
 
@@ -753,8 +718,8 @@ We are a group of developers who love AI, anime culture, and technology. We buil
 
 One person's idea can be a starting point; a community's participation carries it further. Whether you develop, design, create, or simply want to share your experience, you are welcome to help shape the future of infOS and its desktop companions.
 
-<a href="https://github.com/YoKONCy/infOS/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=YoKONCy/infOS" alt="infOS GitHub contributors, updated automatically from contribution records" />
+<a href="https://github.com/Astrmira/infOS/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=Astrmira/infOS" alt="infOS GitHub contributors, updated automatically from contribution records" />
 </a>
 
 <sub>This display updates automatically from GitHub contribution records. Click the avatars to see the full list. We also thank everyone contributing ideas, testing, documentation, and creative work, and look forward to welcoming more contributors.</sub>
@@ -773,16 +738,16 @@ Thank you to the following model creators for giving virtual companions expressi
 
 ### Watch it grow with us
 
-<a href="https://star-history.com/#YoKONCy/infOS&amp;Date">
+<a href="https://star-history.com/#Astrmira/infOS&amp;Date">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=YoKONCy/infOS&amp;type=Date&amp;theme=dark" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=YoKONCy/infOS&amp;type=Date" />
-    <img src="https://api.star-history.com/svg?repos=YoKONCy/infOS&amp;type=Date" width="100%" alt="infOS GitHub star history" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Astrmira/infOS&amp;type=Date&amp;theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Astrmira/infOS&amp;type=Date" />
+    <img src="https://api.star-history.com/svg?repos=Astrmira/infOS&amp;type=Date" width="100%" alt="infOS GitHub star history" />
   </picture>
 </a>
 
 <p align="center"><b>Solid infrastructure. A warm digital life.</b><br /><sub>Infrastructure · Infomorph · Infinity</sub></p>
-<p align="center"><a href="#top">Back to top ↑</a> · <a href="https://github.com/YoKONCy/infOS/releases/latest">Download infOS</a> · <a href="https://store.steampowered.com/app/4457100">Meet PeroperoChat on Steam</a></p>
+<p align="center"><a href="#top">Back to top ↑</a> · <a href="https://github.com/Astrmira/infOS/releases/latest">Download infOS</a> · <a href="https://store.steampowered.com/app/4457100">Meet PeroperoChat on Steam</a></p>
 
 <!--
   🐾 "Meow! If you found this, you're officially a friend of Pero."

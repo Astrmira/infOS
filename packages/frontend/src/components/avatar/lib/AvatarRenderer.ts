@@ -150,6 +150,7 @@ export class AvatarRenderer {
       if (!localBoneMap.has(boneName)) {
         const boneGroup = new THREE.Group()
         boneGroup.name = boneName
+        boneGroup.visible = !boneData.neverRender
         boneGroup.userData = {
           pivot: boneData.pivot,
           rotation: boneData.rotation,

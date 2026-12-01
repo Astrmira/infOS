@@ -25,11 +25,16 @@ import {
 import { watch, computed, ref, nextTick } from 'vue'
 import { modelEditorFieldLabel } from '../../../lib/modelEditor'
 import {
+  assistantPrefillEffectText,
+  assistantPrefillSupportOptions,
+} from '../../../lib/assistantPrefillCapability'
+import {
   useModelConfig,
   TASK_SLOTS,
   type LlmModel,
 } from '../../../composables/dashboard/useModelConfig'
 import BrandIcon from '../../brands/BrandIcon.vue'
+import RemoteModelField from '../RemoteModelField.vue'
 import BrandSelect, { type BrandSelectOption } from '../../brands/BrandSelect.vue'
 import { resolveModelBrand, resolveProviderBrand } from '../../../lib/modelBrands'
 import { useDashboardContext } from '../../../composables/dashboard'
@@ -38,6 +43,7 @@ import { getApiBaseUrl } from '../../../api/transport'
 import IndexMaintenancePanel from '../IndexMaintenancePanel.vue'
 import ModelFallbackDialog from '../ModelFallbackDialog.vue'
 import ProviderConnectionsDialog from '../ProviderConnectionsDialog.vue'
+import MotionList from '../../motion/MotionList.vue'
 import {
   DEFAULT_DESKTOP_REACT_MAX_TURNS,
   usesReasoningLevels,
@@ -183,6 +189,19 @@ const connectionApiBase = computed(() =>
   editorForm.value.connectionOverride
     ? (editorForm.value.apiBase ?? '')
     : (selectedConnection.value?.apiBase ?? ''),
+)
+// 与后端共用同一套能力规则，提示当前组合下预填充是否真的会发送。
+const assistantPrefillEffect = computed(() =>
+  assistantPrefillEffectText({
+    provider: selectedConnection.value?.brand ?? editorForm.value.provider,
+    protocol: editorProtocol.value,
+    modelId: editorForm.value.modelId,
+    apiBase: connectionApiBase.value,
+    wireApi: editorForm.value.wireApi,
+    reasoningDialect: editorForm.value.reasoningDialect,
+    reasoningEffort: editorForm.value.reasoningEffort,
+    assistantPrefill: editorForm.value.assistantPrefill,
+  }),
 )
 const connectionSummaryBrand = computed(() =>
   resolveProviderBrand(selectedConnection.value?.brand, connectionApiBase.value),
@@ -357,7 +376,7 @@ const modelChoices = computed<BrandSelectOption[]>(() =>
 const mainModelBrand = computed(() =>
   resolveModelBrand(models.value.find((model) => model.id === mainModelId.value)?.modelId),
 )
-const taskModelChoices = computed<BrandSelectOption[]>(() => [
+const mainModelChoices = computed<BrandSelectOption[]>(() => [
   {
     get label() {
       return __t('ui.settings', '跟随主模型')
@@ -367,13 +386,12 @@ const taskModelChoices = computed<BrandSelectOption[]>(() => [
   },
   ...modelChoices.value,
 ])
-const agentModelChoices = computed<BrandSelectOption[]>(() => [
+const backgroundTaskModelChoices = computed<BrandSelectOption[]>(() => [
   {
     get label() {
-      return __t('ui.settings', '跟随主模型')
+      return __t('ui.settings', '跟随角色模型')
     },
     value: '',
-    brand: mainModelBrand.value,
   },
   ...modelChoices.value,
 ])
@@ -384,17 +402,6 @@ const visionModelChoices = computed<BrandSelectOption[]>(() =>
     brand: resolveModelBrand(model.modelId),
   })),
 )
-function choicesForModelIds(ids: string[]): BrandSelectOption[] {
-  return ids.map((modelId) => ({
-    label: modelId,
-    value: modelId,
-    brand: resolveModelBrand(modelId),
-  }))
-}
-const remoteModelChoices = computed(() => choicesForModelIds(remoteModels.value))
-const embeddingModelChoices = computed(() => choicesForModelIds(remoteEmbeddingModels.value))
-const rerankerModelChoices = computed(() => choicesForModelIds(remoteRerankerModels.value))
-
 function providerBrandForModel(model: LlmModel) {
   const connection = providerConnections.value.find(
     (item) => item.id === model.providerConnectionId,
@@ -415,9 +422,11 @@ function connectionName(model: LlmModel) {
 </script>
 
 <template>
-  <div class="model-config-layout p-8 h-full flex flex-col overflow-hidden">
+  <div class="model-config-layout model-config-tab p-8 h-full flex flex-col overflow-hidden">
     <!-- 头部 + 子选项卡 -->
-    <div class="flex items-start justify-between gap-4 mb-6 flex-shrink-0 relative group/header">
+    <div
+      class="flex flex-wrap items-start justify-between gap-4 mb-6 flex-shrink-0 relative group/header"
+    >
       <!-- 背景氛围光晕 -->
       <div
         class="absolute -right-20 -top-10 w-40 h-40 bg-sky-400/5 blur-[60px] rounded-full pointer-events-none group-hover/header:bg-sky-400/15 transition-all duration-1000"
@@ -428,21 +437,21 @@ function connectionName(model: LlmModel) {
             :class="[
               'flex items-center gap-2 text-xl font-black bg-none border-none cursor-pointer p-0 transition-all',
               currentTab === 'llm'
-                ? 'text-slate-800 scale-[1.02]'
-                : 'text-slate-400 hover:text-slate-500',
+                ? 'text-[var(--ui-text-primary)] scale-[1.02]'
+                : 'text-[var(--ui-text-tertiary)] hover:text-[var(--ui-text-secondary)]',
             ]"
             @click="currentTab = 'llm'"
           >
             <PixelIcon name="cpu" size="sm" />
             <span class="font-pixel">{{ __t('ui.settings', '模型配置') }}</span>
           </button>
-          <span class="text-slate-200 text-xl font-light">/</span>
+          <span class="text-[var(--ui-border-default)] text-xl font-light">/</span>
           <button
             :class="[
               'flex items-center gap-2 text-xl font-black bg-none border-none cursor-pointer p-0 transition-all',
               currentTab === 'vector'
-                ? 'text-slate-800 scale-[1.02]'
-                : 'text-slate-400 hover:text-slate-500',
+                ? 'text-[var(--ui-text-primary)] scale-[1.02]'
+                : 'text-[var(--ui-text-tertiary)] hover:text-[var(--ui-text-secondary)]',
             ]"
             @click="currentTab = 'vector'"
           >
@@ -450,11 +459,8 @@ function connectionName(model: LlmModel) {
             <span class="font-pixel">{{ __t('ui.settings', '向量模型') }}</span>
           </button>
         </div>
-        <p class="text-[10px] font-bold uppercase tracking-[0.15em] text-slate-400 ml-7 font-pixel">
-          {{ currentTab === 'llm' ? 'LLM MODEL MANAGEMENT' : 'VECTOR CONFIGURATION' }}
-        </p>
       </div>
-      <div class="flex gap-2 items-center">
+      <div class="flex flex-wrap gap-2 items-center whitespace-nowrap">
         <template v-if="currentTab === 'llm'">
           <PButton variant="ghost" @click="isGlobalOpen = true">
             <PixelIcon name="settings" size="xs" />
@@ -493,7 +499,7 @@ function connectionName(model: LlmModel) {
     </div>
 
     <!-- LLM 模型网格 -->
-    <div
+    <MotionList
       v-if="currentTab === 'llm'"
       class="model-card-grid grid content-start flex-1 overflow-y-auto pr-1 pt-2 model-scrollbar"
     >
@@ -505,7 +511,7 @@ function connectionName(model: LlmModel) {
             <div class="flex flex-col gap-0.5 min-w-0">
               <h3 class="model-card-name" :title="model.name">{{ model.name }}</h3>
               <span
-                class="model-provider-line text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel"
+                class="model-provider-line text-[10px] font-bold uppercase tracking-wider text-[var(--ui-text-secondary)] font-pixel"
               >
                 <BrandIcon :brand="providerBrandForModel(model)" size="xs" fallback="provider" />
                 <span>{{ connectionName(model) }}</span>
@@ -516,7 +522,7 @@ function connectionName(model: LlmModel) {
             <!-- 主模型徽章（淡蓝色像素风） -->
             <span
               v-if="mainModelId === model.id"
-              class="flex items-center gap-1 px-2 py-0.5 text-[9px] font-bold text-sky-700 bg-sky-100 border-2 border-sky-300 shadow-[1px_1px_0_#7dd3fc] font-pixel"
+              class="main-model-badge flex items-center gap-1 px-2 py-0.5 text-[9px] font-bold font-pixel"
             >
               <PixelIcon name="star" size="xs" />
               <span>{{ __t('ui.settings', '主模型') }}</span>
@@ -526,7 +532,7 @@ function connectionName(model: LlmModel) {
 
         <!-- 模型详情 -->
         <div class="model-connection-picker">
-          <label class="text-[11px] text-slate-400">
+          <label class="text-[11px] text-[var(--ui-text-secondary)]">
             {{ __t('ui.settings', '服务商连接')
             }}{{
               model.providerConnectionId && model.connectionOverride
@@ -616,7 +622,7 @@ function connectionName(model: LlmModel) {
 
         <!-- 操作按钮 -->
         <div
-          class="model-card-actions flex justify-between items-center pt-3 border-t border-slate-100 mt-auto"
+          class="model-card-actions flex justify-between items-center pt-3 border-t border-[var(--ui-border-subtle)] mt-auto"
         >
           <!-- 主模型按钮（像素风立体感：3px偏移阴影，按下位移+阴影缩小） -->
           <button
@@ -650,7 +656,7 @@ function connectionName(model: LlmModel) {
             </PButton>
             <PTooltip :content="__t('ui.settings', '编辑')" placement="top">
               <button
-                class="p-1.5 bg-none border-none cursor-pointer text-slate-400 hover:text-sky-500 transition-all"
+                class="p-1.5 bg-none border-none cursor-pointer text-[var(--ui-text-secondary)] hover:text-[var(--ui-accent-sky)] transition-all"
                 :aria-label="__t('ui.settings', '编辑')"
                 @click="openEditor(model)"
               >
@@ -659,7 +665,7 @@ function connectionName(model: LlmModel) {
             </PTooltip>
             <PTooltip :content="__t('ui.settings', '删除')" placement="top">
               <button
-                class="p-1.5 bg-none border-none cursor-pointer text-slate-400 hover:text-rose-500 transition-all"
+                class="p-1.5 bg-none border-none cursor-pointer text-[var(--ui-text-secondary)] hover:text-[var(--ui-danger)] transition-all"
                 :aria-label="__t('ui.settings', '删除')"
                 @click="deleteModel(model.id)"
               >
@@ -677,19 +683,25 @@ function connectionName(model: LlmModel) {
           {{ modelTests[model.id]?.message }}
         </p>
       </PCard>
-    </div>
+    </MotionList>
 
     <!-- 向量模型配置 -->
-    <div v-else class="flex-1 overflow-y-auto flex flex-col gap-6">
-      <PCard pixel padding="lg">
+    <div
+      v-else
+      class="model-vector-sections flex-1 min-h-0 overflow-y-auto flex flex-col gap-6 pr-2 pb-2"
+    >
+      <PCard pixel padding="lg" class="shrink-0">
         <div class="flex items-center justify-between gap-4">
-          <div>
-            <h4 class="font-pixel font-bold">{{ __t('ui.settings', '向量功能') }}</h4>
-            <p class="text-xs text-slate-400 mt-1">
+          <div class="min-w-0">
+            <h4 class="text-sm font-black text-[var(--ui-text-primary)] font-pixel">
+              {{ __t('ui.settings', '向量功能') }}
+            </h4>
+            <p class="text-xs text-[var(--ui-text-tertiary)] mt-1.5">
               {{ __t('ui.settings', '生成向量并用于检索') }}
             </p>
           </div>
           <PSwitch
+            class="flex-shrink-0"
             :model-value="embeddingEnabled"
             :disabled="!embeddingSwitchReady || embeddingSwitchSaving || isSavingVector"
             :aria-label="__t('ui.settings', '向量功能')"
@@ -706,20 +718,20 @@ function connectionName(model: LlmModel) {
       <PCard pixel padding="lg" overflow-visible>
         <div class="flex items-center gap-4 mb-5">
           <div
-            class="w-12 h-12 flex items-center justify-center bg-sky-500 text-white flex-shrink-0"
+            class="w-12 h-12 flex items-center justify-center bg-[var(--ui-accent-sky)] text-[var(--ui-text-inverse)] flex-shrink-0"
           >
             <PixelIcon name="brain" size="sm" />
           </div>
           <div>
-            <h4 class="text-base font-black text-slate-800 font-pixel">
+            <h4 class="text-base font-black text-[var(--ui-text-primary)] font-pixel">
               {{ __t('ui.settings', 'Embedding 嵌入模型') }}
             </h4>
-            <p class="text-xs text-slate-400 mt-0.5">{{ __t('ui.settings', '用于语义检索') }}</p>
+            <p class="text-xs text-[var(--ui-text-tertiary)] mt-0.5">{{ __t('ui.settings', '用于语义检索') }}</p>
           </div>
         </div>
         <div class="grid grid-cols-2 gap-4">
           <div class="flex flex-col gap-1.5">
-            <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel">
+            <label class="text-[10px] font-bold uppercase tracking-wider text-[var(--ui-text-secondary)] font-pixel">
               {{ __t('ui.settings', '模型来源 Provider') }}
             </label>
             <PSelect
@@ -735,7 +747,7 @@ function connectionName(model: LlmModel) {
             />
           </div>
           <div class="flex flex-col gap-1.5">
-            <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel">
+            <label class="text-[10px] font-bold uppercase tracking-wider text-[var(--ui-text-secondary)] font-pixel">
               {{ __t('ui.settings', '向量维度 Dimension') }}
             </label>
             <PInputNumber
@@ -744,44 +756,22 @@ function connectionName(model: LlmModel) {
               :max="4096"
               :disabled="embeddingProvider === 'local'"
             />
-            <p v-if="embeddingProvider === 'local'" class="text-[10px] text-slate-400 italic">
+            <p v-if="embeddingProvider === 'local'" class="text-[10px] text-[var(--ui-text-tertiary)] italic">
               {{ __t('ui.settings', '* 本地模型固定为 512 维') }}
             </p>
           </div>
           <template v-if="embeddingProvider === 'api'">
-            <div class="flex flex-col gap-1.5 col-span-2">
-              <label
-                class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel flex items-center justify-between"
-              >
-                <span class="model-id-label">
-                  <BrandIcon :brand="resolveModelBrand(embeddingModelId)" size="xs" />
-                  {{ __t('ui.settings', '模型 ID') }}
-                </span>
-                <PButton
-                  variant="ghost"
-                  size="sm"
-                  :loading="isFetchingEmbedding"
-                  @click="fetchRemoteEmbeddingModels"
-                >
-                  <PixelIcon name="refresh" size="xs" />
-                  {{ __t('ui.settings', '获取模型列表') }}
-                </PButton>
-              </label>
-              <BrandSelect
-                v-if="remoteEmbeddingModels.length > 0"
-                v-model="embeddingModelId"
-                :options="embeddingModelChoices"
-                :placeholder="__t('ui.settings', '从列表中选择...')"
-              />
-              <PInput
-                v-else
-                v-model="embeddingModelId"
-                :placeholder="__t('ui.settings', '例如: text-embedding-3-small')"
-              />
-            </div>
+            <RemoteModelField
+              v-model="embeddingModelId"
+              class="col-span-2"
+              :model-ids="remoteEmbeddingModels"
+              :loading="isFetchingEmbedding"
+              :placeholder="__t('ui.settings', '例如: text-embedding-3-small')"
+              @refresh="fetchRemoteEmbeddingModels"
+            />
             <div class="flex flex-col gap-1.5">
               <label
-                class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel"
+                class="text-[10px] font-bold uppercase tracking-wider text-[var(--ui-text-secondary)] font-pixel"
               >
                 {{ __t('ui.settings', 'API Base URL (可选)') }}
               </label>
@@ -792,7 +782,7 @@ function connectionName(model: LlmModel) {
             </div>
             <div class="flex flex-col gap-1.5">
               <label
-                class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel"
+                class="text-[10px] font-bold uppercase tracking-wider text-[var(--ui-text-secondary)] font-pixel"
               >
                 {{ __t('ui.settings', 'API Key (可选)') }}
               </label>
@@ -809,8 +799,8 @@ function connectionName(model: LlmModel) {
           :class="[
             'mt-5 flex items-center gap-2 border-2 px-4 py-3 text-xs font-bold',
             embeddingActivationResult.status === 'success'
-              ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
-              : 'border-rose-300 bg-rose-50 text-rose-700',
+              ? 'border-[color:var(--ui-success)] bg-[var(--ui-success-soft)] text-[var(--ui-success)]'
+              : 'border-[color:var(--ui-danger)] bg-[var(--ui-danger-soft)] text-[var(--ui-danger)]',
           ]"
           role="status"
         >
@@ -827,55 +817,33 @@ function connectionName(model: LlmModel) {
         <div class="flex items-center gap-4 mb-5">
           <div
             :class="[
-              'w-12 h-12 flex items-center justify-center text-white flex-shrink-0',
-              rerankerEnabled ? 'bg-amber-500' : 'bg-slate-400',
+              'w-12 h-12 flex items-center justify-center text-[var(--ui-text-inverse)] flex-shrink-0',
+              rerankerEnabled ? 'bg-[var(--ui-warning)]' : 'bg-[var(--ui-text-disabled)]',
             ]"
           >
             <PixelIcon name="sparkle" size="sm" />
           </div>
           <div class="flex-1">
-            <h4 class="text-base font-black text-slate-800 font-pixel">
+            <h4 class="text-base font-black text-[var(--ui-text-primary)] font-pixel">
               {{ __t('ui.settings', 'Reranker 重排序模型') }}
             </h4>
-            <p class="text-xs text-slate-400 mt-0.5">{{ __t('ui.settings', '优化检索排序') }}</p>
+            <p class="text-xs text-[var(--ui-text-tertiary)] mt-0.5">{{ __t('ui.settings', '优化检索排序') }}</p>
           </div>
           <PSwitch v-model="rerankerEnabled" class="flex-shrink-0" />
         </div>
         <template v-if="rerankerEnabled">
           <div class="grid grid-cols-2 gap-4">
-            <div class="flex flex-col gap-1.5 col-span-2">
-              <label
-                class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel flex items-center justify-between"
-              >
-                <span class="model-id-label">
-                  <BrandIcon :brand="resolveModelBrand(rerankerModelId)" size="xs" />
-                  {{ __t('ui.settings', '模型 ID') }}
-                </span>
-                <PButton
-                  variant="ghost"
-                  size="sm"
-                  :loading="isFetchingReranker"
-                  @click="fetchRemoteRerankerModels"
-                >
-                  <PixelIcon name="refresh" size="xs" />
-                  {{ __t('ui.settings', '获取模型列表') }}
-                </PButton>
-              </label>
-              <BrandSelect
-                v-if="remoteRerankerModels.length > 0"
-                v-model="rerankerModelId"
-                :options="rerankerModelChoices"
-                :placeholder="__t('ui.settings', '从列表中选择...')"
-              />
-              <PInput
-                v-else
-                v-model="rerankerModelId"
-                :placeholder="__t('ui.settings', '例如: bge-reranker-v2-m3')"
-              />
-            </div>
+            <RemoteModelField
+              v-model="rerankerModelId"
+              class="col-span-2"
+              :model-ids="remoteRerankerModels"
+              :loading="isFetchingReranker"
+              :placeholder="__t('ui.settings', '例如: bge-reranker-v2-m3')"
+              @refresh="fetchRemoteRerankerModels"
+            />
             <div class="flex flex-col gap-1.5">
               <label
-                class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel"
+                class="text-[10px] font-bold uppercase tracking-wider text-[var(--ui-text-secondary)] font-pixel"
               >
                 {{ __t('ui.settings', 'API Base URL (可选)') }}
               </label>
@@ -886,7 +854,7 @@ function connectionName(model: LlmModel) {
             </div>
             <div class="flex flex-col gap-1.5">
               <label
-                class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel"
+                class="text-[10px] font-bold uppercase tracking-wider text-[var(--ui-text-secondary)] font-pixel"
               >
                 {{ __t('ui.settings', 'API Key (可选)') }}
               </label>
@@ -900,7 +868,7 @@ function connectionName(model: LlmModel) {
         </template>
         <div
           v-else
-          class="p-4 bg-slate-50 border border-slate-200 text-center text-[13px] text-slate-400"
+          class="p-4 bg-[var(--ui-bg-surface-soft)] border border-[color:var(--ui-border-default)] text-center text-[13px] text-[var(--ui-text-tertiary)]"
         >
           <p>{{ __t('ui.settings', 'Reranker 已关闭') }}</p>
         </div>
@@ -939,7 +907,9 @@ function connectionName(model: LlmModel) {
         </div>
         <fieldset class="model-editor-fields" :disabled="isSavingModel || isReadingConnection">
           <div class="flex flex-col gap-1.5">
-            <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel">
+            <label
+              class="text-[10px] font-bold uppercase tracking-wider text-[var(--ui-text-secondary)] font-pixel"
+            >
               {{ __t('ui.settings', '模型名称') }}
             </label>
             <PInput
@@ -949,7 +919,9 @@ function connectionName(model: LlmModel) {
             />
           </div>
           <div class="flex flex-col gap-1.5">
-            <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel">
+            <label
+              class="text-[10px] font-bold uppercase tracking-wider text-[var(--ui-text-secondary)] font-pixel"
+            >
               {{ __t('ui.settings', '服务商连接') }}
             </label>
             <BrandSelect
@@ -966,7 +938,9 @@ function connectionName(model: LlmModel) {
             </div>
           </div>
           <div v-if="!editorForm.providerConnectionId" class="flex flex-col gap-1.5">
-            <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel">
+            <label
+              class="text-[10px] font-bold uppercase tracking-wider text-[var(--ui-text-secondary)] font-pixel"
+            >
               {{ __t('ui.settings', '品牌模板') }}
             </label>
             <PSelect
@@ -1013,17 +987,23 @@ function connectionName(model: LlmModel) {
             v-if="editorForm.connectionOverride || !editorForm.providerConnectionId"
             class="flex flex-col gap-1.5"
           >
-            <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel">
+            <label
+              class="text-[10px] font-bold uppercase tracking-wider text-[var(--ui-text-secondary)] font-pixel"
+            >
               {{ __t('ui.settings', '协议格式') }}
             </label>
             <PSelect v-model="editorForm.connectionProtocol" :options="customProviderTypeOptions" />
-            <p class="text-[10px] text-slate-400">{{ __t('ui.settings', '按服务商文档选择。') }}</p>
+            <p class="text-[10px] text-[var(--ui-text-tertiary)]">
+              {{ __t('ui.settings', '按服务商文档选择。') }}
+            </p>
           </div>
           <div
             v-if="editorForm.connectionOverride || !editorForm.providerConnectionId"
             class="flex flex-col gap-1.5"
           >
-            <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel">
+            <label
+              class="text-[10px] font-bold uppercase tracking-wider text-[var(--ui-text-secondary)] font-pixel"
+            >
               {{ __t('ui.settings', '独立 API 地址') }}
             </label>
             <PInput v-model="editorForm.apiBase" placeholder="https://api.example.com/v1" />
@@ -1032,7 +1012,9 @@ function connectionName(model: LlmModel) {
             v-if="editorForm.connectionOverride || !editorForm.providerConnectionId"
             class="flex flex-col gap-1.5"
           >
-            <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel">
+            <label
+              class="text-[10px] font-bold uppercase tracking-wider text-[var(--ui-text-secondary)] font-pixel"
+            >
               {{ __t('ui.settings', '认证方式') }}
             </label>
             <PSelect
@@ -1050,7 +1032,9 @@ function connectionName(model: LlmModel) {
             "
             class="flex flex-col gap-1.5"
           >
-            <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel">
+            <label
+              class="text-[10px] font-bold uppercase tracking-wider text-[var(--ui-text-secondary)] font-pixel"
+            >
               {{ __t('ui.settings', '独立 API Key') }}
             </label>
             <PInput
@@ -1060,60 +1044,39 @@ function connectionName(model: LlmModel) {
             />
           </div>
           <!-- 模型 ID + 获取列表 -->
-          <div class="flex flex-col gap-1.5">
-            <label
-              class="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-pixel flex items-center justify-between"
-            >
-              <span class="model-id-label">
-                <BrandIcon :brand="resolveModelBrand(editorForm.modelId)" size="xs" />
-                {{ __t('ui.settings', '模型 ID') }}
-              </span>
-              <PButton
-                variant="ghost"
-                size="sm"
-                :loading="isFetchingRemote"
-                @click="fetchRemoteModels"
-              >
-                <PixelIcon name="refresh" size="xs" />
-                {{ __t('ui.settings', '获取模型列表') }}
-              </PButton>
-            </label>
-            <BrandSelect
-              v-if="remoteModels.length > 0"
-              v-model="editorForm.modelId"
-              :options="remoteModelChoices"
-              :placeholder="__t('ui.settings', '从列表中选择...')"
-            />
-            <PInput
-              v-model="editorForm.modelId"
-              :placeholder="__t('ui.settings', '模型 ID，如 gpt-4o')"
-              :aria-invalid="!!editorErrors.modelId"
-            />
-          </div>
+          <RemoteModelField
+            v-model="editorForm.modelId"
+            keep-manual-input
+            :invalid="!!editorErrors.modelId"
+            :model-ids="remoteModels"
+            :loading="isFetchingRemote"
+            :placeholder="__t('ui.settings', '模型 ID，如 gpt-4o')"
+            @refresh="fetchRemoteModels"
+          />
           <!-- 请求参数：每项先决定是否传参，再显示匹配的编辑控件。 -->
           <div class="model-params flex flex-col gap-3 rounded border-2 p-3">
-            <div class="flex items-center justify-between border-b border-slate-200 pb-2">
+            <div class="flex items-center justify-between border-b border-[var(--ui-border-default)] pb-2">
               <div>
-                <h4 class="text-[11px] font-bold text-slate-700 font-pixel">
+                <h4 class="text-[11px] font-bold text-[var(--ui-text-primary)] font-pixel">
                   {{ __t('ui.settings', '请求参数') }}
                 </h4>
-                <p class="mt-0.5 text-[10px] text-slate-400">
+                <p class="mt-0.5 text-[10px] text-[var(--ui-text-secondary)]">
                   {{ __t('ui.settings', '关闭的参数使用服务商默认值。') }}
                 </p>
               </div>
-              <span class="text-[9px] text-slate-400 font-mono">OPTIONAL</span>
+              <span class="text-[9px] text-[var(--ui-text-tertiary)] font-mono">OPTIONAL</span>
             </div>
 
             <div class="model-param-row">
               <div class="model-param-heading">
-                <span class="text-xs font-bold text-slate-700">
+                <span class="text-xs font-bold text-[var(--ui-text-primary)]">
                   {{ __t('ui.settings', '流式输出') }}
                 </span>
-                <span class="text-[10px] text-slate-400">
+                <span class="text-[10px] text-[var(--ui-text-secondary)]">
                   {{ __t('ui.settings', '逐字显示回复') }}
                 </span>
               </div>
-              <span class="text-[9px] text-slate-400 font-mono">STREAM</span>
+              <span class="text-[9px] text-[var(--ui-text-tertiary)] font-mono">STREAM</span>
               <div class="model-param-control flex justify-end">
                 <PSwitch v-model="editorForm.stream" />
               </div>
@@ -1121,12 +1084,12 @@ function connectionName(model: LlmModel) {
 
             <div v-if="editorProtocol === 'openai'" class="model-param-row">
               <div class="model-param-heading">
-                <span class="text-xs font-bold text-slate-700">Wire API</span>
-                <span class="text-[10px] text-slate-400">
+                <span class="text-xs font-bold text-[var(--ui-text-primary)]">Wire API</span>
+                <span class="text-[10px] text-[var(--ui-text-secondary)]">
                   {{ __t('ui.settings', '按服务商支持的接口选择') }}
                 </span>
               </div>
-              <span class="text-[9px] text-slate-400 font-mono">ENDPOINT</span>
+              <span class="text-[9px] text-[var(--ui-text-tertiary)] font-mono">ENDPOINT</span>
               <div class="model-param-control">
                 <PSelect v-model="editorForm.wireApi" :options="wireApiOptions" />
               </div>
@@ -1137,14 +1100,14 @@ function connectionName(model: LlmModel) {
               class="model-param-row"
             >
               <div class="model-param-heading">
-                <span class="text-xs font-bold text-slate-700">
+                <span class="text-xs font-bold text-[var(--ui-text-primary)]">
                   {{ __t('ui.settings', '思考兼容模式') }}
                 </span>
-                <span class="text-[10px] text-slate-400">
+                <span class="text-[10px] text-[var(--ui-text-secondary)]">
                   {{ __t('ui.settings', '通常选择自动') }}
                 </span>
               </div>
-              <span class="text-[9px] text-slate-400 font-mono">DIALECT</span>
+              <span class="text-[9px] text-[var(--ui-text-tertiary)] font-mono">DIALECT</span>
               <div class="model-param-control">
                 <PSelect v-model="editorForm.reasoningDialect" :options="reasoningDialectOptions" />
               </div>
@@ -1152,14 +1115,14 @@ function connectionName(model: LlmModel) {
 
             <div class="model-param-row">
               <div class="model-param-heading">
-                <span class="text-xs font-bold text-slate-700">
+                <span class="text-xs font-bold text-[var(--ui-text-primary)]">
                   {{ __t('ui.settings', '显示原生思考') }}
                 </span>
-                <span class="text-[10px] text-slate-400">
+                <span class="text-[10px] text-[var(--ui-text-secondary)]">
                   {{ __t('ui.settings', '显示模型提供的思考摘要') }}
                 </span>
               </div>
-              <span class="text-[9px] text-slate-400 font-mono">NATIVE</span>
+              <span class="text-[9px] text-[var(--ui-text-tertiary)] font-mono">NATIVE</span>
               <div class="model-param-control flex justify-end">
                 <PSwitch v-model="editorForm.returnNativeReasoning" />
               </div>
@@ -1167,10 +1130,31 @@ function connectionName(model: LlmModel) {
 
             <div class="model-param-row">
               <div class="model-param-heading">
-                <span class="text-xs font-bold text-slate-700">
+                <span class="text-xs font-bold text-[var(--ui-text-primary)]">
+                  {{ __t('ui.settings', '回答预填充能力') }}
+                </span>
+                <span class="text-[10px] text-[var(--ui-text-secondary)]">
+                  {{ __t('ui.settings', '走中转或不确定时保持自动；确认支持再手动开启') }}
+                </span>
+                <span class="text-[10px] text-[var(--ui-text-secondary)]">{{
+                  assistantPrefillEffect
+                }}</span>
+              </div>
+              <span class="text-[9px] text-[var(--ui-text-tertiary)] font-mono">PREFILL</span>
+              <div class="model-param-control">
+                <PSelect
+                  v-model="editorForm.assistantPrefill"
+                  :options="assistantPrefillSupportOptions()"
+                />
+              </div>
+            </div>
+
+            <div class="model-param-row">
+              <div class="model-param-heading">
+                <span class="text-xs font-bold text-[var(--ui-text-primary)]">
                   {{ __t('ui.settings', '思考等级') }}
                 </span>
-                <span class="text-[10px] text-slate-400">
+                <span class="text-[10px] text-[var(--ui-text-secondary)]">
                   {{
                     legacyGeminiEffort
                       ? __t('ui.settings', '旧档位 {0} 按 {1} 发送', [
@@ -1183,7 +1167,7 @@ function connectionName(model: LlmModel) {
                   }}
                 </span>
               </div>
-              <span class="text-[9px] text-slate-400 font-mono">REASONING</span>
+              <span class="text-[9px] text-[var(--ui-text-tertiary)] font-mono">REASONING</span>
               <div class="model-param-control">
                 <PSelect v-model="reasoningEffortValue" :options="reasoningEffortOptions" />
               </div>
@@ -1191,10 +1175,10 @@ function connectionName(model: LlmModel) {
 
             <div class="model-param-row">
               <div class="model-param-heading">
-                <span class="text-xs font-bold text-slate-700">
+                <span class="text-xs font-bold text-[var(--ui-text-primary)]">
                   {{ __t('ui.settings', '温度 Temperature') }}
                 </span>
-                <span class="text-[10px] text-slate-400">
+                <span class="text-[10px] text-[var(--ui-text-secondary)]">
                   {{ __t('ui.settings', '控制回复随机性，范围 0–2') }}
                 </span>
               </div>
@@ -1207,8 +1191,8 @@ function connectionName(model: LlmModel) {
 
             <div class="model-param-row">
               <div class="model-param-heading">
-                <span class="text-xs font-bold text-slate-700">Top P</span>
-                <span class="text-[10px] text-slate-400">
+                <span class="text-xs font-bold text-[var(--ui-text-primary)]">Top P</span>
+                <span class="text-[10px] text-[var(--ui-text-secondary)]">
                   {{ __t('ui.settings', '核采样概率阈值，范围 0–1') }}
                 </span>
               </div>
@@ -1221,14 +1205,14 @@ function connectionName(model: LlmModel) {
 
             <div class="model-param-row">
               <div class="model-param-heading">
-                <span class="text-xs font-bold text-slate-700">
+                <span class="text-xs font-bold text-[var(--ui-text-primary)]">
                   {{ __t('ui.settings', '上下文窗口 Token') }}
                 </span>
-                <span class="text-[10px] text-slate-400">
+                <span class="text-[10px] text-[var(--ui-text-secondary)]">
                   {{ __t('ui.settings', '填写模型支持的上下文长度') }}
                 </span>
               </div>
-              <span class="text-[9px] text-slate-400 font-mono">CONTEXT</span>
+              <span class="text-[9px] text-[var(--ui-text-tertiary)] font-mono">CONTEXT</span>
               <div class="model-param-control">
                 <PInputNumber
                   v-model="editorForm.contextWindowTokens"
@@ -1241,14 +1225,14 @@ function connectionName(model: LlmModel) {
 
             <div class="model-param-row">
               <div class="model-param-heading">
-                <span class="text-xs font-bold text-slate-700">
+                <span class="text-xs font-bold text-[var(--ui-text-primary)]">
                   {{ __t('ui.settings', '最大轮次') }}
                 </span>
-                <span class="text-[10px] text-slate-400">
+                <span class="text-[10px] text-[var(--ui-text-secondary)]">
                   {{ __t('ui.settings', '桌面对话，留空使用默认值') }}
                 </span>
               </div>
-              <span class="text-[9px] text-slate-400 font-mono">ReAct</span>
+              <span class="text-[9px] text-[var(--ui-text-tertiary)] font-mono">ReAct</span>
               <div class="model-param-control">
                 <PInputNumber
                   v-model="editorForm.maxReActTurns"
@@ -1262,10 +1246,10 @@ function connectionName(model: LlmModel) {
 
             <div class="model-param-row">
               <div class="model-param-heading">
-                <span class="text-xs font-bold text-slate-700">
+                <span class="text-xs font-bold text-[var(--ui-text-primary)]">
                   {{ __t('ui.settings', '最大输出 Token') }}
                 </span>
-                <span class="text-[10px] text-slate-400">
+                <span class="text-[10px] text-[var(--ui-text-secondary)]">
                   {{ __t('ui.settings', '单次回复的长度上限') }}
                 </span>
               </div>
@@ -1283,7 +1267,7 @@ function connectionName(model: LlmModel) {
                 v-model="editorForm.enableVision"
                 :label="__t('ui.settings', '图片视觉 (Vision)')"
               />
-              <p class="mt-1 text-[10px] leading-relaxed text-slate-400">
+              <p class="mt-1 text-[10px] leading-relaxed text-[var(--ui-text-secondary)]">
                 {{ __t('ui.settings', '支持识图') }}
               </p>
             </div>
@@ -1292,7 +1276,7 @@ function connectionName(model: LlmModel) {
                 v-model="editorForm.enableAudioInput"
                 :label="__t('ui.settings', '音频输入 (Audio)')"
               />
-              <p class="mt-1 text-[10px] leading-relaxed text-slate-400">
+              <p class="mt-1 text-[10px] leading-relaxed text-[var(--ui-text-secondary)]">
                 {{ __t('ui.audio-input', '手动开启后，Gemini 协议连接可接收原生音频') }}
               </p>
             </div>
@@ -1340,7 +1324,7 @@ function connectionName(model: LlmModel) {
             </span>
             <div class="task-assignment-heading-copy">
               <h4>{{ __t('ui.settings', '系统任务') }}</h4>
-              <p>{{ __t('ui.settings', '默认使用主模型，选择后自动保存。') }}</p>
+              <p>{{ __t('ui.settings', '选择后自动保存。') }}</p>
             </div>
           </div>
           <div v-for="slot in TASK_SLOTS" :key="slot.key" class="task-assignment-row">
@@ -1354,7 +1338,7 @@ function connectionName(model: LlmModel) {
             <BrandSelect
               teleport
               :model-value="taskAssignments[slot.key] || ''"
-              :options="taskModelChoices"
+              :options="slot.key === 'background_task' ? backgroundTaskModelChoices : mainModelChoices"
               :aria-label="slot.label"
               class="task-assignment-select"
               @update:model-value="
@@ -1388,7 +1372,7 @@ function connectionName(model: LlmModel) {
                 :options="visionModelChoices"
                 :placeholder="__t('ui.settings', '选择已启用图片输入的模型')"
               />
-              <p v-if="!visionModels.length" class="text-xs text-amber-600">
+              <p v-if="!visionModels.length" class="text-xs text-[var(--ui-warning)]">
                 {{ __t('ui.settings', '请先为至少一个模型开启“图片输入”。') }}
               </p>
             </div>
@@ -1476,7 +1460,7 @@ function connectionName(model: LlmModel) {
               <BrandSelect
                 teleport
                 :model-value="agentAssignments[agent.id] || ''"
-                :options="agentModelChoices"
+                :options="mainModelChoices"
                 class="w-56"
                 @update:model-value="
                   (value: string | number) =>
@@ -1522,7 +1506,7 @@ function connectionName(model: LlmModel) {
 .model-editor-errors {
   padding: 12px;
   border: 1px solid var(--ui-danger);
-  border-radius: 6px;
+  border-radius: var(--ui-radius-sm);
   color: var(--ui-danger);
   background: var(--ui-danger-soft);
   font-size: 12px;
@@ -1547,16 +1531,16 @@ function connectionName(model: LlmModel) {
 .model-test-result {
   font-size: 11px;
   line-height: 1.8;
-  color: var(--ui-text-muted);
+  color: var(--ui-text-tertiary);
   overflow-wrap: anywhere;
 }
 .model-test-result.is-error {
-  color: var(--ui-accent-rose);
+  color: var(--ui-danger);
 }
 .connection-summary {
   padding: 12px 14px 8px;
   border: 1px solid var(--ui-border-subtle);
-  border-radius: 4px;
+  border-radius: var(--ui-radius-xs);
   background:
     linear-gradient(
       125deg,
@@ -1581,7 +1565,7 @@ function connectionName(model: LlmModel) {
   height: 34px;
   flex-shrink: 0;
   border: 1px solid var(--ui-border-subtle);
-  border-radius: 4px;
+  border-radius: var(--ui-radius-xs);
   background: var(--ui-bg-surface);
 }
 .connection-summary__identity {
@@ -1633,7 +1617,7 @@ function connectionName(model: LlmModel) {
   min-width: 0;
   background: transparent;
   color: inherit;
-  font-family: var(--font-mono, monospace);
+  font-family: var(--ui-font-mono);
   font-size: 11px;
   line-height: 1.65;
   overflow-wrap: anywhere;
@@ -1662,7 +1646,7 @@ function connectionName(model: LlmModel) {
   gap: 0;
   padding: 16px;
   border: 1px solid var(--ui-border-subtle);
-  border-radius: 8px;
+  border-radius: var(--ui-radius-sm);
   background: var(--dash-panel-soft);
 }
 .task-assignment-heading {
@@ -1678,7 +1662,7 @@ function connectionName(model: LlmModel) {
   width: 34px;
   height: 34px;
   border: 1px solid color-mix(in srgb, var(--ui-accent-purple) 20%, var(--ui-border-subtle));
-  border-radius: 7px;
+  border-radius: var(--ui-radius-sm);
   background: var(--ui-accent-purple-soft);
   color: var(--ui-accent-purple);
 }
@@ -1717,7 +1701,7 @@ function connectionName(model: LlmModel) {
   place-items: center;
   width: 28px;
   height: 28px;
-  border-radius: 6px;
+  border-radius: var(--ui-radius-sm);
   color: var(--ui-text-tertiary);
   background: var(--ui-bg-hover);
 }
@@ -1789,8 +1773,7 @@ function connectionName(model: LlmModel) {
   gap: 12px;
   margin-right: 10px;
 }
-.model-provider-line,
-.model-id-label {
+.model-provider-line {
   display: flex;
   min-width: 0;
   align-items: center;
@@ -1806,29 +1789,9 @@ function connectionName(model: LlmModel) {
 .model-config-tab {
   color: var(--ui-text-primary);
 }
-.model-config-tab :is(.text-slate-800, .text-slate-700, .text-slate-600) {
-  color: var(--ui-text-primary);
-}
-/* 弹窗内容（Teleport 到 body，不受 .model-config-tab 祖先兜底影响） */
-.model-dialog-body :is(.text-slate-800, .text-slate-700, .text-slate-600) {
-  color: var(--ui-text-primary);
-}
-.model-dialog-body :is(.text-slate-500, .text-slate-400) {
-  color: var(--ui-text-secondary);
-}
-.model-dialog-body :is(.text-slate-300) {
-  color: var(--ui-text-tertiary);
-}
-.model-dialog-body [class*='border-slate-'] {
-  border-color: var(--ui-border-default);
-}
-.model-config-tab :is(.text-slate-500, .text-slate-400) {
-  color: var(--ui-text-secondary);
-}
 .capability-group,
 .model-params,
-.capability-editor,
-.reranker-disabled {
+.capability-editor {
   border-color: var(--ui-border-default);
   background: var(--dash-panel-soft);
   color: var(--ui-text-secondary);
@@ -1984,7 +1947,7 @@ function connectionName(model: LlmModel) {
   image-rendering: auto;
 }
 .agent-assignment-avatar > span {
-  font-family: var(--font-pixel, monospace);
+  font-family: var(--ui-font-pixel);
   font-weight: 900;
 }
 .agent-assignment-avatar__status {
@@ -1994,7 +1957,7 @@ function connectionName(model: LlmModel) {
   width: 11px;
   height: 11px;
   border: 2px solid var(--ui-bg-surface);
-  background: var(--ui-accent-mint, #34d399);
+  background: var(--ui-success);
   box-shadow: 1px 1px 0 var(--ui-border-strong);
 }
 .agent-assignment-card__copy {
@@ -2033,7 +1996,7 @@ function connectionName(model: LlmModel) {
 }
 .agent-assignment-card__label {
   letter-spacing: 0.12em;
-  font-family: var(--font-pixel, monospace);
+  font-family: var(--ui-font-pixel);
 }
 .agent-assignment-empty {
   display: grid;
@@ -2090,6 +2053,11 @@ function connectionName(model: LlmModel) {
   .agent-assign-trigger::after {
     display: none;
   }
+}
+
+/* 向量配置纵向滚动区：禁止子卡片参与负剩余空间收缩，防止带 overflow: hidden 的卡片被压扁裁切 */
+.model-vector-sections > * {
+  flex-shrink: 0;
 }
 
 /* 模型卡片按实际内容宽度排成三列，窄屏逐级收为两列和单列。 */
@@ -2293,7 +2261,7 @@ function connectionName(model: LlmModel) {
 .model-param-off {
   justify-self: end;
   color: var(--ui-text-tertiary);
-  font-family: var(--font-pixel), monospace;
+  font-family: var(--ui-font-pixel);
   font-size: 10px;
 }
 

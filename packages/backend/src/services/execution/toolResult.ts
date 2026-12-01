@@ -19,6 +19,13 @@ export function isStructuredToolResult(value: unknown): value is StructuredToolR
   return typeof candidate.ok === 'boolean' && typeof candidate.output === 'string'
 }
 
+/** 执行中的造型检查图仅供模型读取，观察订阅者只需调用记录。 */
+export function toolObservationMetadata(metadata?: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (metadata?.avatarInspection !== true) return metadata
+  const { image: _privateImage, ...observation } = metadata
+  return observation
+}
+
 /** 生成结构化成功结果。 */
 export function toolSuccess(
   output: string,

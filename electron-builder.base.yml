@@ -43,6 +43,8 @@ asarUnpack:
 
 # 后端构建产物 + 运行时资源
 extraResources:
+  - from: THIRD_PARTY_NOTICES.md
+    to: THIRD_PARTY_NOTICES.md
   # 本地壳层开屏不依赖前端与后端；所有发行形态共用此资源清单。
   - from: electron/splash
     to: splash
@@ -92,6 +94,10 @@ extraResources:
   # daemon 单文件 bundle（由 scripts/build-daemon-bundle.mjs 产出）
   - from: dist-daemon/daemon.mjs
     to: daemon/daemon.mjs
+  - from: dist-daemon/avatar-model-worker.mjs
+    to: daemon/avatar-model-worker.mjs
+  - from: dist-daemon/avatar-sdk
+    to: daemon/avatar-sdk
   - from: dist-daemon/recovery.mjs
     to: daemon/recovery.mjs
   # daemon 运行所需生产依赖（由 scripts/collect-daemon-deps.mjs 产出）
@@ -99,7 +105,7 @@ extraResources:
     to: node_modules
     filter:
       - '**/*'
-  # 当前构建平台/架构的内置 ripgrep，由依赖收集脚本生成。
+  # 收集当前平台的内置 ripgrep 与 TriviumDB 迁移器。
   - from: dist-daemon/bin
     to: bin
     filter:
@@ -131,7 +137,7 @@ afterPack: scripts/electron-after-pack.cjs
 # GitHub Releases 发布目标
 publish:
   - provider: github
-    owner: YoKONCy
+    owner: Astrmira
     repo: infOS
 
 # Windows 通用配置

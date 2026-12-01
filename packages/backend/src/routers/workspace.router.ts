@@ -7,6 +7,7 @@
 import { Hono } from 'hono'
 import { validate as zValidator } from '../lib/validation'
 import { z } from 'zod'
+import { MAX_WORKSPACE_UPLOAD_BYTES } from '@infos/shared'
 import type { AppContext } from '../container'
 import { AppError } from '../lib/appError'
 import { resourceContent } from '../services/attachment/resourceContent'
@@ -15,6 +16,7 @@ import {
   resolveWorkspaceReference,
 } from '../services/workspace/workspaceReference'
 import { errorHandler } from '../middleware/errorHandler'
+import { uploadWorkspaceFile } from '../services/workspace/workspaceUpload'
 import { t } from '../lib/i18n'
 
 const sessionSchema = z.object({
@@ -224,6 +226,31 @@ export function createWorkspaceRouter(ctx: AppContext) {
       })
     }
   })
+
+  router.post(
+    '/upload',
+    zValidator('query', sessionSchema.extend({
+      directory: z.string().min(1).default('.'),
+      name: z.string().min(1).max(255),
+    })),
+    async (c) => {
+      const { agentId, threadId, directory, name } = c.req.valid('query')
+      const session = await resolve(agentId, threadId)
+      const request = c.req.raw
+      const type = request.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
+      if (type !== 'application/octet-stream')
+        throw new AppError('UNSUPPORTED_MEDIA_TYPE', { message: t('server.resources', '请上传文件原件') })
+      if (Number(request.headers.get('content-length')) > MAX_WORKSPACE_UPLOAD_BYTES)
+        throw new AppError('PAYLOAD_TOO_LARGE', { message: t('server.resources', '单个文件不能超过 100 MiB') })
+      try {
+        const data = await uploadWorkspaceFile(runtime.virtualWorkspace, session, directory, name, request)
+        return c.json({ code: 'CREATED', data }, 201)
+      } catch (error) {
+        if (request.signal.aborted) return new Response(null, { status: 499 })
+        throw error
+      }
+    },
+  )
 
   /** 重命名工作区文件或目录，固定在原目录且禁止覆盖。 */
   router.post('/rename', zValidator('json', renameSchema), async (c) => {

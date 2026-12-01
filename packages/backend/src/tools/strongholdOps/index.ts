@@ -30,10 +30,12 @@ const logger = createLogger('StrongholdOps')
 /** 模块引用 */
 let _strongholdService: StrongholdService | null = null
 let _butlerService: ButlerService | null = null
+let _canParticipate: (agentId: string) => boolean = () => true
 
 /** 设置据点服务 */
-export function setStrongholdService(service: StrongholdService | null): void {
+export function setStrongholdService(service: StrongholdService | null, canParticipate: (agentId: string) => boolean = () => true): void {
   _strongholdService = service
+  _canParticipate = canParticipate
 }
 
 /** 设置管家执行服务 */
@@ -79,7 +81,8 @@ export const strongholdMoveToRoomTool: BuiltinTool = {
         })
       }
 
-      await service.moveAgent(agentId, room.id)
+      await service.moveAgent(agentId, room.id, { agentId: ctx.agentId, threadId: ctx.threadId, generation: ctx.generation, pairId: ctx.pairId,
+        sourceMessageId: ctx.sceneSourceMessageId, operationId: ctx.toolCallId, signal: ctx.signal })
 
       // 获取房间内其他角色
       const agents = await service.getRoomAgents(room.id)
@@ -218,7 +221,10 @@ export const strongholdSetEnvironmentTool: BuiltinTool = {
 
       // 尝试解析为数字
       const numValue = Number(value)
-      await service.updateEnvironment(room.id, key, isNaN(numValue) ? value : numValue)
+      await service.updateEnvironment(room.id, key, isNaN(numValue) ? value : numValue, {
+        agentId: ctx.agentId, threadId: ctx.threadId, generation: ctx.generation, pairId: ctx.pairId,
+        sourceMessageId: ctx.sceneSourceMessageId, operationId: ctx.toolCallId, signal: ctx.signal,
+      })
 
       const env = JSON.parse((await service.getRoom(room.id))?.environmentJson ?? '{}')
 
@@ -254,12 +260,12 @@ export const strongholdSummonAgentsTool: BuiltinTool = {
     const accepted = [
       ...new Set(
         requested.filter(
-          (id): id is string => typeof id === 'string' && id !== ctx.agentId && present.has(id),
+          (id): id is string => typeof id === 'string' && id !== ctx.agentId && present.has(id) && _canParticipate(id),
         ),
       ),
     ].slice(0, 5)
     const rejected = requested.filter(
-      (id) => typeof id !== 'string' || id === ctx.agentId || !present.has(id),
+      (id) => typeof id !== 'string' || id === ctx.agentId || !present.has(id) || !_canParticipate(id),
     )
     if (accepted.length === 0) {
       return JSON.stringify({
@@ -272,7 +278,7 @@ export const strongholdSummonAgentsTool: BuiltinTool = {
       success: true,
       queued_agent_ids: accepted,
       rejected,
-      message: __t('server.tools', '已请求{0}在当前角色发言后依次接话。', [accepted.join('、')]),
+      message: __t('server.tools', '已登记向{0}的接话请求。', [accepted.join('、')]),
     })
   },
 }
@@ -303,6 +309,8 @@ export const strongholdCallButlerTool: BuiltinTool = {
         roomId: room.id,
         command: request,
         requesterId: ctx.agentId,
+        source: { agentId: ctx.agentId, threadId: ctx.threadId, generation: ctx.generation, pairId: ctx.pairId,
+          sourceMessageId: ctx.sceneSourceMessageId, operationId: ctx.toolCallId, signal: ctx.signal },
       })
       return JSON.stringify({ success: true, ...result })
     } catch (err) {
