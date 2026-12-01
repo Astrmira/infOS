@@ -11,7 +11,7 @@
   "devDependencies": {
     "@types/three": "^0.187.0",
     "markdown-it-mathjax3": "^4.3.2",
-    "mermaid": "^11.16.1",
+    "mermaid": "^12.4.0",
     "three": "^0.187.0",
     "vitepress": "^1.6.4"
   }
