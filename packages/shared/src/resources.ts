@@ -161,7 +161,7 @@ export interface ApplicationCreativePort {
 }
 
 export function resourceFromToolResult(name: string, result?: string): MessageResource | null {
-  if (name !== 'send_file' || !result) return null
+  if ((name !== 'send_file' && name !== 'make_avatar_model') || !result) return null
   try {
     const value = JSON.parse(result) as { resource?: MessageResource; success?: boolean }
     const item = value.resource

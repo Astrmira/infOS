@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { ipcPayloadBytes, performanceEventsTotal, performanceLatencySeconds } from '../lib/metrics'
+import { performanceEventsTotal, performanceLatencySeconds } from '../lib/metrics'
 import type { FileWritePreviewBaseline } from '@infos/shared'
 import type {
   SurfaceFrame,
@@ -32,16 +32,25 @@ export class ConversationSurfaceSession {
   constructor(
     readonly threadId: string,
     readonly principalId: string,
-    readonly executionId?: string,
+    public executionId?: string,
     private readonly retainLiveSnapshot = false,
+    private readonly processCollapsed = false,
+    private readonly threadGeneration?: number,
   ) {
     this.surfaceId = `conversation:${threadId}:${executionId ?? this.generation}` as SurfaceId
+  }
+
+  /** 准备阶段提前开流后，在正式 Execution 创建完成时补齐因果身份，保持 surfaceId 恒定不变。 */
+  bindExecution(executionId: string): void {
+    this.executionId = executionId
   }
 
   /** 队列回合在页面刷新或切换后，可恢复当前画面而无需重放模型请求。 */
   liveSnapshot(): import('@infos/shared').SurfaceDescriptor {
     return {
       surfaceId: this.surfaceId,
+      processCollapsed: this.processCollapsed,
+      threadGeneration: this.threadGeneration,
       generation: this.generation,
       threadId: this.threadId,
       principalId: this.principalId,
@@ -53,12 +62,13 @@ export class ConversationSurfaceSession {
     }
   }
 
-  open(): SurfaceFrame {
+  open(initialMessage?: string): SurfaceFrame {
     return this.frame({
       type: 'surface.open',
+      processCollapsed: this.processCollapsed,
       threadId: this.threadId,
       principalId: this.principalId,
-      nodes: [this.statusNode('thinking')],
+      nodes: [this.statusNode('thinking', initialMessage)],
     })
   }
 
@@ -136,10 +146,10 @@ export class ConversationSurfaceSession {
     return this.frame({ type: 'surface.append-text', nodeId, delta })
   }
 
-  completeNarration(blockId: string): SurfaceFrame {
+  completeNarration(blockId: string, final = false): SurfaceFrame {
     const nodeId = this.markdownNodeIds.get(blockId)
     if (!nodeId) throw new Error(`正文块尚未开始: ${blockId}`)
-    return this.frame({ type: 'surface.patch-node', nodeId, patch: { phase: 'committed' } })
+    return this.frame({ type: 'surface.patch-node', nodeId, patch: { phase: 'committed', final } })
   }
 
   contextBudget(budget: LiveContextBudget): SurfaceFrame {
@@ -362,6 +372,14 @@ export class ConversationSurfaceSession {
     ]
   }
 
+  publish(snapshot: import('@infos/shared').ConversationProjectionSnapshot): SurfaceFrame {
+    return this.frame({ type: 'surface.publish', snapshot })
+  }
+
+  settle(snapshot: import('@infos/shared').ConversationProjectionSnapshot): SurfaceFrame {
+    return this.frame({ type: 'surface.settled', snapshot })
+  }
+
   commit(
     snapshot: import('@infos/shared').ConversationProjectionSnapshot,
     message: import('@infos/shared').ConversationMessageProjection,
@@ -482,11 +500,13 @@ export class ConversationSurfaceSession {
           }
           this.liveNodes.set(node.nodeId, { ...node, props, revision: this.revision + 1 })
         }
-      } else if (operation.type === 'surface.commit') this.liveState = 'committed'
+      } else if (operation.type === 'surface.commit' || operation.type === 'surface.settled') this.liveState = 'committed'
       else if (operation.type === 'surface.fail') this.liveState = 'failed'
       else if (operation.type === 'surface.dispose') this.liveState = 'disposed'
     }
     const frame: SurfaceFrame = {
+      threadId: this.threadId,
+      threadGeneration: this.threadGeneration,
       protocolVersion: 1,
       surfaceId: this.surfaceId,
       generation: this.generation,
@@ -504,10 +524,6 @@ export class ConversationSurfaceSession {
       )
     }
     performanceEventsTotal.inc({ metric: 'surface_frame', outcome: operation.type })
-    ipcPayloadBytes.observe(
-      { carrier: 'surface', direction: 'outbound' },
-      Buffer.byteLength(JSON.stringify(frame)),
-    )
     return frame
   }
 }

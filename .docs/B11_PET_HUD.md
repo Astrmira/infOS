@@ -11,6 +11,56 @@
 - 思考、录音、识别、窗口调节和待处理事项独立显示；空闲时不显示空状态卡。
 - 长回复和历史仍在主应用阅读，桌宠保留打开对话与停止播报入口。
 
+## 桌宠模型加载
+
+外观面板通过 `scan-3d-models` 获取模型。主进程合并内置、Workshop 和本地资源，为每个模型注册 `asset://model/<key>/manifest.json`。目录版 YSM 的清单在内存生成。刷新时按模型隔离清单解析错误；请求 `includeIssues` 时，IPC 额外返回未识别的本地条目及原因，默认调用仍返回模型数组。便携版「模型目录」打开 exe 同级的 `data/models/`。
+
+手动切换时，贴图与几何都经资产协议读取。贴图通过 `fetch` 取得字节，再用 Blob URL 解码；解码结束后释放临时 URL。加载成功才保存新的模型入口。失败详情同时传回外观面板和 Electron 日志。
+
+## 本地创作 YSM 模型
+
+`@infos/avatar-assets/authoring` 提供 TypeScript 建模接口。每个 `YsmModel` 拥有自己的骨架和 RGBA 图集。先用 `addBone` 定义父骨骼，再用 `addCube` 或 `addMirroredCube` 添加几何；每个面可以单独指定颜色、渐变、像素数据或绘制函数。动作轨道直接引用作者定义的骨骼名。非人形模型可以自行定义四肢、尾巴和动作。
+
+Node 端的 `@infos/avatar-assets/authoring/pack` 负责交付完整目录。写出前核对清单里的资源路径、动作引用和 UV 边界；文件全部写好才发布目标目录，已有目标视为冲突。目录包含 `ysm.json`、几何、PNG 贴图和动作。模型列表读取 `avatar/preview.png` 的四分之三视图。`previews/` 提供正面和侧面，源稿指定 `previewFrame` 时还会输出对应的动作帧。离线渲染器在 CPU 上采样逐面贴图和骨骼姿态，无需 Electron 或 Python。
+
+导出器在 YSM 清单中写入 `properties.infos_preserve_skeleton`。清单适配器据此保留完整骨架，允许尾尖、远处的浮动部件和自定义骨骼名参与显示。常规游戏模型继续沿用已有的场景摆件过滤和人体骨骼映射。制作第一人称手臂时，可由 `LeftArm`、`RightArm` 的子树单独导出手臂模型。
+
+在仓库根目录执行以下命令可生成一套四足狐狸样例。将生成目录作为整体放入桌宠的模型目录，刷新外观面板即可选择。建模源稿与人物对照样例均位于 [examples](../packages/avatar-assets/examples/)。
+
+```powershell
+pnpm exec tsx packages/avatar-assets/examples/export.ts white-fox TEMP/white-fox
+```
+
+### 角色在对话里制作造型
+
+「制作造型」(`make_avatar_model`) 的全部操作仅在工作模式下开放。例如用户说「给自己做一只白毛四足狐狸，先让我看看」，角色读取参考图，在当前工作区编写单文件 TS 源稿，用 `inspect` 检查改稿，确定后用 `build` 交付 PNG 预览和版本号。用户接着说「尾巴再蓬松些」，角色可以沿用旧稿，也可以整套替换骨架、贴图和动作。
+
+| 操作 | 输入与结果 |
+| --- | --- |
+| `guide` | 取得可运行的源稿示例、绘制接口和动画格式。 |
+| `inspect` | 读取工作区的 `source`，默认看正、侧、背面。可用 `frames` 逐格指定 `view`（`front`、`side`、`back`、`threeQuarter`）、动作名 `clip` 和采样秒数 `seconds`。一次 1～9 格，每行最多三格。 |
+| `build` | 读取当前工作区内的 `.ts` 路径和造型名称。改稿可传 `base_version` 指定父版本。成功后，预览作为图片附件随本轮回复交付；支持看图的模型可用 `read_image` 读取返回的附件引用。 |
+| `list`、`source` | 分页列出本角色的版本、取回指定版本的完整源稿。可在同一角色的其他会话继续创作。 |
+| `preview`、`export` | 将已有版本的预览或 ZIP 交付到当前会话。ZIP 同时包含可加载的 YSM 目录内容和 `source.ts`。 |
+
+例如检查走路时的尾巴，可以在一次调用中看三个时刻。同一视角共用取景框，能看出模型整体的位移。检查图直接进入本轮模型视觉输入；配置图片转述时，纯文本模型取得转述。工具记录保留源稿路径、视角和时间，检查点恢复后可对当前源稿重新取图。只有 `build` 会保存造型版本并生成交付附件。
+
+```json
+{
+  "action": "inspect",
+  "source": "fox.ts",
+  "frames": [
+    { "view": "side", "clip": "walk", "seconds": 0 },
+    { "view": "side", "clip": "walk", "seconds": 0.25 },
+    { "view": "side", "clip": "walk", "seconds": 0.5 }
+  ]
+}
+```
+
+服务端在独立工作线程中将 TS 转译，在 QuickJS 中运行源稿。源稿可以导入建模接口，使用像素回调和数值关键帧。宿主校验骨骼关系、动作引用和图集尺寸后生成产物。每版包含源稿、预览、ZIP 和版本元数据，保存在角色私有的 `principals/<agent>/avatar-models/<version>/`。造型名、父版本和源稿相同时，重复制作会取回同一版。编译失败或取消时，已交付的版本仍可取回。
+
+用户要求后台制作时，角色也可以沿用工作模式的后台任务，将 `avatar-model:<version>` 放入 `finish_task` 的 `task_result.artifacts`。原会话收到版本引用后，可在工作模式下调用 `preview` 展示该版本。制作产物的后端可以独立运行；当前穿戴入口仍在桌宠外观面板。[造型工具](../packages/backend/src/tools/avatarModel/index.ts) · [版本存储](../packages/backend/src/services/avatar/avatarVersions.ts)
+
 ## 材质
 
 操作面沿用已确认的带色半透明方案。暗色为蓝灰，浅色为天蓝银灰，通过一格亮边和短侧面表达厚度。
@@ -46,7 +96,7 @@
 - 按住说话支持指针和键盘；释放、失焦、取消、切换或卸载时只结束本次按压一次。
 - 中文输入法选词期间不通过 Enter 发送消息。
 
-交互生命周期由 `packages/frontend/src/views/Pet3DView.vue` 管理，图标入口为 `components/pet/PetHudIcon.vue`。修改按住说话和浮层时须检查失焦、切换角色与卸载的资源释放；HUD 只投影已有状态，审批和提问提交继续由对应服务负责。
+交互生命周期由 `packages/frontend/src/views/Pet3DView.vue` 管理，图标入口为 `packages/frontend/src/components/pet/PetHudIcon.vue`。修改按住说话和浮层时须检查失焦、切换角色与卸载的资源释放；HUD 只投影已有状态，审批和提问提交继续由对应服务负责。
 
 
 ## 交互提醒与跳转

@@ -69,7 +69,7 @@ Arc 式现代空间结构
 - 像素字体：不再用于长正文、表单输入内容和密集数据。
 - 多彩渐变：仅用于图标底、数据强调和氛围光，不作为每张卡片的背景。
 
-**对话与据点的氛围修正**：对话和据点是角色工作台，允许主轴氛围（环境光、极浅角色纹理、轮廓光轨），但正文气泡不能噪。不得把一体化面板变成完全没有个性的空白 SaaS 聊天页。
+**对话与据点的氛围设计**：对话与据点属于角色工作台，应通过主轴氛围（环境光、极浅角色纹理、轮廓光轨）体现角色个性与空间质感，同时保持正文气泡干净通透。
 
 ### 2.3 应移除或严格限制
 
@@ -139,39 +139,46 @@ Arc 式现代空间结构
 4. 大面积背景必须使用中性色；饱和色仅用于小面积强调。
 5. 文本与背景必须满足基本可读性，禁止浅色文字叠加浅色渐变。
 
-### 4.2 浅色主题建议令牌
+### 4.2 浅色主题令牌（清透冷瓷）
 
 ```css
 :root,
 [data-theme='light'] {
-  /* 环境 */
-  --ui-bg-canvas: #f6f7fb;
-  --ui-bg-sidebar: rgba(244, 245, 249, 0.92);
+  color-scheme: light;
+  accent-color: var(--ui-accent-primary);
+
+  /* 环境（底板微冷蓝灰 -> 侧栏柔瓷 -> 卡片纯白） */
+  --ui-bg-canvas: #f2f5fb;
+  --ui-bg-sidebar: rgba(235, 240, 249, 0.95);
   --ui-bg-surface: #ffffff;
-  --ui-bg-surface-soft: #fafbfc;
-  --ui-bg-elevated: rgba(255, 255, 255, 0.94);
-  --ui-bg-hover: rgba(15, 23, 42, 0.045);
-  --ui-bg-active: rgba(244, 114, 182, 0.1);
+  --ui-bg-surface-soft: #f5f7fc;
+  --ui-bg-elevated: rgba(255, 255, 255, 0.97);
+  --ui-bg-hover: rgba(15, 23, 42, 0.05);
+  --ui-bg-active: rgba(219, 39, 119, 0.095);
 
   /* 文字 */
-  --ui-text-primary: #171923;
-  --ui-text-secondary: #596174;
-  --ui-text-tertiary: #8b93a7;
-  --ui-text-disabled: #b7bdc9;
+  --ui-text-primary: #121723;
+  --ui-text-secondary: #475266;
+  --ui-text-tertiary: #6d7890;
+  --ui-text-disabled: #9ca6ba;
   --ui-text-inverse: #ffffff;
 
-  /* 线条 */
-  --ui-border-subtle: rgba(15, 23, 42, 0.07);
-  --ui-border-default: rgba(15, 23, 42, 0.11);
-  --ui-border-strong: rgba(15, 23, 42, 0.2);
+  /* 线条与晶透双层高光 */
+  --ui-border-subtle: rgba(15, 23, 42, 0.085);
+  --ui-border-default: rgba(15, 23, 42, 0.14);
+  --ui-border-strong: rgba(15, 23, 42, 0.24);
+  --ui-crystal-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --ui-card-dual-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 2px 10px rgba(15, 23, 42, 0.055);
 
   /* 品牌与语义 */
-  --ui-accent-primary: #ec4899;
-  --ui-accent-primary-soft: rgba(236, 72, 153, 0.11);
-  --ui-accent-sky: #0ea5e9;
-  --ui-accent-sky-soft: rgba(14, 165, 233, 0.11);
-  --ui-accent-purple: #8b5cf6;
-  --ui-accent-purple-soft: rgba(139, 92, 246, 0.11);
+  --ui-accent-primary: #db2777;
+  --ui-accent-primary-soft: rgba(219, 39, 119, 0.1);
+  --ui-accent-sky: #0284c7;
+  --ui-accent-sky-soft: rgba(2, 132, 199, 0.1);
+  --ui-accent-purple: #7c3aed;
+  --ui-accent-purple-soft: rgba(124, 58, 237, 0.1);
   --ui-success: #059669;
   --ui-warning: #d97706;
   --ui-danger: #dc2626;
@@ -212,18 +219,27 @@ Arc 式现代空间结构
 }
 ```
 
-### 4.4 与现有令牌的关系
+### 4.4 令牌来源与命名约束
 
-- 保留 `--color-sky-*`、`--color-pink-*`、`--color-moe-*`，用于像素组件和品牌细节。
-- 新增 `--ui-*` 令牌用于现代框架、卡片、文字、边框和主题切换。
-- 迁移期允许新旧令牌共存，但新 MainView 和新组件必须优先使用 `--ui-*`。
+- `packages/frontend/src/assets/ui-tokens.css` 是 `--ui-*` 与 `--dash-*` 语义令牌的单一定义源；`packages/frontend/src/assets/tokens.css` 保留像素与品牌色系（`--color-sky-*`、`--color-pink-*`、`--color-moe-*`）。
+- 业务组件、浮层与设置页统一使用 `--ui-*` / `--dash-*` 语义令牌，禁止新写无语义的 Tailwind 固定色类（如 `bg-white`、`bg-slate-*`、`text-slate-*`、`border-slate-*`）或跨组件 `!important` 暗色覆写兜底。
+- 字体、动效与语义色必须直接引用已定义的 `--ui-*` 令牌（如 `--ui-font-pixel`、`--ui-font-mono`、`--ui-font-sans`、`--ui-text-tertiary`、`--ui-danger`、`--ui-success`、`--ui-ease-standard`），禁止引用未定义的旧别名或臆造令牌名（如 `--font-pixel`、`--font-mono`、`--text-muted`、`--ui-text-muted`、`--ui-accent-rose`、`--ui-bg-primary`、`--ui-ease-out`）。
 - 禁止在业务组件中重复定义同义颜色。
+
+### 4.5 自定义壁纸四层光学分层
+
+启用应用背景（`[data-app-background='active']`，见 `packages/frontend/src/components/layout/AppWallpaper.vue`、`packages/frontend/src/composables/ui/useAppBackground.ts`、`packages/frontend/src/assets/app-background.css`、`packages/frontend/src/assets/light-theme.css`）时，界面按四层合成，避免浅色发脏与文字透底：
+
+1. **原画层（Artwork Layer）**：`blur: 0` 时保持原画锐利，不在浅色模式下强制追加模糊；`cover` 模式下支持在设置页实时预览框内直接拖拽调整 `positionX / positionY` 焦点。
+2. **自适应光学垫底层（Adaptive Optical Scrim + Veil）**：壁纸加载完成时通过 `24×24` 离屏 `<canvas>` 单次采样亮度与明暗跨度，输出 `data-wallpaper-tone="dark|balanced|bright"`。暗图在浅色模式下自动垫入柔雾提亮层、亮图在深色模式下自动压暗，再叠加 `color-mix(in oklab, ...)` 主题遮罩。
+3. **高饱和晶透壳层（Frosted Shell & Anti-Ghosting Overlays）**：标题栏、导航、侧栏等固定壳层使用 `backdrop-filter: blur(var(--app-material-blur)) saturate(var(--app-material-saturate, 172%))` 防止壁纸透过半透明白底泛灰；二级浮层（折叠面板、Popover、Drawer、Dialog、右键菜单）提升至 `95%–97%` 实度并配合毛玻璃，防止穿透底层文字。
+4. **阅读卡片层（Dual Crystal Border Cards）**：消息列表内气泡不使用逐项 `backdrop-filter` 以保证滚动帧率，改用高实度阅读填充配合外层 `1px` 深色轮廓与内层 `inset 0 1px 0` 纯白高光（`--app-crystal-border` / `--app-crystal-shadow`），并根据 `data-wallpaper-tone` 微调描边强度。
 
 ---
 
 ## 5. 阴影与光照
 
-阴影必须表达层级，不应只是装饰。
+阴影用于明确空间层级与遮挡关系，避免纯粹装饰性的厚重投影。
 
 ```css
 :root {
@@ -257,22 +273,27 @@ Arc 式现代空间结构
 
 ## 6. 边框、圆角与像素轮廓
 
-### 6.1 现代边框
+### 6.1 双轨圆角与现代边框
+
+圆角令牌统一定义在 `packages/frontend/src/assets/ui-tokens.css`，采用**双轨体系**：像素控件、像素卡片、命令栏与轻像素浮层使用 `none / xxs`，现代工作台容器、导航、气泡与面板使用 `xs–xl`：
 
 ```css
---ui-border-width: 1px;
+--ui-radius-none: 0px;
+--ui-radius-xxs: 2px;
 --ui-radius-xs: 4px;
 --ui-radius-sm: 7px;
 --ui-radius-md: 10px;
 --ui-radius-lg: 14px;
 --ui-radius-xl: 18px;
+--ui-radius-full: 9999px;
 ```
 
-- 输入框、按钮：`7px–10px`。
-- 普通卡片：`10px–14px`。
-- 大型悬浮面板：左侧 `16px–18px`，贴边侧保持 0。
-- 标签、状态胶囊：可使用全圆角，但不得滥用。
-- 终端、代码区域可使用 `7px–10px` 小圆角。
+- 像素控件与像素卡片（`PButton`、`PCard[pixel]`、`PInput`、`PDialog`、`hub-tabs` 等）：`0px`（`--ui-radius-none`）或 `2px`（`--ui-radius-xxs`）。
+- 现代工作台按钮、微控件、芯片与输入框：`4px`（`--ui-radius-xs`）–`7px`（`--ui-radius-sm`）。
+- 普通卡片、抽屉内块、悬浮菜单：`10px`（`--ui-radius-md`）–`14px`（`--ui-radius-lg`）。
+- 大型强调容器 / 图标底座：`18px`（`--ui-radius-xl`）；大型贴边悬浮面板贴边侧保持 `0`。
+- 标签、计数徽章、状态胶囊：使用 `--ui-radius-full`，避免手写 `9px / 999px` 等散落魔数。
+- 新增样式统一引用 `--ui-radius-*` 令牌，避免散落硬编码像素圆角。
 
 ### 6.2 像素边框使用条件
 
@@ -316,6 +337,8 @@ Arc 式现代空间结构
 
 ### 7.1 字体分工
 
+`packages/frontend/src/assets/ui-tokens.css` 统一提供三类字体令牌，Tailwind `@theme`（`packages/frontend/src/assets/style.css`）中的 `--font-pixel` 同步映射自 `--ui-font-pixel`：
+
 ```css
 --ui-font-sans: Inter, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', system-ui, sans-serif;
 --ui-font-pixel: 'Zpix', 'DotGothic16', monospace;
@@ -358,7 +381,7 @@ MEMORY CORE
 
 - 中文为主信息，英文为辅助语义。
 - 英文使用较小字号、较大字距和较低对比度。
-- 同一区域应保持一致，不要有的组件中英双语、有的只写英文。
+- 同一区域保持双语节奏一致，避免部分组件中英双语、部分组件仅写英文的混杂排版。
 
 ---
 
@@ -443,16 +466,22 @@ Texture不是规则网格、几条重复直线或单层noise。需要表达磨�
 
 实现要求：
 
--优先使用多层CSS渐变与确定性内嵌SVG`feTurbulence`，必须固定`seed`，禁止刷新闪烁；-相邻层级不得复用同一Texture。托底与内容工作面必须在seed、尺度、方向、色温和混合模式上可辨；-规则点阵、直线网格和扫描线只允许作为低透明辅助层，不得承担磨砂、纸张或织物质感主体；-纹理必须位于背景层并保持`pointer-events:none`，不能覆盖文字、Selection和Caret；-纹理对比默认2–5%，明确的材质工作站可提高到4–7%，但正文区域必须降低高频噪声；-浅色材质不得退化为纯白卡片；暗色材质不得退化为黑色玻璃卡片；-需要长时间阅读的表面，必须检查中文小字号、输入光标和选区在纹理上的稳定性。
+- 优先使用多层 CSS 渐变与确定性内嵌 SVG `feTurbulence`，并固定 `seed` 以防止刷新闪烁。
+- 相邻层级各自区分 Texture：托底与内容工作面必须在 `seed`、尺度、方向、色温和混合模式上可辨。
+- 规则点阵、直线网格和扫描线仅作为低透明辅助层，不单独承担磨砂、纸张或织物质感主体。
+- 纹理必须位于背景层并保持 `pointer-events: none`，确保不遮挡文字、Selection 和 Caret。
+- 纹理对比度默认为 2–5%，材质工作站可提升至 4–7%，正文区域保持较低的高频噪声。
+- 浅色材质保持柔和色阶与纹理层次（不退化为纯白卡片），暗色材质保持物理肌理（不退化为纯黑玻璃卡片）。
+- 长文本阅读表面需验证中文小字号、输入光标与选区在纹理上的可读性与稳定性。
 
-禁止形态：
+反模式示例：
 
 ```text
-单一repeating-linear-gradient冒充纸张
-规则圆点阵列冒充磨砂
-全页面复用同一张noise
-高对比随机斑点穿过正文
-纯装饰纹理导致无法分辨L0环境层与L1工作区层
+单一 repeating-linear-gradient 替代纸张纹理
+规则圆点阵列替代磨砂质感
+全页面跨层复用同一张 noise
+高对比随机斑点穿过正文区域
+纯装饰纹理导致无法分辨 L0 环境层与 L1 工作区层
 ```
 
 ---
@@ -568,6 +597,15 @@ Texture不是规则网格、几条重复直线或单层noise。需要表达磨�
 - 有明确操作时提供主按钮。
 - 技术页面可使用更克制的无动画空状态。
 
+### 11.7 共享基础原语与组件入口
+
+新增页面或功能块应优先复用以下共享原语，避免重复造轮子：
+
+- **像素原子组件库**（`packages/frontend/src/components/pixel/index.ts`）：统一导出 `PixelIcon`、`PButton`、`PCard`、`PInput`、`PInputNumber`、`PTextarea`、`PSelect`、`PSwitch`、`PCheckbox`、`PSlider`、`PDatePicker`、`PDialog`、`PDrawer`、`PToast`、`PTooltip`、`ContextMenu`、`PEmpty`、`NewContentFab` 等。
+- **多页签工作区壳层**（`packages/frontend/src/components/main/tabs/HubWorkspace.vue` 与 `hub-workspace.css`）：收敛含头部栏、像素分段槽与子页缓存槽的组合工作区（如记忆馆、任务与日程、伙伴与日程等）。
+- **锚点浮层定位**（`packages/frontend/src/composables/ui/useAnchoredPopup.ts`）：统一管理 Teleport 下拉 / 弹出层的视口避让、滚动重算、点击外部与 `Esc` 关闭，避免重复手写 `getBoundingClientRect` 定位逻辑。
+- **远程模型字段**（`packages/frontend/src/components/dashboard/RemoteModelField.vue`）：统一承担模型 ID 列表获取、手动输入与刷新态反馈。
+
 ---
 
 ## 12. 二级页面与对话框规范
@@ -652,14 +690,14 @@ Texture不是规则网格、几条重复直线或单层noise。需要表达磨�
 - 左侧设施强调功能语义（大厅、工坊、数据中枢），不是普通频道列表。
 - 中间工作台区分用户指令、Agent 回复和共同行动摘要；共同成果用 Stream Card，不使用普通聊天气泡代放。
 - 右侧成员雷达显示角色当前职能、所在设施、在线状态和运行任务。
-- 工具事件与同调状态以角色轨迹突出，不混在普通消息堆中。
+- 工具事件与同调状态以独立角色轨迹呈现，与普通消息流清晰区分。
 
 ### 13.7 终端
 
 - 保留独立暗色主题、等宽字体、TAG 着色、链接和 CRT 扫描线。
-- CRT 纹理透明度必须极低，不能影响选中文本。
+- CRT 纹理保持极低透明度，确保不影响文本选择与可读性。
 - 支持左键选择、右键复制、链接系统浏览器打开。
-- 终端作为专业工具区域，不叠加萌系粒子。
+- 终端定位于专业工具区域，保持克制界面而不叠加萌系粒子。
 
 ---
 
@@ -698,8 +736,8 @@ Agent 头像是二次元感的核心视觉锚点：
 - 颜色不能作为唯一状态表达，需配合图标或文字。
 - Slide-over 和 Modal 必须管理焦点、支持 `Esc`、锁定背景滚动。
 - 动画遵守 `prefers-reduced-motion`。
-- Toast 不得是操作结果的唯一持久记录；重要错误应在页面内保留状态。
-- 支持文本选择的内容区不得使用全局 `user-select: none`。
+- 重要错误需在页面内保留持久状态提示，Toast 仅作为瞬时反馈。
+- 支持文本选择的内容区保持原生选区能力（避免误设全局 `user-select: none`）。
 
 ---
 
@@ -721,7 +759,7 @@ Agent 头像是二次元感的核心视觉锚点：
 - 一个页面中的操作必须立即同步相关组件。
 - 删除消息对时，前端必须同时删除 user 与 assistant 项。
 - 总览统计必须使用后端真实状态，并响应全局刷新事件。
-- 切换 Agent、节点、Thread 后，相关内容不得残留上一上下文的数据。
+- 切换 Agent、节点、Thread 后即时重置或替换视图绑定，确保不残留上一上下文的数据。
 
 ### 16.3 导航状态
 

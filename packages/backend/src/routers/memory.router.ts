@@ -110,23 +110,11 @@ export function createMemoryRouter(ctx: AppContext) {
     const detail = await ctx.eventMemoryService.detail(c.req.param('id'))
     if (!detail)
       return c.json({ code: 'NOT_FOUND', message: __t('server.routers', '事件记忆不存在') }, 404)
-    const messages = await ctx.threadRepo.findMessagesByPairIds(
-      detail.origin.threadId,
-      detail.origin.pairIds,
-    )
+    const source = await ctx.threadRepo.memorySource(detail.origin)
     return c.json({
       code: 'OK',
       message: __t('server.routers', '获取成功'),
-      data: {
-        available: messages.length > 0,
-        messages: messages.map((message) => ({
-          id: message.id,
-          role: message.role,
-          content: message.content,
-          timestamp: message.timestamp,
-          pairId: message.pairId,
-        })),
-      },
+      data: source,
     })
   })
 
@@ -144,10 +132,7 @@ export function createMemoryRouter(ctx: AppContext) {
     return c.json({ code: 'OK', message: __t('server.routers', '记忆已恢复') })
   })
   router.delete('/:id', async (c) => {
-    await ctx.privacyDeletionService.deleteMemory(
-      c.req.param('id'),
-      c.req.query('deleteSource') === 'true',
-    )
+    await ctx.privacyDeletionService.deleteMemory(c.req.param('id'))
     return c.json({ code: 'OK', message: __t('server.routers', '记忆已永久删除') })
   })
   router.get('/deletions/status', (c) =>
@@ -164,7 +149,6 @@ export function createMemoryRouter(ctx: AppContext) {
       z.object({
         ids: z.array(z.string().min(1)).min(1).max(100),
         action: z.enum(['archive', 'restore', 'delete']),
-        deleteSource: z.boolean().default(false),
       }),
     ),
     async (c) => {
@@ -180,7 +164,7 @@ export function createMemoryRouter(ctx: AppContext) {
           }
         } else {
           try {
-            await ctx.privacyDeletionService.deleteMemory(id, input.deleteSource)
+            await ctx.privacyDeletionService.deleteMemory(id)
           } catch {
             pending.push(id)
           }

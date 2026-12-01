@@ -23,6 +23,7 @@ from infos_eval.models import (
 )
 
 TriviumMode = Literal["exact", "quiver", "sa-ppr"]
+INSTALL_HINT = '请在 evaluation 目录执行 `python -m pip install ".[triviumdb]"` 安装评测依赖'
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,9 +93,7 @@ class TriviumDbRetrieverAdapter:
             try:
                 self._module = importlib.import_module("triviumdb")
             except ModuleNotFoundError as error:
-                raise RuntimeError(
-                    "未安装TriviumDB Python包，请执行 `pip install triviumdb==0.7.4`"
-                ) from error
+                raise RuntimeError(INSTALL_HINT) from error
         return self._module
 
     def build(

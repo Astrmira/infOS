@@ -12,8 +12,11 @@ import { t as __t } from '../../lib/i18n'
  *   任务槽              config key                     职责
  * ──────────────────────────────────────────────────────────────
  *   main（主模型）      model.main                     角色未单独指派时的默认模型
+ *   background_task    model.task.background_task     执行后台任务，未指派时跟随执行角色
  *   scorer             model.task.scorer              从对话中整理值得长期记住的内容
  *   reflection         model.task.reflection          整理记忆关系、修订和去重
+ *   expression_learning model.task.expression_learning 从批注和纠正里学说话习惯，写进手册
+ *   watch_along        model.task.watch_along         陪看和主动开口；越快她开口越及时
  *   social_scorer      model.task.social_scorer       整理社交互动中的长期记忆
  *   butler             model.task.butler              理解据点管理请求并生成操作建议
  *   knowledge          model.task.knowledge           整理文档摘要、关键词与语义切片
@@ -57,6 +60,8 @@ export type ModelTaskSlot =
   | 'main'
   | 'scorer'
   | 'reflection'
+  | 'expression_learning'
+  | 'watch_along'
   | 'social_scorer'
   | 'butler'
   | 'knowledge'
@@ -67,6 +72,8 @@ const TASK_CONFIG_KEYS: Record<ModelTaskSlot, string> = {
   main: 'model.main',
   scorer: 'model.task.scorer',
   reflection: 'model.task.reflection',
+  expression_learning: 'model.task.expression_learning',
+  watch_along: 'model.task.watch_along',
   social_scorer: 'model.task.social_scorer',
   butler: 'model.task.butler',
   knowledge: 'model.task.knowledge',
@@ -92,6 +99,8 @@ export class ModelRoleResolver {
     const purpose: ModelConfig['usagePurpose'] =
       task === 'main'
         ? undefined
+        : task === 'watch_along'
+          ? 'companion'
         : task === 'knowledge'
           ? 'knowledge'
           : task === 'butler' || task === 'approval'
@@ -146,6 +155,13 @@ export class ModelRoleResolver {
     }
     const config = await this.resolve('main')
     return config ? { ...config, usageAgentId: normalizedAgentId || undefined } : null
+  }
+
+  /** 后台任务可统一指派模型，清空指派后按执行角色选择。 */
+  async resolveBackgroundTask(agentId: string): Promise<ModelConfig | null> {
+    const assigned = await this.loadFromDb('model.task.background_task')
+    if (!assigned) return this.resolveAgent(agentId)
+    return { ...assigned, usageAgentId: agentId.trim().toLowerCase() }
   }
 
   /** 创建绑定到指定角色的模型 getter。 */
@@ -256,6 +272,7 @@ export class ModelRoleResolver {
       returnNativeReasoning: row.returnNativeReasoning ?? false,
       wireApi: (row.wireApi as ModelConfig['wireApi']) ?? 'chat_completions',
       reasoningDialect: (row.reasoningDialect as ModelConfig['reasoningDialect']) ?? 'auto',
+      assistantPrefill: (row.assistantPrefill as ModelConfig['assistantPrefill']) ?? 'auto',
       enableVision: row.enableVision ?? false,
       enableAudioInput: row.enableAudioInput ?? false,
       stream: row.stream ?? true,

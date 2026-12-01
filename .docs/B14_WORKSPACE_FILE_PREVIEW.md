@@ -18,6 +18,8 @@
 
 - `GET /api/workspace/file`：文件描述，仅读取最多 8 KB 文件头，签名优先识别类型。
 - `GET /api/workspace/content`、`HEAD`：受工作区边界保护的文件流，支持单段 Range、下载和版本校验。文件变化时返回冲突，避免跨版本拼接音视频/PDF。
+- 文件树直接使用 `content?download=1` 下载所选路径的当前版本，沿用设备鉴权并以附件形式返回原件。预览栏下载附带当前预览的版本号。
+- `POST /api/workspace/upload` 通过查询参数 `agentId`、`threadId`、`directory`（默认 `.`）和 `name` 定位目的地，请求体为 `application/octet-stream` 原始字节。目标必须是角色工作区内已有的实际目录，沿用会话归属和工作区写权限。服务端逐块检查 100 MiB 上限，完整接收后以同目录硬链接排他发布（数据卷需支持硬链接）。成功返回 201 和相对路径、字节数，同名返回 409，超限返回 413。中断或失败时清理本次暂存文件。
 - `POST /api/workspace/open-file`：解析当前工作区文件。本机 Electron 取得路径后通过主进程打开；旧的 `openOnNode: true` 文件打开请求返回 403，不通过 HTTP 启动服务器关联程序。
 
 系统打开与目录打开入口仅在 Electron 明确选择 `local` 连接模式时显示；Web、远程和不能确认连接模式的旧客户端保留预览与下载，不把服务端文件路径交给客户端文件系统。IPC 再次核验可信主窗口、主帧、本机连接、绝对路径及文件存在性。普通文档和媒体按 `systemFileOpenAction` 的扩展名白名单使用系统关联应用；脚本、可执行文件、快捷方式、HTML/SVG 和未知类型仅在文件管理器中定位。此规则是资源入口的交互策略，不代表扩展名能证明文件内容安全。
@@ -34,4 +36,4 @@ PDF 渲染与画布生命周期依据 [PDF.js 官方示例](https://mozilla.gith
 
 入口为 `packages/frontend/src/components/workspace/WorkspaceFilePreview.vue`，PDF、图片与媒体分别由同目录 `WorkspacePdfViewer.vue`、`WorkspaceImageViewer.vue`、`WorkspaceMediaViewer.vue` 承接，类型识别见 `packages/backend/src/services/workspace/workspaceFileType.ts`。
 
-音视频是否可播放取决于客户端编解码器，不能仅凭扩展名承诺支持。PDF 乱码先检查本地字体/CMap 等资源及实际响应，文件切换后旧请求和画布必须释放。预览与工作区写入分离，截断预览不能保存为完整文件；版本与写入契约见 [B01](./B01_PRODUCTIVITY_RUNTIME.md)。
+音视频实际可播放性取决于客户端编解码器支持，扩展名仅作类型识别参考。PDF 乱码先检查本地字体/CMap 等资源及实际响应，文件切换后旧请求和画布同步释放。预览与工作区写入链路分离，分段读取的预览内容仅作只读展示、不直接覆盖源文件；版本与写入契约见 [B01](./B01_PRODUCTIVITY_RUNTIME.md)。

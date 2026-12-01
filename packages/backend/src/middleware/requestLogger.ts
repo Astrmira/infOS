@@ -76,7 +76,7 @@ function getSlowRequestThreshold(method: string, path: string, contentType: stri
   if (
     /^\/api\/attachments\/(?:[^/]+\/content|reference-content)$/.test(path) ||
     /^\/html-previews(?:\/|$)/.test(path) ||
-    /^\/api\/workspace\/(?:content|read|write|search)$/.test(path) ||
+    /^\/api\/workspace\/(?:content|read|write|upload|search)$/.test(path) ||
     /^\/api\/assets\/audio\/[^/]+$/.test(path) ||
     path === '/api/system/chat-background/content' ||
     (method === 'PUT' && path === '/api/system/chat-background') ||

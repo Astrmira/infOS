@@ -14,6 +14,7 @@ import type {
 import { apiClient } from '../client'
 import { streamRequest } from '../stream'
 import type { SseEvents } from '../stream'
+import { createClientUuid } from '../../lib/clientPlatform'
 
 export interface ChatWorkspaceContext {
   filePath?: string
@@ -24,6 +25,8 @@ export interface ChatWorkspaceContext {
 }
 
 export interface RewindPreview {
+  scope?: 'message' | 'execution'
+  messageIds?: number[]
   threadId: string
   agentId?: string
   wholeThread: boolean
@@ -95,14 +98,25 @@ async function historyRequest<T>(
 }
 
 export const chatApi = {
-  queueLive: (threadId: string) =>
+  regenerate: (
+    threadId: string,
+    messageId: number,
+    revision: number,
+    clientMessageId = createClientUuid(),
+  ) =>
+    apiClient.post<ConversationQueueSnapshot>(`/chat/threads/${encodeURIComponent(threadId)}/regenerate`, {
+      messageId,
+      revision,
+      clientMessageId,
+    }),
+  queueLive: (threadId: string, signal?: AbortSignal) =>
     apiClient.request<ConversationSurfaceDescriptor | null>(
       `/chat/queue/${encodeURIComponent(threadId)}/live`,
-      { signal: AbortSignal.timeout(10_000) },
+      { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000) },
     ),
   queue: (threadId: string, signal?: AbortSignal) =>
     apiClient.request<ConversationQueueSnapshot>(`/chat/queue/${encodeURIComponent(threadId)}`, {
-      signal: signal ?? AbortSignal.timeout(10_000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
     }),
   enqueue: (input: QueuedConversationInput, clientMessageId: string) =>
     apiClient.post<ConversationQueueSnapshot>(`/chat/queue/${encodeURIComponent(input.threadId)}`, {
@@ -154,6 +168,11 @@ export const chatApi = {
       false,
     ),
 
+  deleteExecutionRecord: (threadId: string, executionId: string) =>
+    historyRequest(threadId, apiClient.delete<ConversationProjectionSnapshot>(
+      `/chat/threads/${encodeURIComponent(threadId)}/execution-records/${encodeURIComponent(executionId)}`,
+    ), false),
+
   deleteMessage: (threadId: string, msgId: string) =>
     historyRequest(
       threadId,
@@ -172,12 +191,12 @@ export const chatApi = {
       true,
     ),
 
-  previewRewind: (threadId: string, input: { messageId?: number; wholeThread?: boolean }) =>
+  previewRewind: (threadId: string, input: { messageId?: number; wholeThread?: boolean; preserveInputAttachments?: boolean; restoreFiles?: boolean }) =>
     apiClient.post<RewindPreview>(`/chat/threads/${threadId}/rewind-preview`, input),
 
   rewind: (
     threadId: string,
-    input: { messageId?: number; wholeThread?: boolean; preserveInputAttachments?: boolean },
+    input: { messageId?: number; wholeThread?: boolean; preserveInputAttachments?: boolean; restoreFiles?: boolean },
   ) =>
     historyRequest(
       threadId,

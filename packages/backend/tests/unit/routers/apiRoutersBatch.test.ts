@@ -163,6 +163,7 @@ describe('AgentRouter', () => {
         ),
         getWritableCapabilitiesPath: vi.fn(() => '/tmp/pero-capabilities.yaml'),
       },
+      threadService: { getMainThread: vi.fn().mockResolvedValue({ id: 'main' }) },
       cleanupDeletedAgent: vi.fn(),
       strongholdService: {
         ensureAgentLocation: vi.fn(() => Promise.resolve({ agentId: 'pero', roomId: 'living' })),
@@ -405,6 +406,7 @@ describe('MemoryRouter', () => {
       },
       privacyDeletionService: { deleteMemory: vi.fn(async () => {}) },
       threadRepo: {
+        memorySource: vi.fn().mockResolvedValue({ available: true, withdrawn: false, revised: false, messages: [{ id: 1, role: 'user', content: '原始消息', pairId: 'pair-1' }] }),
         findMessagesByPairIds: vi.fn(() =>
           Promise.resolve([
             {
@@ -508,7 +510,7 @@ describe('MemoryRouter', () => {
 
   it('来源消息已删除时应返回available=false且不返回原文', async () => {
     const ctx = createCtx()
-    ctx.threadRepo.findMessagesByPairIds.mockResolvedValueOnce([])
+    ctx.threadRepo.memorySource.mockResolvedValueOnce({ available: false, withdrawn: true, revised: false, messages: [] })
     const router = createMemoryRouter(ctx as never)
 
     const source = await readJson(await router.request('http://test/event-1/source'))
@@ -523,9 +525,23 @@ describe('MemoryRouter', () => {
     expect((await router.request('http://test/', { method: 'POST' })).status).toBe(404)
     expect((await router.request('http://test/import', { method: 'POST' })).status).toBe(404)
     expect((await router.request('http://test/search', { method: 'POST' })).status).toBe(404)
-    expect((await router.request('http://test/event-1', { method: 'DELETE' })).status).toBe(200)
-    expect(ctx.privacyDeletionService.deleteMemory).toHaveBeenCalledWith('event-1', false)
+    expect((await router.request('http://test/event-1?deleteSource=true', { method: 'DELETE' })).status).toBe(200)
+    expect(ctx.privacyDeletionService.deleteMemory).toHaveBeenCalledWith('event-1')
     expect(ctx.eventMemoryService.archive).not.toHaveBeenCalled()
+  })
+
+  it('批量删除忽略旧来源删除参数，只向清理服务传递记忆标识', async () => {
+    const ctx = createCtx()
+    const router = createMemoryRouter(ctx as never)
+
+    const response = await router.request('http://test/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: ['event-1', 'event-2'], action: 'delete', deleteSource: true }),
+    })
+
+    expect(response.status).toBe(200)
+    expect(ctx.privacyDeletionService.deleteMemory.mock.calls).toEqual([['event-1'], ['event-2']])
   })
 })
 

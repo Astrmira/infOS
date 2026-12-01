@@ -23,6 +23,8 @@ flowchart LR
 
 聊天中的工具卡片可以展示调用过程和结果。实际展示内容随工具和会话而变化。
 
+在聊天或工作模式里，你可以说「帮我翻一下上周聊到发票的那段」。伙伴会用「查聊天原文」找出当时的发言，连同前后各一句一起看。默认查当前会话。如果忘了在哪个会话聊过，可以在主会话说「也帮我找找我们其他私聊」。
+
 ## 工具与相关资源
 
 | 来源 | 作用 |
@@ -60,7 +62,7 @@ flowchart LR
 
 角色能力配置按场景保存。**CapabilityGate** 根据角色、场景及当前请求计算可用工具，结合工具本身支持的场景生成名单；缺少对应场景配置时，普通工具的能力名单为空。上下文编译和工具执行都会使用这套门禁。
 
-会话模式和逐项开关继续限制当前会话的工具。高级工具还要先在当前执行中展开，展开后的名单会按当时权限确定。技能可以在加载时为当前执行会话临时解锁所需工具；工具适用的场景、会话模式、资源范围及审批仍会继续生效。部分请求还会使用更窄的作用范围，例如到期跟进使用专门的工具名单。
+会话模式和逐项开关继续限制当前会话的工具。高级工具还要先在当前执行中展开，展开后的名单会按当时权限确定。在对话栏「Skills」选中的技能会直接提供完整指引，技能所需工具仍受角色授权、会话模式、资源范围及审批约束。部分请求还会使用更窄的作用范围，例如到期跟进使用专门的工具名单。
 
 ### 文件范围和操作策略
 
@@ -92,7 +94,7 @@ flowchart LR
 
 在「对话」的输入栏点击「会话工具」，可以查看和调整本会话的工具开关与「执行权限」。列表会标明「系统必需」或「模式未开放」的工具，设置作用于当前会话。
 
-输入栏还可以切换「极简」「聊天」「工作」模式，控制本会话的工具范围：极简模式保留少量基础操作；聊天模式开放日常助理和文本处理相关工具；工作模式提供更广的工具范围。具体工具仍以角色授权、会话开关和当前环境为准。
+输入栏可以切换「极简」「聊天」「工作」模式。极简模式只保留「更新心流」和「完成任务」，主会话另有连续发言工具。聊天模式开放日常助理和文本处理工具，工作模式提供更广的工具范围。具体工具仍以角色授权、会话开关和当前环境为准。
 
 ### 选择执行权限
 
@@ -165,8 +167,8 @@ return merge(results)
 
 ## 源码入口
 
-- [工具注册与定义](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/agent/toolRegistry.ts)、[工具执行器](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/agent/toolExecutor.ts)、[交互模式](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/tools/interactionMode.ts)
-- [角色与场景门禁](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/capabilities/capabilityGate.ts)、[操作策略](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/execution/policyEngine.ts)、[审批服务](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/services/execution/approvalService.ts)
-- [能力目录](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/kernel/capabilityDirectory.ts)、[能力连接](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/capabilities/capabilityBridge.ts)
-- [NIT 解释器](https://github.com/YoKONCy/infOS/tree/main/packages/backend/src/nit)、[run_script](https://github.com/YoKONCy/infOS/blob/main/packages/backend/src/tools/runScript/index.ts)
-- [角色工具设置](https://github.com/YoKONCy/infOS/blob/main/packages/frontend/src/components/dashboard/tabs/AgentConfigTab.vue)、[会话工具入口](https://github.com/YoKONCy/infOS/blob/main/packages/frontend/src/components/chat/InputBar.vue)
+- [工具注册与定义](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/agent/toolRegistry.ts)、[工具执行器](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/agent/toolExecutor.ts)、[交互模式](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/tools/interactionMode.ts)
+- [角色与场景门禁](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/capabilities/capabilityGate.ts)、[操作策略](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/execution/policyEngine.ts)、[审批服务](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/services/execution/approvalService.ts)
+- [能力目录](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/kernel/capabilityDirectory.ts)、[能力连接](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/capabilities/capabilityBridge.ts)
+- [NIT 解释器](https://github.com/Astrmira/infOS/tree/main/packages/backend/src/nit)、[run_script](https://github.com/Astrmira/infOS/blob/main/packages/backend/src/tools/runScript/index.ts)
+- [角色工具设置](https://github.com/Astrmira/infOS/blob/main/packages/frontend/src/components/dashboard/tabs/AgentConfigTab.vue)、[会话工具入口](https://github.com/Astrmira/infOS/blob/main/packages/frontend/src/components/chat/InputBar.vue)

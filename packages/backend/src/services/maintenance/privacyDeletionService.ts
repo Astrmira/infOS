@@ -1,6 +1,7 @@
 import { t as __t } from '../../lib/i18n'
 import { randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
+import type { EventNoteOrigin } from '@infos/shared'
 import type { EventMemoryService } from '../memory/eventMemoryService'
 import type { FactsRepository } from '../../repositories/facts.repo'
 import type { KnowledgeService } from '../knowledge/knowledgeService'
@@ -30,12 +31,10 @@ interface Metadata {
   ids?: string[]
   agents?: string[]
   maxMessageId?: number
+  maxExperienceId?: number
   includeSocial?: boolean
   dates?: Array<{ agentId: string; date: string }>
   files?: Array<{ agentId: string; name: string }>
-  deleteSource?: boolean
-  sources?: Array<{ threadId: string; pairIds: string[] }>
-  attachments?: Array<{ id: string; storageKey: string }>
 }
 
 /** SQLite 中登记无正文的清理任务；中断后按相同标识继续跨存储删除。 */
@@ -43,10 +42,6 @@ export class PrivacyDeletionService {
   private queue: Promise<unknown> = Promise.resolve()
   private retryTimer?: ReturnType<typeof setTimeout>
   private stopped = false
-  private removeAttachment?: (id: string, storageKey: string) => Promise<void>
-  setAttachmentCleaner(cleaner: (id: string, storageKey: string) => Promise<void>): void {
-    this.removeAttachment = cleaner
-  }
   constructor(
     private readonly deps: {
       db: Database.Database
@@ -60,7 +55,6 @@ export class PrivacyDeletionService {
       listAgentIds(): string[]
       resetSqlite(): Promise<unknown>
       forgetSocial(agentId: string): Promise<void>
-      retractCharacterState?(threadId: string, pairIds: string[]): Promise<void>
     },
   ) {}
 
@@ -107,7 +101,7 @@ export class PrivacyDeletionService {
     this.queue = pending.catch(() => {})
     return pending
   }
-  async deleteMemory(id: string, deleteSource = false): Promise<void> {
+  async deleteMemory(id: string): Promise<void> {
     return this.serialize(async () => {
       const { db, policy } = this.deps
       const rows = db
@@ -121,23 +115,6 @@ export class PrivacyDeletionService {
       const old = this.job('memory', id)
       if (!rows.length && !old) return
       const agents = [...new Set(rows.map((row) => row.agent_id))]
-      const sources = rows.map(
-        (row) => JSON.parse(row.origin_json) as { threadId: string; pairIds: string[] },
-      )
-      const attachments = deleteSource
-        ? sources.flatMap(
-            (source) =>
-              db
-                .prepare(
-                  `SELECT a.id,a.storage_key AS storageKey FROM message_attachments a
-        JOIN thread_messages m ON a.message_id=m.id WHERE m.thread_id=? AND m.pair_id IN (SELECT value FROM json_each(?))`,
-                )
-                .all(source.threadId, JSON.stringify(source.pairIds)) as Array<{
-                id: string
-                storageKey: string
-              }>,
-          )
-        : []
       const dates = new Set(
         rows.map((row) => {
           const date = new Date(row.event_at)
@@ -161,11 +138,11 @@ export class PrivacyDeletionService {
       db.transaction(() => {
         for (const row of rows) {
           this.mark('memory-block', row.id, row.agent_id, {}, 'completed')
-          const origin = JSON.parse(row.origin_json) as { threadId: string; pairIds: string[] }
-          for (const pairId of origin.pairIds)
+          const origin = JSON.parse(row.origin_json) as EventNoteOrigin
+          for (const source of [origin, ...(origin.sources ?? [])]) for (const pairId of source.pairIds)
             this.mark(
               'memory-source',
-              policy.sourceKey(row.agent_id, origin.threadId, pairId),
+              policy.sourceKey(row.agent_id, source.threadId, pairId),
               row.agent_id,
               {},
               'completed',
@@ -177,9 +154,6 @@ export class PrivacyDeletionService {
             agents,
             dates: affectedDates,
             files,
-            sources,
-            deleteSource,
-            attachments,
           })
         db.prepare(
           "UPDATE event_notes SET status='archived' WHERE id IN (SELECT value FROM json_each(?))",
@@ -189,8 +163,9 @@ export class PrivacyDeletionService {
       await this.execute(this.job('memory', id)!)
     })
   }
-  async deleteFact(id: string): Promise<void> {
+  async deleteFact(id: string, assertCurrent?: () => void): Promise<void> {
     return this.serialize(async () => {
+      assertCurrent?.()
       const row = this.deps.db
         .prepare('SELECT id,object_id FROM fact_records WHERE id=?')
         .get(id) as { id: string; object_id: string } | undefined
@@ -256,11 +231,13 @@ export class PrivacyDeletionService {
             value: number
           }
         ).value
+        const experienceCutoff = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_experiences'").get()
+          ? (db.prepare('SELECT coalesce(max(id),0) AS value FROM agent_experiences').get() as { value: number }).value : 0
         for (const agentId of agents) {
-          this.mark('memory-cutoff', agentId, agentId, { maxMessageId: cutoff }, 'completed')
+          this.mark('memory-cutoff', agentId, agentId, { maxMessageId: cutoff, maxExperienceId: experienceCutoff }, 'completed')
           db.prepare(
             "UPDATE privacy_deletions SET metadata_json=? WHERE kind='memory-cutoff' AND target_id=?",
-          ).run(JSON.stringify({ maxMessageId: cutoff }), agentId)
+          ).run(JSON.stringify({ maxMessageId: cutoff, maxExperienceId: experienceCutoff }), agentId)
         }
         this.mark('reset-memory', target, null, { agents, files, includeSocial })
       })()
@@ -353,6 +330,10 @@ export class PrivacyDeletionService {
       ).run(job.id)
       // 详细执行副本可能含检索正文，遗忘后不得通过旧工具链重新注入；正常重启不清理这些副本。
       invalidatePromptReplay(undefined, true)
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_executions'").get())
+        db.prepare(`UPDATE conversation_executions SET metadata_json=json_set(
+          json_remove(metadata_json,'$.executionMessages'),'$.workContextRevoked',json('true'))
+          WHERE json_valid(metadata_json)`).run()
       const columns = db.prepare('PRAGMA table_info(thread_messages)').all() as Array<{
         name: string
       }>
@@ -369,10 +350,6 @@ export class PrivacyDeletionService {
         await this.deps.invalidateMemory()
       if (job.kind === 'memory') {
         const ids = metadata.ids ?? [job.target_id]
-        if (metadata.deleteSource) {
-          for (const source of metadata.sources ?? [])
-            await this.deps.retractCharacterState?.(source.threadId, source.pairIds)
-        }
         db.transaction(() => {
           this.scrubOperations('event_memory_operations', ids)
           const serialized = JSON.stringify(ids)
@@ -406,39 +383,7 @@ export class PrivacyDeletionService {
               date.agentId,
               date.date,
             )
-          if (metadata.deleteSource)
-            for (const source of metadata.sources ?? []) {
-              db.prepare(
-                "UPDATE message_attachments SET status='deleted',extracted_text=NULL,metadata_json='{}' WHERE message_id IN (SELECT id FROM thread_messages WHERE thread_id=? AND pair_id IN (SELECT value FROM json_each(?)))",
-              ).run(source.threadId, JSON.stringify(source.pairIds))
-              db.prepare(
-                'DELETE FROM file_change_snapshots WHERE thread_id=? AND pair_id IN (SELECT value FROM json_each(?))',
-              ).run(source.threadId, JSON.stringify(source.pairIds))
-              db.prepare(
-                'DELETE FROM thread_messages WHERE thread_id=? AND pair_id IN (SELECT value FROM json_each(?))',
-              ).run(source.threadId, JSON.stringify(source.pairIds))
-              db.prepare('DELETE FROM thread_summaries WHERE thread_id=?').run(source.threadId)
-              // 旧对话日志通过 session_id 记录会话标识，并没有 thread_id 列。
-              db.prepare('DELETE FROM conversation_logs WHERE session_id=?').run(source.threadId)
-              db.prepare('DELETE FROM task_plan_mutations WHERE thread_id=?').run(source.threadId)
-              db.prepare('DELETE FROM task_plans WHERE thread_id=?').run(source.threadId)
-              db.prepare('DELETE FROM flow_state_revisions WHERE thread_id=?').run(source.threadId)
-              db.prepare('DELETE FROM flow_states WHERE thread_id=?').run(source.threadId)
-              db.prepare(
-                "DELETE FROM thread_character_state_events WHERE kind='update' AND thread_id=? AND pair_id IN (SELECT value FROM json_each(?))",
-              ).run(source.threadId, JSON.stringify(source.pairIds))
-              db.prepare(
-                `UPDATE threads SET title='',message_count=(SELECT count(*) FROM thread_messages WHERE thread_id=?),
-              pair_count=(SELECT count(DISTINCT pair_id) FROM thread_messages WHERE thread_id=?),
-              last_message_at=(SELECT max(timestamp) FROM thread_messages WHERE thread_id=?) WHERE id=?`,
-              ).run(source.threadId, source.threadId, source.threadId, source.threadId)
-            }
         })()
-        for (const attachment of metadata.attachments ?? []) {
-          if (!this.removeAttachment) throw new Error('附件清理服务尚未就绪')
-          await this.removeAttachment(attachment.id, attachment.storageKey)
-          db.prepare('DELETE FROM message_attachments WHERE id=?').run(attachment.id)
-        }
         for (const agentId of metadata.agents ?? []) await memory.rebuildAgentStore(agentId, true)
       } else if (job.kind === 'fact') {
         db.transaction(() => {

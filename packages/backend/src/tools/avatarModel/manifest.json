@@ -1,0 +1,66 @@
+{
+  "id": "avatar_model",
+  "name": "制作造型",
+  "version": "1.0.0",
+  "type": "tool",
+  "entry": "index.ts",
+  "tools": [
+    {
+      "name": "make_avatar_model",
+      "description": "给当前角色制作整套桌宠造型。guide 提供源稿示例，用 write_file/edit_file 编辑当前工作区的 TS 源稿。直接调用 inspect 查看草稿的多视角或动作拼图，可反复改稿；确定交付时调用 build 保存版本并发送预览。list 列出版本，source 取回原稿，preview 重发预览，export 交付含源稿的 ZIP。改稿用 base_version 指定父版本。后台任务可用 finish_task 的 task_result.artifacts 回报 avatar-model 引用。",
+      "display": {
+        "label": "制作造型",
+        "description": "制作整套桌宠模型，预览或取回已有版本。",
+        "icon": "box",
+        "color": "violet",
+        "style": "file"
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["guide", "inspect", "build", "list", "source", "preview", "export"]
+          },
+          "source": {
+            "type": "string",
+            "description": "inspect、build 必填，当前工作区内的 .ts 源稿路径。"
+          },
+          "frames": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 9,
+            "description": "inspect 的分格，按输入顺序从左到右排列，每行最多三格。默认正面、侧面、背面。",
+            "items": {
+              "type": "object",
+              "properties": {
+                "view": { "type": "string", "enum": ["front", "side", "back", "threeQuarter"] },
+                "clip": { "type": "string", "description": "源稿的动作名；省略使用静止姿态。" },
+                "seconds": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "动作采样时间，单位为秒，默认 0。仅与 clip 一起使用。"
+                }
+              },
+              "required": ["view"],
+              "additionalProperties": false
+            }
+          },
+          "name": { "type": "string", "description": "build 必填，造型名称。" },
+          "version": {
+            "type": "string",
+            "description": "source、preview、export 的版本号或 avatar-model 引用。"
+          },
+          "base_version": { "type": "string", "description": "此次改稿所依据的本角色版本。" },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "source 的字符偏移或 list 的版本偏移。"
+          }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

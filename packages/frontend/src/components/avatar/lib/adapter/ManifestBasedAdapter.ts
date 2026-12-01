@@ -66,6 +66,7 @@ export class ManifestBasedAdapter implements IModelAdapter {
    * 移除 GUI、辅助骨骼等不需要渲染的骨骼。
    */
   filterBones(bones: ParsedBone[]): ParsedBone[] {
+    if (this.manifest.preserveSkeleton) return bones
     const filterPatterns = this.manifest.boneFilterPatterns || DEFAULT_BONE_FILTER_PATTERNS
 
     return bones.filter((b) => {

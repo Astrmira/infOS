@@ -24,7 +24,7 @@
 - **模型卡片测试**：按该卡片真实生效的连接、协议和参数发起一次短回复请求；不进入其他模型的回退链。卡片内展示测试结果与耗时。
 - 保存连接会使模型注册表缓存失效，新请求使用最新连接；已经开始的请求继续使用其配置快照。
 - 删除被引用的连接前显示所有模型引用，必须选择替换连接。引用更新和删除在同一 SQLite 事务内完成，外键阻止悬空引用。独立覆盖卡片替换引用后仍保留自身覆盖；卡片直接切换连接则明确关闭覆盖。
-- Embedding/Reranker 继续使用各自已激活的专用配置，列表查询不再偷偷拼接某个品牌的全局地址和密钥。
+- Embedding/Reranker 独立使用各自已激活的专用配置，列表查询不混用其他品牌的全局地址与密钥。
 
 ## 持久化与旧配置迁移
 
@@ -33,7 +33,7 @@
 - 已配置的旧 `global.<品牌>.apiBase/apiKey` 导入为品牌对应的共享连接。
 - 原来完整继承的模型绑定对应连接。
 - 有独立地址或密钥的模型单独生成同名连接，按旧规则计算一次有效地址与密钥，保留混合配置原来的实际行为；不自动合并不同模型的独立连接。
-- 旧自定义模型保存过的 Anthropic/Gemini 协议迁入独立连接。旧版没有成功保存的协议无法凭空恢复，仍需用户在连接中选择。
+- 旧自定义模型保存过的 Anthropic/Gemini 协议迁入独立连接；旧版未持久化保存的协议无法自动推断，迁移后仍需用户在连接中选择。
 - 保留旧配置键及模型原始字段作为兼容数据，新的连接引用优先且不会回退补入旧密钥。缺失的引用明确报错，不重新绑定其他服务商。
 
 迁移 `0020_provider_connection_names` 清理旧自动名称中的迁移后缀，仅修改符合生成规则的名称，不修改用户自定义名称、连接 ID、密钥或模型引用。已有安装在下次服务启动时应用。
@@ -48,7 +48,9 @@
 
 ## 会话快捷配置
 
-聊天输入栏可选择已配置的模型卡片与思考强度。通过 `threads.model_config_id`、`threads.reasoning_effort` 持久保存，仅影响当前普通桌面会话；模型默认跟随全局主模型，强度默认跟随卡片。删除已选卡片时外键将选择恢复为空。明确指定模型的委派任务、后台线程和社交仍保留原有模型解析规则。
+聊天输入栏可选择已配置的模型卡片与思考强度。通过 `threads.model_config_id`、`threads.reasoning_effort` 持久保存，仅影响当前普通桌面会话；模型默认跟随全局主模型，强度默认跟随卡片。删除已选卡片时外键将选择恢复为空。
+
+「任务指派 → 后台任务」将模型卡片 ID 保存在 `model.task.background_task`。后台会话每次开始或恢复执行时，`ThreadModelService.resolve` 优先采用委派方显式传入的 `modelConfigId`，其次采用后台任务指派。后台指派为空或对应卡片已删除时，按执行角色的指派、全局主模型、环境变量依次查找。结果回到原对话后，该对话继续使用自己的模型。
 
 `GET/PUT /api/chat/threads/:id/model-settings` 返回不含密钥的卡片摘要与有效能力。生成期间禁止修改；上下文预算、能力显示和 ReAct 执行共用解析结果，执行快照仅存于服务内部。主模型回退链继续生效，会话强度按每个候选模型的能力校正。档位、Gemini 4 兼容映射由共享模块统一提供，与模型配置页一致。
 
@@ -62,8 +64,27 @@
 
 当前使用内联音频，每轮原音合计最多 12 MiB，整个 Gemini 请求最多 20 MiB；超限单文件保存为引用。暂未接入 Gemini Files API、实时语音或原生音频输出。模型是否实际支持音频仍以所选服务的响应为准。
 
+## 回答预填充能力
+
+模型卡片的「回答预填充能力」保存在 `ai_model_configs.assistant_prefill`（迁移 `0027_model_assistant_prefill`），取值 `auto`（默认）/ `supported` / `unsupported`，只影响本地请求计划，不发送给 Provider。全局「预填充模式」关闭时此项不起作用。规则实现位于 `packages/shared/src/assistantPrefill.ts`，后端执行计划与模型编辑页的“当前设置下是否发送”提示共用。
+
+| 声明 / 组合                                                                                                         | 结果                                                                                     |
+| ------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `unsupported`                                                                                                       | 永不发送                                                                                 |
+| `supported`                                                                                                         | 始终发送；OpenAI Chat 且识别为 DeepSeek 方言时用 `prefix:true`，其他接口用末尾 assistant |
+| `auto` + Anthropic 协议，模型为 Claude 4.6 及之后（含 Opus/Sonnet/Haiku 5 系列、Fable、Mythos）                     | 不发送：官方对末尾 assistant 预填充返回 400，与是否思考无关                              |
+| `auto` + Anthropic 协议，卡片设置了非 `off` 的思考强度                                                              | 不发送：开启思考时不能预填充                                                             |
+| `auto` + Anthropic 协议，其余旧型号                                                                                 | 末尾 assistant 发送                                                                      |
+| `auto` + Gemini 协议                                                                                                | 不发送：没有可依赖的续写约定                                                             |
+| `auto` + OpenAI Responses                                                                                           | 不发送：assistant 输入只是历史消息                                                       |
+| `auto` + OpenAI Chat，DeepSeek 方言（品牌为 deepseek 或按地址/显式方言识别）且地址含 `/beta`，未开思考、非 reasoner | 发送，带 `prefix:true`                                                                   |
+| `auto` + DeepSeek 其他情况                                                                                          | 不发送：普通地址或思考模式                                                               |
+| `auto` + 其他 OpenAI Chat（官方或任何中转）                                                                         | 不发送：不保证续写                                                                       |
+
+模型名称只用于识别官方已禁用预填充的 Claude 型号，不用于推断“支持”。经中转访问时宿主无法确认上游真实协议，默认按协议格式保守跳过；确认中转把末尾 assistant 当作续写时再改为 `supported`。思考状态取卡片上的思考强度（会话快捷配置覆盖后的值）。
+
 ## 维护入口与排障
 
-连接解析与迁移由 `packages/backend/src/services/model/providerConnectionService.ts` 负责，持久化入口为 `packages/backend/src/repositories/providerConnection.repo.ts`，前端管理入口为 `components/dashboard/ProviderConnectionsDialog.vue`。继承共享连接的卡片保存稳定引用；独立配置或显式开启完整覆盖时保存自身连接配置，不能把字段继承与完整覆盖混合解析。
+连接解析与迁移由 `packages/backend/src/services/model/providerConnectionService.ts` 负责，持久化入口为 `packages/backend/src/repositories/providerConnection.repo.ts`，前端管理入口为 `packages/frontend/src/components/dashboard/ProviderConnectionsDialog.vue`。继承共享连接的卡片保存稳定引用；独立配置或显式开启完整覆盖时保存自身连接配置，严格隔离字段继承与完整覆盖两条解析路径。
 
-修改连接解析时保护旧配置迁移、完整覆盖/清空密钥、删除替换事务、稳定引用和不同 API 根路径。请求失败应先核对最终协议与解析后的路径，再检查能力开关和服务端响应；品牌图标与模型名称不能作为能力或协议依据。
+修改连接解析时保护旧配置迁移、完整覆盖/清空密钥、删除替换事务、稳定引用和不同 API 根路径。请求失败应先核对最终协议与解析后的路径，再检查能力开关和服务端响应；能力支持与请求格式统一依据连接协议与能力声明，不以品牌图标或模型名称作为判定凭据。

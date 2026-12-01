@@ -2,14 +2,14 @@
   "name": "infos-ts",
   "productName": "萌动链接：PeroperoChat！",
   "private": true,
-  "version": "0.9.12",
+  "version": "0.9.16",
   "description": "infOS-TS — 萌动链接：PeroperoChat！的 TypeScript 全栈引擎",
   "main": "dist-electron/main/index.js",
   "author": "YoKONCy",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/YoKONCy/infOS.git"
+    "url": "https://github.com/Astrmira/infOS.git"
   },
   "engines": {
     "node": "^22.23.4 || ^24.22.1 || ^26.12.1",
@@ -65,7 +65,9 @@
   "dependencies": {
     "@infos/avatar-assets": "workspace:*",
     "@nut-tree-fork/nut-js": "^4.2.6",
-    "koffi": "3.3.2"
+    "koffi": "3.3.2",
+    "pixelmatch": "8.0.0",
+    "sherpa-onnx-node": "2.0.1"
   },
   "devDependencies": {
     "@changesets/changelog-github": "^0.6.0",
@@ -99,6 +101,8 @@
   },
   "pnpm": {
     "overrides": {
+      "cross-spawn@>=6.0.0 <6.0.10": "6.0.10",
+      "cross-spawn@>=7.0.0 <7.1.2": "7.1.2",
       "node-abi@>=3.0.0 <3.101.0": "3.101.0",
       "node-abi@>=4.0.0 <4.40.0": "4.40.0",
       "zod@<4.6.6": "^4.6.7",

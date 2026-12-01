@@ -37,9 +37,9 @@ Welcome! Bug reports, documentation, UX improvements and code contributions all 
 
 ## 反馈问题或建议 / Opening an issue
 
-请使用仓库的 [Issue 表单](https://github.com/YoKONCy/infOS/issues/new/choose)，先搜索一下是否已有相同反馈。
+请使用仓库的 [Issue 表单](https://github.com/Astrmira/infOS/issues/new/choose)，先搜索一下是否已有相同反馈。
 
-Please use the [issue forms](https://github.com/YoKONCy/infOS/issues/new/choose) and check for an existing report first.
+Please use the [issue forms](https://github.com/Astrmira/infOS/issues/new/choose) and check for an existing report first.
 
 - **问题反馈 / Bug report**：填写版本、安装与连接方式、环境、复现步骤、预期和实际结果，并提供相关日志或截图。源码版可以填写 commit；不了解的环境字段可以写“不确定”。
   Include the version, distribution, backend connection, environment, reproduction steps, expected/actual behavior and relevant logs or screenshots. Source installations may use a commit ID; “not sure” is fine for environment details you do not know.
@@ -55,7 +55,7 @@ Node.js 推荐使用 [`.node-version`](.node-version) 指定版本，其他可�
 Use the Node.js version in [`.node-version`](.node-version), or an alternative allowed by the root [`package.json`](package.json) `engines`. Use its `packageManager` pnpm version. See [B27](.docs/B27_RUNTIME_SECURITY.md) for runtime security requirements.
 
 ```bash
-git clone https://github.com/YoKONCy/infOS.git
+git clone https://github.com/Astrmira/infOS.git
 cd infOS
 pnpm install --frozen-lockfile
 pnpm start
@@ -115,6 +115,10 @@ Keep the six questions in the [PR template](.github/pull_request_template.md) an
 PR 信息检查会在创建、修改说明、更新提交、重新打开或转为待审时执行，检查六栏是否填写，并按实际变更文件要求前端截图。Draft PR 也可提前获得缺项反馈。检查不评价架构质量，也无法证明图片真实对应变更；这些仍由审阅者核对。
 
 The contribution check runs when a PR is opened, edited, synchronized, reopened or marked ready. It checks the six answers and requires embedded screenshots based on the changed files, including renamed frontend files. Draft PRs receive the same feedback. Architecture quality and screenshot relevance remain review responsibilities.
+
+Dependabot 从本仓库 `dependabot/` 分支发起的依赖更新自动跳过六栏说明检查，仍须接受依赖审计和常规 CI。
+
+Dependency updates opened by Dependabot from this repository’s `dependabot/` branches skip the six-field description check. Dependency auditing and regular CI still apply.
 
 维护者上线该 workflow 后，应将 **`Contribution details`** 设为目标分支的必需状态检查；仅提交模板与 workflow 不会自动开启 GitHub 的分支保护。本检查仅以只读权限读取 PR 元数据、文件列表及默认分支的检查代码，不检出或执行 PR 代码，也不自动评论或关闭提交。
 
