@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { sha256 } from '@noble/hashes/sha256'
+import { sha256 } from '@noble/hashes/sha2.js'
 
 export interface StudioItem {
   id: string

@@ -1,5 +1,5 @@
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate'
-import { sha256 as digest } from '@noble/hashes/sha256'
+import { sha256 as digest } from '@noble/hashes/sha2.js'
 import type { Project, Asset } from '../types'
 
 const MAX_PACKAGE_BYTES = 256 * 1024 * 1024

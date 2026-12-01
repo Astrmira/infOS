@@ -16,7 +16,7 @@
     "@infos/arca": "workspace:*",
     "@infos/avatar-assets": "workspace:*",
     "@infos/shared": "workspace:*",
-    "@noble/hashes": "1.8.0",
+    "@noble/hashes": "2.4.0",
     "@pierre/diffs": "1.7.2",
     "@tanstack/vue-virtual": "3.13.54",
     "@xterm/addon-fit": "^0.11.0",
