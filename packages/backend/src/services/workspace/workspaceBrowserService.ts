@@ -15,6 +15,7 @@ import { workspaceFileType } from './workspaceFileType'
 import { readToolObservation } from '../execution/toolObservation'
 import { t } from '../../lib/i18n'
 import { resolveWorkspaceReference } from './workspaceReference'
+import { isUploadStagingFile } from './workspaceUpload'
 
 export interface WorkspaceTreeNode {
   name: string
@@ -130,7 +131,7 @@ export class WorkspaceBrowserService {
     const entries = await readdir(directory, { withFileTypes: true })
     const nodes: WorkspaceTreeNode[] = []
     for (const entry of entries) {
-      if (entry.name === 'node_modules' || entry.name === '.git') continue
+      if (entry.name === 'node_modules' || entry.name === '.git' || isUploadStagingFile(entry.name)) continue
       const absolute = path.join(directory, entry.name)
       const childInfo = entry.isFile() ? await stat(absolute).catch(() => null) : null
       nodes.push({

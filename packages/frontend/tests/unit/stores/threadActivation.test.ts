@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import type {
   ApiResponse,
@@ -9,6 +9,7 @@ import type {
 import type { ThreadInfo } from '@infos/frontend/api/modules/threadsApi'
 import { useThreadStore } from '@infos/frontend/stores/useThreadStore'
 import { useCompositorStore } from '@infos/frontend/stores/useCompositorStore'
+import { ApiError } from '@infos/frontend/api/errors'
 
 const api = vi.hoisted(() => ({
   latest: vi.fn(),
@@ -43,6 +44,11 @@ function thread(agentId: string, id = `${agentId}-thread`): ThreadInfo {
     id,
     agentId,
     channel: 'desktop',
+    threadKind: 'side',
+    generation: 1,
+    canDelete: true,
+    canFork: true,
+    canReset: false,
     title: '当前会话',
     messageCount: 0,
     pairCount: 0,
@@ -50,6 +56,7 @@ function thread(agentId: string, id = `${agentId}-thread`): ThreadInfo {
     status: 'active',
     contextPolicy: null,
     disabledTools: [],
+    enabledSkills: [],
     interactionMode: 'work',
     autoExecuteTools: false,
     createdAt: '2026-01-01T00:00:00Z',
@@ -102,7 +109,118 @@ beforeEach(() => {
   api.projection.mockImplementation(async (id: string) => projectionResponse(recordFor(id)))
 })
 
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
 describe('最近会话激活与初始化竞态', () => {
+  it.each(['main', 'side'] as const)('%s 的撤回结果优先于在途首页和旧终态', async (kind) => {
+    const store = useThreadStore()
+    const record = { ...recordFor('pero-thread'), threadKind: kind }
+    api.get.mockResolvedValue({ data: { thread: record } })
+    const page = projectionResponse(record).data!
+    const before: ConversationProjectionSnapshot = {
+      ...page, threadGeneration: 1, totalMessages: 2,
+      messages: ['11', '12'].map((id) => ({
+        messageId: id, threadId: record.id, role: id === '11' ? 'user' : 'assistant', revision: 1,
+        content: '相同文本', status: 'completed', timestamp: record.updatedAt, imageTranscription: false,
+        toolCalls: [], attachments: [], contentBlocks: [],
+      })),
+    }
+    api.projection.mockResolvedValue({ data: before })
+    await store.loadThreadMessages(record.id, record.agentId)
+    const delayed = deferred<{ data: ConversationProjectionSnapshot }>()
+    api.projection.mockReturnValueOnce(delayed.promise)
+    const reading = store.loadThreadMessages(record.id, record.agentId)
+    const kept = kind === 'main' ? [before.messages[1]!] : []
+    const deleted = kind === 'main' ? ['11'] : ['11', '12']
+    store.applyProjection({ ...before, messages: kept, totalMessages: kept.length, deletedMessageIds: deleted })
+    delayed.resolve({ data: before })
+    await expect(reading).resolves.toEqual({ status: 'superseded' })
+    store.applySurfaceFrame({
+      protocolVersion: 1, threadId: record.id, threadGeneration: 1,
+      surfaceId: 'old' as SurfaceId, generation: 'old', sequence: 3, revision: 3,
+      operationId: 'old-terminal', operation: { type: 'surface.settled', snapshot: before },
+    })
+    expect(store.messages.map(message => message.id)).toEqual(kind === 'main' ? ['12'] : [])
+  })
+
+  it('新连接只有已发表消息时，主线暂存同一执行的全部回复直到结算', async () => {
+    const store = useThreadStore()
+    const record = { ...recordFor('pero-thread'), threadKind: 'main' as const }
+    const base = projectionResponse(record).data!
+    const running: ConversationProjectionSnapshot = { ...base, messages: ['早安', '早餐吃什么？'].map((content, index) => ({
+      messageId: String(index + 1), threadId: record.id, role: 'assistant', content,
+      revision: 1, executionId: 'breakfast', executionPending: true, status: 'active',
+      timestamp: record.updatedAt, imageTranscription: false, toolCalls: [], attachments: [], contentBlocks: [],
+    })) }
+    api.get.mockResolvedValue({ data: { thread: record } })
+    api.projection.mockResolvedValue({ data: running })
+    await store.loadThreadMessages(record.id, record.agentId)
+    expect(store.messages.map(message => message.content)).toEqual(['早安', '早餐吃什么？'])
+    expect(store.timelineMessages.map(message => [message.content, message.executionPending])).toEqual([['', true]])
+    store.applySurfaceFrame({
+      protocolVersion: 1, threadId: record.id, threadGeneration: 1, surfaceId: 'breakfast' as SurfaceId,
+      generation: 'run', sequence: 4, revision: 4, operationId: 'done', operation: {
+        type: 'surface.settled', snapshot: { ...running, messages: running.messages.map(message => ({ ...message, executionPending: undefined })) },
+      },
+    })
+    expect(store.timelineMessages.map(message => message.content)).toEqual(['早安', '早餐吃什么？'])
+  })
+
+  it('删除缓存会话后重新进入角色，从有效来源恢复并排除旧快照', async () => {
+    const store = useThreadStore()
+    await store.loadThreadMessages('selected-thread', 'pero')
+    store.forgetThread('selected-thread', 'pero')
+    store.clearThread()
+    api.get.mockClear()
+    api.projection.mockClear()
+
+    await expect(store.ensureLatestThread('pero')).resolves.toBe('pero-thread')
+
+    expect(api.get).toHaveBeenCalledWith('pero-thread', expect.any(Object))
+    expect(api.get).not.toHaveBeenCalledWith('selected-thread', expect.any(Object))
+    expect(store.threadId).toBe('pero-thread')
+  })
+
+  it('已记住的会话返回 NOT_FOUND 后清理选择并回退到有效会话', async () => {
+    const selection = new Map<string, string>()
+    const storage = {
+      getItem: (key: string) => selection.get(key) ?? null,
+      setItem: (key: string, value: string) => { selection.set(key, value) },
+      removeItem: vi.fn((key: string) => { selection.delete(key) }),
+    }
+    vi.stubGlobal('sessionStorage', storage)
+    const store = useThreadStore()
+    await store.loadThreadMessages('selected-thread', 'pero')
+    store.clearThread()
+    api.get.mockImplementation(async (id: string) => {
+      if (id === 'selected-thread') throw new ApiError('NOT_FOUND', '会话已删除')
+      return { code: 'OK', data: { thread: recordFor(id), messages: [], total: 0 } }
+    })
+
+    await expect(store.ensureLatestThread('pero')).resolves.toBe('pero-thread')
+    expect(storage.removeItem).toHaveBeenCalledWith('infos:conversation:pero')
+    expect(selection.get('infos:conversation:pero')).toBe('pero-thread')
+    expect(store.historyError).toBeNull()
+    expect(store.threadId).toBe('pero-thread')
+  })
+
+  it('删除正在加载的目标后，迟到投影结束为已失效请求', async () => {
+    const store = useThreadStore()
+    await store.loadThreadMessages('pero-thread', 'pero')
+    const delayed = deferred<ReturnType<typeof projectionResponse>>()
+    api.projection.mockReturnValueOnce(delayed.promise)
+    const loading = store.loadThreadMessages('selected-thread', 'pero')
+
+    store.forgetThread('selected-thread', 'pero')
+    delayed.resolve(projectionResponse(recordFor('selected-thread')))
+
+    await expect(loading).resolves.toEqual({ status: 'superseded' })
+    expect(store.threadId).toBe('pero-thread')
+    expect(store.isLoadingHistory).toBe(false)
+  })
+
   it('取消断流恢复后，迟到快照不能覆盖当前消息或重新占用界面', async () => {
     const store = useThreadStore()
     await store.loadThreadMessages('pero-thread', 'pero')
@@ -112,6 +230,8 @@ describe('最近会话激活与初始化竞态', () => {
     const restoring = store.loadThreadMessages('pero-thread', 'pero', controller.signal)
     expect(store.isLoadingHistory).toBe(true)
     controller.abort()
+    expect(api.get.mock.lastCall?.[1].signal.aborted).toBe(true)
+    expect(api.projection.mock.lastCall?.[1].signal.aborted).toBe(true)
     expect(store.isLoadingHistory).toBe(false)
     store.addMessage({
       id: '停止后保留的消息',
@@ -371,14 +491,16 @@ describe('最近会话激活与初始化竞态', () => {
     expect(store.navigationTarget).toBeNull()
     expect(store.isLoadingHistory).toBe(false)
   })
-  it('重复进入页面复用已加载会话，显式刷新仍请求最新会话', async () => {
+  it('重复进入页面复用已加载会话，显式刷新优先读取已选会话', async () => {
     const store = useThreadStore()
     await store.ensureLatestThread('pero')
     await store.ensureLatestThread('pero')
     expect(api.latest).toHaveBeenCalledTimes(1)
     expect(api.projection).toHaveBeenCalledTimes(1)
     await store.loadLatestThread('pero')
-    expect(api.latest).toHaveBeenCalledTimes(2)
+    expect(api.latest).toHaveBeenCalledTimes(1)
+    expect(api.get).toHaveBeenCalledWith('pero-thread', { page: 1, pageSize: 1 })
+    expect(api.projection).toHaveBeenCalledTimes(2)
   })
   it('主窗口与聊天组件同时恢复同一角色时共用一次请求', async () => {
     const latest = deferred<ReturnType<typeof latestResponse>>()

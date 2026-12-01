@@ -1,6 +1,6 @@
 {% if interaction_mode == 'minimal' %}
 <interaction_mode name="minimal">
-{{ agent_name }}，当前{{ owner_appellation }}设定了inf沙箱为陪伴模式，以聊天为主陪伴{{ owner_appellation }}即可，大部分工具能力，当前系统未开放。
+{{ agent_name }}，当前{{ owner_appellation }}设定了inf沙箱为极简模式，以聊天为主陪伴{{ owner_appellation }}即可。可使用 update_flow_state 更新当前心流，使用 finish_task 完成当前执行。主会话另可使用 conversation 连续发言、等待和处理待回应事项；侧会话可直接回复，或通过 finish_task.reply 提交最终回复。实际可用项以本轮工具列表为准。
 如果{{ owner_appellation }}的请求需要更多工具能力时，可向TA说明，需要手动切换到工作模式。
 </interaction_mode>
 {% elif interaction_mode == 'chat' %}

@@ -1,10 +1,16 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
+import { gunzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MemoryStoreRegistry } from '@infos/backend/repositories/storeRegistry'
-import { triviumFiles, upgradeBackupPath } from '@infos/backend/repositories/triviumFiles'
+import { migrateTriviumStores } from '@infos/backend/repositories/triviumMigration'
+import {
+  databaseFormat,
+  triviumFiles,
+  upgradeBackupPath,
+} from '@infos/backend/repositories/triviumFiles'
 
 const roots: string[] = []
 const temporaryRoot = fileURLToPath(new URL('../../../../../TEMP/', import.meta.url))
@@ -25,6 +31,146 @@ describe('MemoryStoreRegistry维度联动', () => {
     }
     return new MemoryStoreRegistry(resolver as never, dimension)
   }
+
+  it('恢复包缺少运行期锁时可只读描述已有库，并保留原维度与正文', () => {
+    const registry = fixture(4)
+    const target = registry.resolveSharedStorePath('knowledge')
+    try {
+      registry.getSharedStore('knowledge').insertWithId(7, [1, 0, 0, 0], {
+        documentId: 'restored-document',
+        content: '恢复后的知识正文',
+      })
+      registry.closeAll()
+      // 模拟备份排除锁文件，且目标机已激活不同维度的真实恢复边界。
+      rmSync(`${target}.lock`)
+      const original = new Map(triviumFiles(target).map((file) => [file, readFileSync(file)]))
+      registry.setDimension(8)
+      expect(registry.describeStore(target)).toEqual({ exists: true, dimension: 4, nodeCount: 1 })
+      expect(existsSync(`${target}.lock`)).toBe(true)
+      for (const [file, bytes] of original) expect(readFileSync(file)).toEqual(bytes)
+      registry.setDimension(4)
+      expect(registry.getSharedStore('knowledge').get(7)?.payload).toEqual({
+        documentId: 'restored-document',
+        content: '恢复后的知识正文',
+      })
+    } finally {
+      registry.closeAll()
+    }
+  })
+
+  it('描述不存在的库不创建主库或锁文件', () => {
+    const registry = fixture(4)
+    const target = registry.resolveSharedStorePath('knowledge')
+    expect(registry.describeStore(target)).toEqual({ exists: false, dimension: null, nodeCount: 0 })
+    expect(existsSync(target)).toBe(false)
+    expect(existsSync(`${target}.lock`)).toBe(false)
+  })
+
+  it('节点统计读取冷库后释放只读句柄，维度切换仍可统计已有资料', () => {
+    const registry = fixture(4)
+    try {
+      registry.getAgentStore('pero').insertWithId(1, [1, 0, 0, 0], { content: 'Pero 的经历' })
+      registry.getAgentStore('nana').insertWithId(2, [0, 1, 0, 0], { content: 'Nana 的经历' })
+      registry.getSharedStore('facts').insertWithId(3, [0, 0, 1, 0], { statement: '公共事实' })
+      registry.closeAll()
+      registry.setDimension(8)
+      expect(registry.countExistingNodes(['pero', 'nana', 'missing'])).toBe(3)
+      expect(registry.getStoreStats()).toEqual([])
+      expect(existsSync(registry.resolveAgentStorePath('missing', 'main'))).toBe(false)
+    } finally {
+      registry.closeAll()
+    }
+  })
+
+  it('启动时备份真实 v9 文件组，迁移至 v15 并保留向量、正文与关系', async () => {
+    const registry = fixture(4)
+    const target = registry.resolveAgentStorePath('pero', 'main')
+    const root = join(target, '../..')
+    const saved = JSON.parse(
+      readFileSync(new URL('../../fixtures/trivium/v9-f32.json', import.meta.url), 'utf8'),
+    ) as { files: Record<string, string> }
+    const originals = new Map(
+      Object.entries(saved.files).map(([name, value]) => [
+        name,
+        gunzipSync(Buffer.from(value, 'base64')),
+      ]),
+    )
+    mkdirSync(join(root, 'agent_pero'), { recursive: true })
+    for (const [name, bytes] of originals) writeFileSync(join(root, 'agent_pero', name), bytes)
+    expect(databaseFormat(target)).toBe(9)
+    await migrateTriviumStores(root)
+    try {
+      const store = registry.getAgentStore('pero', 'main')
+      expect(store.nodeCount()).toBe(2)
+      expect(Array.from(store.get(1)!.vector)).toEqual([1, 0, 0, 0])
+      expect(store.get(1)?.payload).toMatchObject({ content: '升级前记忆' })
+      expect(store.getEdge(2, 1, 'involves')).toMatchObject({
+        weight: 0.75,
+        metadata: { source: '旧版关系' },
+      })
+      registry.closeAll()
+      expect(databaseFormat(target)).toBe(15)
+      const backupRoot = upgradeBackupPath(root, target)
+      const backups = readdirSync(backupRoot)
+      expect(backups).toHaveLength(1)
+      for (const [name, bytes] of originals)
+        expect(readFileSync(join(backupRoot, backups[0]!, name))).toEqual(bytes)
+      expect(
+        JSON.parse(readFileSync(join(backupRoot, backups[0]!, 'backup.json'), 'utf8')),
+      ).toMatchObject({ targetVersion: '0.9.4', format: 9 })
+    } finally {
+      registry.closeAll()
+    }
+  })
+
+  it.each(['0.9.2', '0.9.4'])('续迁 %s 的中断记录，保留 v10 已确认的 WAL 和升级后的新增数据', async (version) => {
+    const registry = fixture(2)
+    const target = registry.resolveSharedStorePath('facts')
+    const root = join(target, '../..')
+    const saved = JSON.parse(
+      readFileSync(new URL('../../fixtures/trivium/v10-wal-f32.json', import.meta.url), 'utf8'),
+    ) as { files: Record<string, string> }
+    mkdirSync(join(root, 'knowledge'), { recursive: true })
+    for (const [name, data] of Object.entries(saved.files)) {
+      writeFileSync(target + name.slice('sample.tdb'.length), Buffer.from(data, 'base64'))
+    }
+    const unrelated = target + '.notes.md'
+    writeFileSync(unrelated, '保留这份文档')
+    // 让文件替换遇到真实 I/O 错误，留下已核验候选库和持久化切换记录。
+    const journal = target + '.infos-upgrade-v15'
+    mkdirSync(journal + '.install')
+    await expect(migrateTriviumStores(root)).rejects.toThrow()
+    expect(databaseFormat(target)).toBe(10)
+    const { backup, checksum } = JSON.parse(readFileSync(journal, 'utf8'))
+    if (version === '0.9.2') {
+      // 旧版切换记录只有摘要，候选库仍按当时的版本归档。
+      writeFileSync(journal, JSON.stringify({ backup, checksum }))
+      renameSync(join(root, '.store-upgrades', '0.9.4'), join(root, '.store-upgrades', version))
+    }
+    const archive = join(root, '.store-upgrades', version, 'knowledge', 'facts.tdb', backup)
+    expect(readFileSync(join(archive, 'facts.tdb.wal'))).toEqual(Buffer.from(saved.files['sample.tdb.wal']!, 'base64'))
+    rmSync(journal + '.install', { recursive: true })
+    // 模拟主文件已替换、索引和 WAL 尚未替换时掉电。
+    writeFileSync(target, readFileSync(join(archive, 'converted', 'database.tdb')))
+    await migrateTriviumStores(root, { recoverOnly: true })
+    try {
+      const db = registry.getSharedStore('facts')
+      expect(db.allNodeIds().sort()).toEqual([7, 9])
+      expect(Array.from(db.get(9)!.vector)).toEqual([0.25, 1])
+      expect(db.get(9)?.payload).toMatchObject({ code: 'beta', text: '原始乙' })
+      expect(db.getEdge(7, 9, '关系')).toMatchObject({ weight: 0.5, metadata: { rank: 7, source: 'release-0.9.0' } })
+      expect(db.searchHybrid([0, 0], '独立关键词', 4, 0, 0, 0).map(hit => hit.id)).toContain(7)
+      expect(() => db.insertWithId(12, [0, 1], { code: 'alpha' })).toThrow()
+      db.insertWithId(11, [0, 1], { code: 'gamma', text: '升级后的新事实' })
+      registry.closeAll()
+      await migrateTriviumStores(root)
+      expect(registry.getSharedStore('facts').get(11)?.payload).toEqual({ code: 'gamma', text: '升级后的新事实' })
+      expect(readFileSync(unrelated, 'utf8')).toBe('保留这份文档')
+      expect(existsSync(journal)).toBe(false)
+    } finally {
+      registry.closeAll()
+    }
+  })
 
   it('切换维度保留社交摘要、关键词和关系，并重建零向量', () => {
     const registry = fixture(768)
@@ -50,6 +196,28 @@ describe('MemoryStoreRegistry维度联动', () => {
       expect(
         rebuilt.searchHybrid(Array(1536).fill(0), '蓝莓', 5, 1, 0, 0).map((hit) => hit.id),
       ).toContain(1)
+    } finally {
+      registry.closeAll()
+    }
+  })
+
+  it('激活3072维保留1536维文件，显式重建后才替换实际维度', () => {
+    const registry = fixture(1536)
+    const source = registry.resolveAgentStorePath('pero', 'social')
+    try {
+      registry
+        .getAgentStore('pero', 'social')
+        .insertWithId(1, Array(1536).fill(0), { type: 'event', content: '需要保留的社交摘要' })
+      registry.setDimension(3072)
+      expect(registry.getDimension()).toBe(3072)
+      expect(registry.describeStore(source)).toMatchObject({ dimension: 1536, nodeCount: 1 })
+      expect(readFileSync(`${source}.dimension`, 'utf8')).toBe('1536')
+      registry.rebuildSocialStore('pero')
+      const rebuilt = registry.getAgentStore('pero', 'social')
+      expect(rebuilt.dim()).toBe(3072)
+      expect(rebuilt.get(1)?.vector).toHaveLength(3072)
+      expect(rebuilt.get(1)?.payload).toMatchObject({ content: '需要保留的社交摘要' })
+      expect(registry.describeStore(source)).toMatchObject({ dimension: 3072, nodeCount: 1 })
     } finally {
       registry.closeAll()
     }
@@ -146,82 +314,91 @@ describe('MemoryStoreRegistry维度联动', () => {
     registry.closeAll()
   })
 
-  it('重置 Store 时清理完整文件组与历代升级备份，保留相邻文件', () => {
-    const root = join(temporaryRoot, `infos-store-reset-${Date.now()}-${Math.random()}`)
-    roots.push(root)
-    mkdirSync(root, { recursive: true })
-    const resolver = {
-      resolve(alias: string) {
-        if (alias === '@data') return root
-        if (alias.startsWith('@data/')) return join(root, alias.slice('@data/'.length))
-        throw new Error(`未处理路径: ${alias}`)
-      },
-    }
-    const registry = new MemoryStoreRegistry(resolver as never, 4)
-    const storePath = registry.resolveAgentStorePath('pero', 'main')
-    mkdirSync(join(root, 'agent_pero'), { recursive: true })
-    const suffixes = [
-      '',
-      '.vec',
-      '.wal',
-      '.lock',
-      '.flush_ok',
-      '.quiver',
-      '.quiver.meta',
-      '.text',
-      '.text.meta',
-      '.dimension',
-      '.pidx',
-      '.gidx',
-      '.manifest.json',
-      '.pld.1792345678900',
-      '.pld.1792345678901',
-      '.pld.1792345678901.tmp',
-      '.publish',
-      '.publish.0',
-      '.publish.1',
-      '.publish.2',
-      '.publish.3',
-      '.publish.4',
-      '.publish.5',
-      '.publish.6',
-      '.publish.7',
-      '.publish.8',
-      '.publish.8.tmp',
-      '.publish.0.tmp',
-    ]
-    for (const suffix of suffixes) writeFileSync(`${storePath}${suffix}`, '测试')
-    writeFileSync(`${storePath}.notes.md`, '用户文档')
-    const social = registry.resolveAgentStorePath('pero', 'social')
-    writeFileSync(`${social}.pld.123`, '其他库')
-    const backup = upgradeBackupPath(root, storePath)
-    mkdirSync(backup, { recursive: true })
-    writeFileSync(join(backup, '旧正文'), '待删除')
-    const oldBackup = join(root, '.store-upgrades', '0.8.9', 'agent_pero', 'memory.tdb')
-    mkdirSync(oldBackup, { recursive: true })
-    writeFileSync(join(oldBackup, '旧正文'), '升级前版本的备份')
-    const oldSocialBackup = join(root, '.store-upgrades', '0.8.9', 'agent_pero', 'social.tdb')
-    mkdirSync(oldSocialBackup, { recursive: true })
-    writeFileSync(join(oldSocialBackup, '社交正文'), '其他库的备份')
-    const recovery = join(root, 'agent_pero', `.index-${randomUUID()}`, '.previous')
-    mkdirSync(recovery, { recursive: true })
-    writeFileSync(join(recovery, 'memory.tdb.pld.456'), '重建失败留下的正文')
-    writeFileSync(join(recovery, 'social.tdb.pld.456'), '其他库的恢复文件')
-    const removedAgentBackup = join(root, '.store-upgrades', '0.8.9', 'agent_removed', 'memory.tdb')
-    mkdirSync(removedAgentBackup, { recursive: true })
-    expect(registry.listStoredAgentIds()).toContain('removed')
+  it.each(['0.8.9', '0.9.0-beta.4'])(
+    '重置 Store 时清理完整文件组与 %s 旧备份，保留相邻文件',
+    (oldVersion) => {
+      const root = join(temporaryRoot, `infos-store-reset-${Date.now()}-${Math.random()}`)
+      roots.push(root)
+      mkdirSync(root, { recursive: true })
+      const resolver = {
+        resolve(alias: string) {
+          if (alias === '@data') return root
+          if (alias.startsWith('@data/')) return join(root, alias.slice('@data/'.length))
+          throw new Error(`未处理路径: ${alias}`)
+        },
+      }
+      const registry = new MemoryStoreRegistry(resolver as never, 4)
+      const storePath = registry.resolveAgentStorePath('pero', 'main')
+      mkdirSync(join(root, 'agent_pero'), { recursive: true })
+      const suffixes = [
+        '',
+        '.vec',
+        '.wal',
+        '.lock',
+        '.flush_ok',
+        '.quiver',
+        '.quiver.meta',
+        '.text',
+        '.text.meta',
+        '.dimension',
+        '.pidx',
+        '.gidx',
+        '.manifest.json',
+        '.pld.1792345678900',
+        '.pld.1792345678901',
+        '.pld.1792345678901.tmp',
+        '.publish',
+        '.publish.0',
+        '.publish.1',
+        '.publish.2',
+        '.publish.3',
+        '.publish.4',
+        '.publish.5',
+        '.publish.6',
+        '.publish.7',
+        '.publish.8',
+        '.publish.8.tmp',
+        '.publish.0.tmp',
+      ]
+      for (const suffix of suffixes) writeFileSync(`${storePath}${suffix}`, '测试')
+      writeFileSync(`${storePath}.notes.md`, '用户文档')
+      const social = registry.resolveAgentStorePath('pero', 'social')
+      writeFileSync(`${social}.pld.123`, '其他库')
+      const backup = upgradeBackupPath(root, storePath)
+      mkdirSync(backup, { recursive: true })
+      writeFileSync(join(backup, '旧正文'), '待删除')
+      const oldBackup = join(root, '.store-upgrades', oldVersion, 'agent_pero', 'memory.tdb')
+      mkdirSync(oldBackup, { recursive: true })
+      writeFileSync(join(oldBackup, '旧正文'), '升级前版本的备份')
+      const oldSocialBackup = join(root, '.store-upgrades', oldVersion, 'agent_pero', 'social.tdb')
+      mkdirSync(oldSocialBackup, { recursive: true })
+      writeFileSync(join(oldSocialBackup, '社交正文'), '其他库的备份')
+      const recovery = join(root, 'agent_pero', `.index-${randomUUID()}`, '.previous')
+      mkdirSync(recovery, { recursive: true })
+      writeFileSync(join(recovery, 'memory.tdb.pld.456'), '重建失败留下的正文')
+      writeFileSync(join(recovery, 'social.tdb.pld.456'), '其他库的恢复文件')
+      const removedAgentBackup = join(
+        root,
+        '.store-upgrades',
+        oldVersion,
+        'agent_removed',
+        'memory.tdb',
+      )
+      mkdirSync(removedAgentBackup, { recursive: true })
+      expect(registry.listStoredAgentIds()).toContain('removed')
 
-    registry.resetAgentStore('pero', 'main')
+      registry.resetAgentStore('pero', 'main')
 
-    for (const suffix of suffixes) expect(existsSync(`${storePath}${suffix}`)).toBe(false)
-    expect(existsSync(backup)).toBe(false)
-    expect(existsSync(oldBackup)).toBe(false)
-    expect(readFileSync(join(oldSocialBackup, '社交正文'), 'utf8')).toBe('其他库的备份')
-    expect(readFileSync(`${storePath}.notes.md`, 'utf8')).toBe('用户文档')
-    expect(existsSync(`${social}.pld.123`)).toBe(true)
-    expect(existsSync(join(recovery, 'memory.tdb.pld.456'))).toBe(false)
-    expect(readFileSync(join(recovery, 'social.tdb.pld.456'), 'utf8')).toBe('其他库的恢复文件')
-  })
+      for (const suffix of suffixes) expect(existsSync(`${storePath}${suffix}`)).toBe(false)
+      expect(existsSync(backup)).toBe(false)
+      expect(existsSync(oldBackup)).toBe(false)
+      expect(readFileSync(join(oldSocialBackup, '社交正文'), 'utf8')).toBe('其他库的备份')
+      expect(readFileSync(`${storePath}.notes.md`, 'utf8')).toBe('用户文档')
+      expect(existsSync(`${social}.pld.123`)).toBe(true)
+      expect(existsSync(join(recovery, 'memory.tdb.pld.456'))).toBe(false)
+      expect(readFileSync(join(recovery, 'social.tdb.pld.456'), 'utf8')).toBe('其他库的恢复文件')
+    },
+  )
 
   it('文本预热失败向上传播并保留脏标记，后续请求可以重试', () => {
     const registry = fixture(4)
@@ -307,11 +484,15 @@ describe('MemoryStoreRegistry维度联动', () => {
       registry.closeAll()
       const store = registry.getAgentStore('pero', 'main')
       store.insertWithId(1, [1, 0, 0, 0], { content: '快照正文' })
+      store.indexKeyword(1, 'blueberry')
+      store.indexText(1, 'blueberry')
       registry.captureSnapshot(snapshot, () => {
         mkdirSync(snapshot, { recursive: true })
         writeFileSync(join(snapshot, 'infos.db'), 'SQLite 同步副本')
       })
-      expect(clone.getAgentStore('pero', 'main').get(1)?.payload).toEqual({ content: '快照正文' })
+      const restored = clone.getAgentStore('pero', 'main')
+      expect(restored.get(1)?.payload).toEqual({ content: '快照正文' })
+      expect(restored.searchHybrid([0, 0, 0, 0], 'blueberry', 1, 0, 0.01, 0).map(hit => hit.id)).toEqual([1])
       expect(clone.getAgentStore('pero', 'social').get(2)?.payload).toEqual({ content: '社交主存' })
       const clonedPath = clone.resolveAgentStorePath('pero', 'main')
       expect(triviumFiles(clonedPath).some((file) => /\.pld\.\d+$/.test(file))).toBe(true)

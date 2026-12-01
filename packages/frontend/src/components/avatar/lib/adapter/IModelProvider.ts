@@ -26,6 +26,7 @@ export interface ParsedModelData {
 
 /** 解析后的骨骼数据 */
 export interface ParsedBone {
+  neverRender?: boolean
   /** 骨骼名称 */
   name: string
   /** 父级骨骼名称（顶层骨骼为 undefined） */

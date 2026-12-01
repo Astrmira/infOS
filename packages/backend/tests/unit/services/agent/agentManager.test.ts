@@ -322,7 +322,7 @@ describe('AgentManager', () => {
     createAgent(builtinDir, 'pero', { name: 'Pero' }, { 'avatar.png': '新版官方头像' })
     createAgent(dataDir, 'pero', { name: '我的 Pero' })
     const legacyAvatar = readFileSync(
-      new URL('../../../../../../.github/character-art/legacy-avatars/pero.jpg', import.meta.url),
+      new URL('../../../fixtures/agents/pero-legacy-avatar.jpg', import.meta.url),
     )
     const userAvatarPath = join(dataDir, 'pero', 'avatar.jpg')
     writeFileSync(userAvatarPath, legacyAvatar)
@@ -354,7 +354,7 @@ describe('AgentManager', () => {
     const manager = new AgentManager(createResolver(builtinDir, dataDir))
 
     expect(manager.getAvatarData('pero')?.buffer.toString()).toBe('用户自选头像')
-    expect(manager.getAvatarUrl('pero')).toBe('/agents/pero/avatar')
+    expect(manager.getAvatarUrl('pero')).toMatch(/^\/agents\/pero\/avatar\?v=.+$/)
     const exported = manager.exportAgentPackage('pero')
     expect(
       Buffer.from(
@@ -373,7 +373,7 @@ describe('AgentManager', () => {
 
     expect(avatar?.buffer.toString()).toBe('webp-data')
     expect(avatar?.mime).toBe('image/webp')
-    expect(manager.getAvatarUrl('pero')).toBe('/agents/pero/avatar')
+    expect(manager.getAvatarUrl('pero')).toMatch(/^\/agents\/pero\/avatar\?v=.+$/)
     expect(manager.getAvatarUrl('custom')).toBeUndefined()
     expect(manager.getAvatarUrl('missing')).toBeUndefined()
     rmSync(join(builtinDir, 'pero', 'avatar.webp'))

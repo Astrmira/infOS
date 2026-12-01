@@ -12,13 +12,15 @@ import AsyncMarkdown from '../components/markdown/AsyncMarkdown.vue'
 import { OnboardingOverlay } from '../components/overlays'
 import CustomTitleBar from '../components/layout/CustomTitleBar.vue'
 import InfosLogo from '../components/brands/InfosLogo.vue'
-import { useLauncher, type CheckItem } from '../composables/launcher/useLauncher'
+import { useLauncher } from '../composables/launcher/useLauncher'
+import LauncherCheckStatus from '../components/launcher/LauncherCheckStatus.vue'
 import StartupDiagnosticDialog from '../components/launcher/StartupDiagnosticDialog.vue'
 import { getLauncherSteps } from '../composables/launcher/onboardingScripts'
 import { useAgentStore, useNotificationStore } from '../stores'
 import { getApiBaseUrl } from '../api/transport'
 import { invoke, listen, send } from '../utils/ipcAdapter'
 import { useMainNav } from '../composables/main/useMainNav'
+import { useCustomTheme } from '../composables/ui/useCustomTheme'
 
 interface ClientInfo {
   version: string
@@ -53,7 +55,16 @@ interface ClientInfo {
 }
 
 interface UpdateState {
-  phase: 'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'up-to-date' | 'error'
+  phase:
+    | 'idle'
+    | 'checking'
+    | 'available'
+    | 'downloading'
+    | 'downloaded'
+    | 'installing'
+    | 'up-to-date'
+    | 'error'
+  canInstall?: boolean
   deployment?: 'installed' | 'portable' | 'unsupported'
   currentVersion: string
   latestVersion?: string
@@ -232,16 +243,6 @@ const diagnosticReport = computed(() => {
     .join('\n\n')
 })
 
-/** 卡片文案只由状态枚举生成，错误对象和日志永远不参与卡片布局。 */
-function checkStatusLabel(status: CheckItem['status']): string {
-  return {
-    pending: __t('ui.launcher', '等待检测'),
-    running: __t('ui.launcher', '检测中'),
-    ok: __t('ui.launcher', '已通过'),
-    warn: __t('ui.launcher', '待确认'),
-    error: __t('ui.launcher', '未就绪'),
-  }[status]
-}
 const launchesDesktopGuide = computed(
   () => desktopGuidePending.value || (showOnboarding.value && tutorialLaunchStep.value),
 )
@@ -368,15 +369,32 @@ async function primaryLaunch(): Promise<void> {
 }
 
 async function checkUpdate(): Promise<void> {
-  updateState.value = (await invoke('check-client-update')) as UpdateState
+  try {
+    updateState.value = (await invoke('check-client-update')) as UpdateState
+  } catch (error) {
+    showUpdateError(error)
+  }
 }
 
 async function downloadUpdate(): Promise<void> {
-  updateState.value = (await invoke('download-client-update')) as UpdateState
+  try {
+    updateState.value = (await invoke('download-client-update')) as UpdateState
+  } catch (error) {
+    showUpdateError(error)
+  }
 }
 
 async function installUpdate(): Promise<void> {
-  await invoke('install-client-update')
+  try {
+    await invoke('install-client-update')
+    updateState.value = (await invoke('get-update-state')) as UpdateState
+  } catch (error) {
+    showUpdateError(error)
+  }
+}
+
+function showUpdateError(error: unknown): void {
+  notification.toast(__t('ui.navigation', '更新操作失败：{0}', [String(error)]), 'error')
 }
 
 async function copyUpdateCommand(): Promise<void> {
@@ -407,6 +425,7 @@ onMounted(async () => {
     })
   })
   await Promise.all([agentStore.fetchAgents(), refreshClientInfo(), startLaunch()])
+  void useCustomTheme().start()
   void loadRelease()
   stopUpdateListener = await listen('client-update-state', (payload) => {
     updateState.value = payload as UpdateState
@@ -586,7 +605,7 @@ onUnmounted(() => {
                 <i :class="item.status" aria-hidden="true" />
                 <span>{{ checkFriendlyLabel[item.id] ?? item.label }}</span>
               </span>
-              <strong>{{ checkStatusLabel(item.status) }}</strong>
+              <LauncherCheckStatus :item="item" />
             </div>
           </div>
           <div class="launch-actions">
@@ -599,7 +618,7 @@ onUnmounted(() => {
               :aria-haspopup="launchesDesktopGuide ? undefined : 'menu'"
               :aria-expanded="launchesDesktopGuide ? undefined : launchMenuOpen"
               :aria-controls="launchesDesktopGuide ? undefined : 'launcher-start-menu'"
-              :disabled="!['ready', 'done'].includes(phase) || onboardingLaunching"
+              :disabled="!['ready', 'done'].includes(phase) || onboardingLaunching || !!switchingAgent"
               @click="primaryLaunch"
               @keydown.down.prevent="primaryLaunch"
             >
@@ -926,20 +945,28 @@ onUnmounted(() => {
               <template v-else>
                 <button
                   class="ghost-action"
-                  :disabled="updateState?.phase === 'checking'"
+                  :disabled="
+                    ['checking', 'downloading', 'installing'].includes(updateState?.phase ?? '')
+                  "
                   @click="checkUpdate"
                 >
                   {{ __t('ui.navigation', '检查更新') }}
                 </button>
                 <button
-                  v-if="updateState?.phase === 'available'"
+                  v-if="
+                    updateState?.phase === 'available' ||
+                    (updateState?.phase === 'error' && !updateState.canInstall)
+                  "
                   class="primary-small"
                   @click="downloadUpdate"
                 >
                   {{ __t('ui.navigation', '下载更新') }}
                 </button>
                 <button
-                  v-if="updateState?.phase === 'downloaded'"
+                  v-if="
+                    updateState?.phase === 'downloaded' ||
+                    (updateState?.canInstall && updateState.phase !== 'installing')
+                  "
                   class="primary-small"
                   @click="installUpdate"
                 >
@@ -970,7 +997,7 @@ onUnmounted(() => {
           <strong class="mono">v{{ clientInfo?.version ?? appVersion }}</strong>
         </div>
         <div class="about-grid">
-          <button @click="invoke('open-external-url', { url: 'https://github.com/YoKONCy/infOS' })">
+          <button @click="invoke('open-external-url', { url: 'https://github.com/Astrmira/infOS' })">
             <PixelIcon name="code" size="sm" />
             <span>
               <strong>{{ __t('ui.navigation', '项目主页') }}</strong>
@@ -978,7 +1005,7 @@ onUnmounted(() => {
             </span>
           </button>
           <button
-            @click="invoke('open-external-url', { url: 'https://github.com/YoKONCy/infOS/issues' })"
+            @click="invoke('open-external-url', { url: 'https://github.com/Astrmira/infOS/issues' })"
           >
             <PixelIcon name="chat" size="sm" />
             <span>

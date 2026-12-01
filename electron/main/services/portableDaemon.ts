@@ -1,4 +1,4 @@
-import { t as __t } from '../utils/i18n'
+import { t as __t, getLocale } from '../utils/i18n'
 /**
  * 内置 Daemon — 打包发行版统一运行时拉起
  *
@@ -20,6 +20,7 @@ import { app } from 'electron'
 import {
   DAEMON_ALREADY_RUNNING_EXIT_CODE,
   DAEMON_SHUTDOWN_MESSAGE,
+  DAEMON_STORE_UPGRADE,
   electronProcessEnvironment,
 } from '@infos/shared'
 import { isDev, paths } from '../utils/env'
@@ -41,6 +42,7 @@ const DAEMON_BUNDLE_RELPATH = path.join('daemon', 'daemon.mjs')
 
 /** 由本模块拉起的 Daemon 子进程（用于退出时回收） */
 let daemonChild: ChildProcess | null = null
+const upgrading = new WeakSet<ChildProcess>()
 let startupPromise: Promise<boolean> | null = null
 let shuttingDown = false
 let logStartOffset = 0
@@ -113,8 +115,9 @@ export async function probeBusinessHealth(): Promise<boolean> {
 
 /** 轮询等待业务端口就绪 */
 async function waitForBusinessReady(timeoutMs: number, child?: ChildProcess): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
+  let deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline || (child && upgrading.has(child))) {
+    if (child && upgrading.has(child)) deadline = Date.now() + timeoutMs
     if (
       shuttingDown ||
       (child && (daemonChild !== child || child.exitCode !== null || child.signalCode !== null))
@@ -210,6 +213,15 @@ export async function ensurePortableDaemon(): Promise<boolean> {
   } finally {
     startupPromise = null
   }
+}
+
+/** 启动显窗之前应用云快照；仅重启本模块拥有的后端，不终止外部服务。 */
+export async function restartPortableDaemon(signal: AbortSignal): Promise<boolean> {
+  if (!ownsPortableDaemon() || isRemoteConnection()) return false
+  await stopPortableDaemon()
+  signal.throwIfAborted()
+  shuttingDown = false
+  return ensurePortableDaemon()
 }
 
 async function startPortableDaemon(): Promise<boolean> {
@@ -309,6 +321,7 @@ async function startPortableDaemon(): Promise<boolean> {
         {
           ...process.env,
           NODE_ENV: 'production',
+          INFOS_LANGUAGE: getLocale(),
           // 数据目录一锤定音，确保数据库、Agent、Workspace、扩展和 Skills 全部同根。
           PERO_DATA_DIR: dataDir,
           // 后端根目录（内置角色/提示词/预设资源位置）。
@@ -347,6 +360,11 @@ async function startPortableDaemon(): Promise<boolean> {
   const capture = (chunk: Buffer) => {
     logFallback = (logFallback + chunk.toString('utf8')).slice(-8000)
   }
+  child.on('message', (message) => {
+    if (typeof message !== 'object' || !message || !('type' in message) || message.type !== DAEMON_STORE_UPGRADE) return
+    if ('active' in message && message.active === true) upgrading.add(child)
+    else upgrading.delete(child)
+  })
   child.stdout?.on('data', capture)
   child.stderr?.on('data', capture)
   child.on('error', (err) => {

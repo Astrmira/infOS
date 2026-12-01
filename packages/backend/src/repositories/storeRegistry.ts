@@ -44,12 +44,9 @@ import type { PathResolver } from '../core/pathResolver'
 import { createLogger } from '../lib/logger'
 import {
   assertManagedFilePath,
-  backupLegacyStore,
-  databaseFormat,
   managedRelative,
   managedStoreBase,
   triviumFiles,
-  TRIVIUM_FORMAT,
   TRIVIUM_BACKUP_DIRECTORY,
   isTriviumFile,
   upgradeBackupRoots,
@@ -252,6 +249,26 @@ export class MemoryStoreRegistry {
   getDimension(): number {
     return this.dim
   }
+
+  /** 切换目标维度但保留磁盘索引，旧库由维护任务逐项重建，失败时仍有原件。 */
+  setDimension(dimension: number): void {
+    if (!Number.isInteger(dimension) || dimension <= 0)
+      throw new Error(__t('server.index-maintenance', '向量维度必须为正整数'))
+    if (dimension === this.dim) return
+    for (const target of new Set([...this.maintenance.keys(), ...this.stores.keys()])) {
+      this.assertAvailable(target)
+      this.assertNoActiveCalls(target)
+    }
+    for (const [target, store] of this.stores) {
+      // 关闭失败时保留句柄和旧目标维度，不能继续切换或遗失原生资源的重试入口。
+      store.close()
+      this.stores.delete(target)
+      this.activeCalls.delete(target)
+      this.textIndexDirty.delete(target)
+    }
+    this.descriptions.clear()
+    this.dim = dimension
+  }
   /** 全量遗忘也覆盖已移除角色留下的受管索引目录。 */
   listStoredAgentIds(): string[] {
     const root = this.pathResolver.resolve('@data')
@@ -326,6 +343,45 @@ export class MemoryStoreRegistry {
     return `${tdbPath}.dimension`
   }
 
+  /** 用原生结构化诊断识别已有库的维度，不用候选配置重写旧索引。 */
+  private openExistingReader(
+    tdbPath: string,
+    lockRoot = this.pathResolver.resolve('@data'),
+  ): TriviumDBType {
+    // 备份不携带进程锁；只读引擎不会创建锁，恢复后须先补建空锁文件。
+    // 只补运行期锁，不创建缺失主库，不覆盖已有锁，也不回退成可写打开。
+    if (existsSync(tdbPath)) {
+      const lockPath = `${tdbPath}.lock`
+      assertManagedFilePath(lockRoot, lockPath)
+      try {
+        writeFileSync(lockPath, '', { flag: 'wx', mode: 0o600 })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      }
+    }
+    const options = {
+      dim: this.dim,
+      accessMode: 'readOnly' as const,
+      autoBuildQuiver: false,
+      missingIndexPolicy: 'fallback' as const,
+      payloadCacheMb: 8,
+    }
+    try {
+      return new TriviumDB(tdbPath, options)
+    } catch (error) {
+      const failure = error as { code?: string; details?: { expected?: unknown } }
+      const dimension = failure.details?.expected
+      if (
+        failure.code !== 'TDB_DIMENSION_MISMATCH' ||
+        typeof dimension !== 'number' ||
+        !Number.isSafeInteger(dimension) ||
+        dimension <= 0
+      )
+        throw error
+      return new TriviumDB(tdbPath, { ...options, dim: dimension })
+    }
+  }
+
   private removeStoresRecursively(directory: string, legacyOnly: boolean): void {
     const root = this.pathResolver.resolve('@data')
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -346,39 +402,6 @@ export class MemoryStoreRegistry {
         rmSync(target, { force: true })
         this.discardUpgradeBackup(path.join(root, base))
       }
-    }
-  }
-
-  /** 升级只在首次写入旧格式前进行；备份时用共享读锁排除其他 Writer。 */
-  private prepareLegacyStore(tdbPath: string): void {
-    const format = databaseFormat(tdbPath)
-    if (format === null || format >= TRIVIUM_FORMAT) return
-    if (format < 5) throw new Error('旧数据库格式过早，请先用对应版本导出迁移')
-    let reader: TriviumDBType | undefined
-    try {
-      reader = new TriviumDB(tdbPath, {
-        dim: this.dim,
-        accessMode: 'readOnly',
-        autoBuildQuiver: false,
-        missingIndexPolicy: 'fallback',
-        payloadCacheMb: 8,
-      })
-      const lockedFormat = databaseFormat(tdbPath)
-      if (lockedFormat === null) throw new Error('持有共享读锁后旧库主文件缺失')
-      if (lockedFormat >= TRIVIUM_FORMAT) return
-      const backup = backupLegacyStore(this.pathResolver.resolve('@data'), tdbPath, lockedFormat)
-      logger.info(__t('logs.repositories', '已保留数据库升级前的完整备份'), {
-        path: tdbPath,
-        format: lockedFormat,
-        backup,
-      })
-    } catch (error) {
-      throw new Error(
-        '升级前备份未完成，尚未打开可写旧库。请关闭其他 Writer；如有待恢复 WAL，请先用旧版正常启动并退出。',
-        { cause: error },
-      )
-    } finally {
-      reader?.close()
     }
   }
 
@@ -420,7 +443,7 @@ export class MemoryStoreRegistry {
     this.discardUpgradeBackup(tdbPath)
   }
 
-  /** 在同步边界内冻结写入和自动压实，SQLite 与各 Store 的复制之间不让出事件循环。 */
+  /** 在同步边界内暂停自动压实，固定 SQLite 视图并复制各 Store 文件组，期间不让出事件循环。 */
   captureSnapshot(destination: string, captureSqlite: () => void): void {
     if (this.maintenance.size || [...this.activeCalls.values()].some((calls) => calls.size))
       throw new StoreOperationError({
@@ -470,16 +493,7 @@ export class MemoryStoreRegistry {
         this.assertManagedStorePath(source)
         const writer = this.stores.get(source)
         if (writer) writer.flush()
-        else
-          readers.push(
-            new TriviumDB(source, {
-              dim: this.dim,
-              accessMode: 'readOnly',
-              autoBuildQuiver: false,
-              missingIndexPolicy: 'fallback',
-              payloadCacheMb: 8,
-            }),
-          )
+        else readers.push(this.openExistingReader(source))
       }
       captureSqlite()
       for (const source of paths) {
@@ -487,16 +501,10 @@ export class MemoryStoreRegistry {
         mkdirSync(path.dirname(target), { recursive: true })
         for (const file of triviumFiles(source)) {
           // 旧 manifest 可能对应上次提交；普通恢复由当前 flush marker 校验整组文件。
-          if (file.endsWith('.tmp') || file.endsWith('.manifest.json')) continue
+          if (file.endsWith('.tmp') || file.endsWith('.tmp.lease') || file.endsWith('.manifest.json')) continue
           copyFileSync(file, path.join(path.dirname(target), path.basename(file)))
         }
-        const check = new TriviumDB(target, {
-          dim: this.dim,
-          accessMode: 'readOnly',
-          autoBuildQuiver: false,
-          missingIndexPolicy: 'fallback',
-          payloadCacheMb: 8,
-        })
+        const check = this.openExistingReader(target, destination)
         check.close()
       }
     } finally {
@@ -549,12 +557,7 @@ export class MemoryStoreRegistry {
     const key = `${stat.mtimeMs}:${stat.size}`
     const cached = this.descriptions.get(tdbPath)
     if (cached?.key === key) return cached.value
-    const reader = new TriviumDB(tdbPath, {
-      dim: this.dim,
-      accessMode: 'readOnly',
-      missingIndexPolicy: 'fallback',
-      payloadCacheMb: 8,
-    })
+    const reader = this.openExistingReader(tdbPath)
     try {
       const value = { exists: true, dimension: reader.dim(), nodeCount: reader.nodeCount() }
       this.descriptions.set(tdbPath, { key, value })
@@ -818,12 +821,11 @@ export class MemoryStoreRegistry {
     this.assertNoActiveCalls(target)
     if (!existsSync(target) && !this.stores.has(target)) return 0
     const cached = this.stores.get(target)
-    if (!cached) this.prepareLegacyStore(target)
     // 重建前允许引擎恢复未落盘的 WAL，避免把可恢复的社交摘要当成缺失数据。
     const source =
       cached ??
       new TriviumDB(target, {
-        dim: this.dim,
+        dim: this.describeStore(target).dimension ?? this.dim,
         accessMode: 'readWrite',
         missingIndexPolicy: 'fallback',
         payloadCacheMb: 32,
@@ -973,7 +975,7 @@ export class MemoryStoreRegistry {
       const openedStore = this.stores.get(tdbPath)
       if (!openedStore && !existsSync(tdbPath)) continue
       try {
-        total += (openedStore ?? this.getOrCreate(tdbPath)).nodeCount()
+        total += openedStore ? openedStore.nodeCount() : (this.describeStore(tdbPath).nodeCount ?? 0)
       } catch (error) {
         logger.warn(__t('logs.repositories', 'Store 节点统计失败: {0}', [tdbPath]), { error })
       }
@@ -1046,7 +1048,6 @@ export class MemoryStoreRegistry {
       }
     }
     logger.info(__t('logs.repositories', '打开 TriviumDB Store: {0}', [tdbPath]))
-    this.prepareLegacyStore(tdbPath)
     store = new TriviumDB(tdbPath, {
       dim: this.dim,
       dtype: 'f32',

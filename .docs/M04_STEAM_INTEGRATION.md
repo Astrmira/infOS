@@ -1,6 +1,6 @@
 # Steam 集成与资产联邦化规范
 
-> **版本**：0.9.8 · **更新时间**：2026-10-27
+> **版本**：0.9.16 · **更新时间**：2026-10-27
 > **适用范围**：`electron/main/services/steam*`、`packages/backend/src/core/`
 > **依赖规范**：[A04_DEPLOYMENT](./A04_DEPLOYMENT.md)、[A02_BACKEND_ARCHITECTURE](./A02_BACKEND_ARCHITECTURE.md)
 
@@ -8,7 +8,7 @@
 
 ## 1. 概述
 
-infOS 同时支持 **Electron 桌面版（Steam 上架）** 和 **Docker 后端版**。Steam 相关功能（Workshop、Cloud Sync、成就、Overlay）仅存在于 Electron 版，Docker 版完全不涉及 Steam。
+Steam SDK、Workshop 发现、Steam Cloud 和 Overlay 由 Electron 客户端接入。服务端独立管理内部成就；Steam 可用时由客户端提交已达成记录。Docker 后端也能保存内部成就。
 
 ---
 
@@ -19,7 +19,10 @@ infOS 同时支持 **Electron 桌面版（Steam 上架）** 和 **Docker 后端�
 ```
 electron/main/services/
   ├── steam.ts           ← steamworks.js 封装（初始化/用户/Overlay/Workshop 订阅与安装发现）
-  ├── cloudSync.ts       ← Steam Cloud 同步实现（cloudSyncService）
+  ├── cloudAutoSave.ts   ← 自动保存触发、启动恢复与冲突决策
+  ├── cloudSnapshotStore.ts ← 本机检查点、分块云文件与代次清单
+  ├── cloudSnapshotTransport.ts ← 后端一致性快照的导出与校验暂存
+  ├── cloudSync.ts       ← 既有云存档调用的兼容入口
   ├── assets.ts          ← 官方/本地/Workshop 模型联邦扫描
   └── portableDaemon.ts  ← 启动后端守护进程并注入 Workshop 目录
 ```
@@ -27,6 +30,8 @@ electron/main/services/
 - 全部通过 IPC 暴露给渲染进程
 - Docker 版中这些 Service **完全不存在**
 - `steamworks.js` native addon 延迟加载，先检查 `steam_api64.dll` 存在性（防 segfault）
+
+保存调度直接依赖 `cloudSnapshotTransport` 执行快照请求。兼容入口 `cloudSync` 在实际调用时动态加载，静态引用统一的保存队列与传输层，保存队列对兼容入口仅保留类型引用。上传、恢复和清理都交由同一个自动保存实例处理，超时、账户密钥及本机连接校验由原职责层执行。
 
 ### 2.2 后端共享 — 路径与资产核心
 
@@ -42,7 +47,7 @@ packages/backend/src/core/
 | ---------------------- | ----------------------------------------- | --------------------------- |
 | Steam 初始化 / Overlay | ✅ steam.ts                               | ❌ 不存在                   |
 | Workshop 发现/管理     | ✅ steam.ts（getWorkshopInstallations）   | ❌ 不存在                   |
-| Cloud 同步             | ✅ cloudSync.ts（cloudSyncService）       | ❌ 不存在                   |
+| Cloud 同步             | ✅ cloudAutoSave / cloudSnapshotStore / cloudSync | ❌ 不存在             |
 | Steam 成就提交         | ✅ 已达成记录由主进程提交，须配置 Steam 后台 | ❌ 无 Steam SDK；保留内部成就 |
 | PathResolver           | ✅ 含 @workshop                           | ✅ 无 @workshop             |
 | AssetRegistry          | ✅ 扫描 3 层                              | ✅ 扫描 2 层（无 workshop） |
@@ -61,6 +66,9 @@ packages/backend/src/core/
 | `@data/`     | 用户可写数据   | ✅                | 统一应用数据目录                          | `PERO_DATA_DIR` |
 | `@workshop/` | Steam Workshop | ❌ 只读，多订阅根 | 由 `steamApi.workshop.installInfo()` 发现 | ❌ 不可用       |
 | `@temp/`     | 运行时临时     | ✅                | 系统 temp                                 | 系统 temp       |
+| `@principal/` | 角色工作区    | 由具体访问策略决定 | `@data/principals/<agentId>/workspace`   | 同左            |
+
+`@principal` 使用 `resolvePrincipal(agentId, relativePath)`，需要角色上下文；工作区访问仍需经过领域权限与范围检查。
 
 ### 3.2 Workshop 路径传递
 
@@ -109,158 +117,74 @@ Docker 版不设此环境变量，`@workshop` 自然为空。
 | 人设 (agents)       | **后端**             | 人设注入 system prompt  |
 | 插件 schema         | **后端**             | Tool calling 在后端     |
 | 3D 模型（标准资源） | **前端**             | Three.js 渲染在渲染进程 |
-| UI 资产 (图片/音频) | **Electron**         | 前端展示                |
-| config.json         | **后端写，前端只读** | 后端为权威源            |
+| UI 资产 (图片/音频) | **客户端**           | Electron 或浏览器展示   |
+| 业务配置            | **后端管理**         | 前端通过接口读取与修改  |
 
 ### 4.4 提示词覆盖查找
 
-```typescript
-class PromptTemplateLoader {
-  async load(templatePath: string): Promise<string> {
-    // 1. 用户自定义优先
-    const customPath = pathResolver.resolve(`@data/custom/prompts/${templatePath}`)
-    if (await pathExists(customPath)) return readFile(customPath, 'utf-8')
-
-    // 2. 回退到官方
-    return readFile(pathResolver.resolve(`@app/prompts/${templatePath}`), 'utf-8')
-  }
-}
-```
+`core/promptTemplateLoader.ts` 按用户自定义、Workshop、官方内置的顺序查找；多个 Workshop 根按订阅列表倒序查找。官方兜底路径为 `@app/backend/src/services/mdp/prompts/`，都不存在时记录警告并返回空字符串。
 
 ---
 
-## 5. Steam Cloud 手动完整快照同步
+## 5. Steam Cloud 自动完整快照同步
 
 ### 5.1 产品语义
 
-Steam 版客户端始终与同设备内置 Daemon 死绑定，不允许切换远程 Server。Steam Cloud 不承担实时同步、文件级自动合并、分布式锁或 Authority Fence；它只是手动完整同步包的存储适配器。
+Steam 本地模式在后端就绪后自动监测业务文件变化，文件事件仅标记待保存。每两分钟统一检查修改、建立快照或重试失败操作，没有修改且没有待传快照时不重复导出。修改序号只确认本次捕获前的事件，捕获期间的新修改保留到下一轮，文件指纹轮询补偿遗漏事件。数据库 WAL 计入修改检测，日志、缓存、备份工作区及设备身份不触发业务保存。正常退出的快照交接与截止时间见下文「完整快照与覆写流程」。
 
-面向用户只提供：
+窗口关闭或隐藏、渲染器退出、主进程异常、锁屏、休眠及 Windows 会话结束会提前尝试保存。由于 Windows 系统关机、重启和注销不保证经过 `before-quit`，运行中的数据保护仍主要依靠周期检查点，常规退出钩子仅作退出前补充触发；强杀、断电和磁盘故障场景下，云数据上限为最近一次成功建立并交给 Steam 的快照。
 
-```text
-“从 Steam Cloud 同步最新数据”
-```
-
-用户点击后，以 Steam Cloud 中最新的完整同步包为唯一来源，完整覆写当前本机 Server 的全部用户数据。应用启动和退出不自动下载、上传或合并。
+远程模式不读取或同步本机业务快照；远程服务器自行备份。`steam-cloud-upload`、`steam-cloud-download` 和兼容名称 `steam-cloud-sync` 保留，但上传统一经过自动保存队列，下载先暂停写入并等待安全重启。前端“数据与备份”的 Steam 卡片显示本机检查点、待重试状态和最近交给 Steam 的时间，不把 SDK 接受写入显示成云端服务器已确认。
 
 ### 5.2 同步范围
 
-默认同步全部用户数据：
+快照包含受管数据目录内的业务数据及一致性数据库副本，包括角色、会话、记忆、工作区和配置。节点身份、设备凭据、部分运行状态、缓存、日志与临时数据按同步服务的排除规则处理；安装包和 Workshop 安装目录由各自的发行渠道管理。受管 NapCat 目录中的已知发行程序、日志和缓存也省略，账号配置、账号数据库、快速登录选择和第三方插件继续保存；恢复时复用目标端已安装的程序，新设备按需安装 NapCat。
 
-- SQLite、TriviumDB 及各应用 Store 的一致性 Snapshot；
-- Agent、Thread、Message、Memory、Task、Approval、AgentInput、Notification；
-- config、API Key、MCP Credential、TTS/ASR 配置等用户凭据；
-- Applications、插件、Skills、自定义 Prompt、用户模型和头像资源；
-- Workspace、附件、Asset、Social、Arca 及其他用户可写目录；
-- Workshop 订阅和用户配置状态。
+快照由 Daemon 使用传输密钥加密。Steam 适配器根据 Steam 身份派生传输密钥，Steam Cloud 的账号权限是外层访问边界；导入后暂存内容由本机密钥重新加密。具体纳入和排除规则以 `backupStorage.ts`、`distributedSyncService.ts` 和共享的 `snapshotPaths.ts` 为准；Electron 的文件监测与指纹计算使用同一组客户端缓存与 NapCat 范围规则。
 
-只自动排除：
-
-- Server/Client/Capability Node ID、私钥、证书、Gateway Token 和 Trust Session；
-- Session、Lease、Input Seat、临时 Handle、PID、锁文件、Socket、WAL/SHM、缓存、临时文件和日志；
-- 随安装包分发的只读官方资源；
-- Steam Workshop 实际安装文件，由 Steam 根据同步后的订阅状态重新获取。
-
-API Key 等凭据不能以裸明文写入 Steam Cloud。生成同步包时使用同步包密钥加密，目标本机 Daemon 导入后使用本机主密钥重新封装。
+Daemon 的 v3 快照按原始文件字节分块压缩，避免大数据库整体 Base64/JSON 化触发 Node 字符串长度上限；传输格式、资源限额和旧版 v1/v2 兼容规则见 [完整快照说明](A04_DEPLOYMENT.md#95-单对象单-authority-一致性)。Steam SDK 使用的分块 Base64 属于压缩密文的上传封装，每块保持固定大小。新快照的接收客户端需要支持 v3 格式。
 
 ### 5.3 完整快照与覆写流程
 
-```text
-1. 本机 Daemon 通过 SQLite Backup/Checkpoint 和各 Store Snapshot 生成一致性视图
-2. 收集全部用户可写目录
-3. 生成 Manifest、App/Schema Version、文件清单和 Checksum
-4. 加密并上传完整同步包
-5. 用户在目标设备点击“从 Steam Cloud 同步最新数据”
-6. 下载到隔离区并完成版本、路径、大小、签名和摘要预检
-7. 自动生成当前本机数据的 pre-sync 回滚快照
-8. 暂停业务写入与 Runtime
-9. 原子切换全部数据库和用户目录
-10. 重封装凭据、执行迁移、重建索引并重启 Runtime
-```
+1. Daemon 通过完整快照协调器固定 SQLite 读视图并复制受管 TDB 文件组，随后以分步在线备份和异步文件复制完成导出，再以 Steam 账户对应的传输密钥加密。SQLite 视图、普通文件版本核对和失败清理的实现见 [完整快照说明](A04_DEPLOYMENT.md#95-单对象单-authority-一致性)。Electron 先将密文原子写入 `data/cloud-cache/steam-<SteamID>/`，写入落盘完成后更新检查点回执；保留最近三份本机密文。
+   本机密文与回执均先写入同目录的临时文件。目标短暂被占用时，Electron 最多重试五次原子替换。失败会向调用方返回错误，磁盘继续保留上一次提交的文件。
+2. 云文件使用 `infos/auto-v1/<代次>/<分块>.chunk`，每块四 MiB 原始密文，以 base64 文本交给 SDK，避免单文件超过 Steam FileWrite 上限。所有分块成功后才切换 `infos/auto-v1/head.json`；清单保存当前与上一代的大小、摘要及分块信息，旧代在成功切换之前保持可读。
+3. 启动时在本机后端打开之前读取云清单与本机回执。空数据目录或本机指纹未变而云端更新时自动恢复；两边有不同数据时询问方向，不按墙上时钟直接覆盖。指纹基于文件名、大小与修改时间，属于保守修改检测，后台写入及 SQLite 检查点也可能触发冲突确认。
+4. 下载必须验证完整密文大小与 SHA256，再调用 `/api/distributed/snapshot/import`；后端负责解密、兼容校验及暂存。只重启本模块拥有的 Daemon，打开数据库前建立本机恢复点、安装暂存数据。核对 `/api/distributed/pending` 的 `lastSync.snapshotId` 后才更新云端基线、允许自动保存与显示主窗口。外部 Daemon 不强制终止；无法完成暂存恢复时暂停云端写入，已经暂存但尚未应用的恢复会阻止进入主界面。
 
-同步失败必须恢复原状态，不能留下部分新数据。同步完成后不会自动反向上传；用户需要时显式生成并上传新的完整快照。
+本机状态明确区分待传检查点与恢复中快照 ID；进程中断后可接续恢复，未实际应用前保持暂存态，不提前标记为已恢复。云端兼容读取旧路径 `infos/full-snapshot.bundle`，下一次自动保存迁移到分块格式；旧版单文件客户端不识别新的分块清单。
+
+启动就绪后会立即检查是否需要保存，文件元数据变化时生成完整快照。分步导出用于缩短后端连续阻塞，保存内容覆盖完整业务范围。请求超时或主动取消时，后端会在当前备份步骤或文件复制结束后响应取消，释放读取视图并清理暂存区，HTTP 499 表示该取消流程已经结束。客户端请求结束与后端释放导出占用之间存在清理间隔，此时接口返回 `RESOURCE_BUSY`。传输层读取业务错误码，在调用者原有的取消与截止时间内每隔 250 毫秒重试，其他错误立即返回并保留业务错误码。修改检测范围调整后，旧指纹可能触发一次重新捕获或保守的冲突确认。
+
+正常退出先停止自动保存触发器，等待在途保存结束，再以 60 秒时限强制捕获最终快照。最终保存结束后才停止 Daemon。退出清理期间的窗口销毁、隐藏与渲染进程结束事件由统一退出流程处理。平时关闭或隐藏窗口触发的后台保存使用常规 60 秒时限。
 
 ### 5.4 冲突与恢复
 
-不采用文件 `modifiedAt` 最新者胜出，也不逐文件合并。Steam Cloud 快照始终是用户明确选择的唯一来源：
+不逐文件混合两份业务数据库，也不依据客户端时间戳裁决。上传前及切换清单前核对已知云端代次，发现分叉便保留本机密文并暂停覆盖，启动时由用户选择“恢复云端”“保留本机”或“暂不同步”。恢复云端保留本机恢复点；保留本机发布新代时保留上一代云文件。
 
-```text
-Cloud Snapshot → 完整覆写当前本机用户数据
-```
+当前代分块缺失或摘要错误时，可明确选择恢复上一代；仍需经过相同校验、后端暂存和恢复回执。单份清单损坏、权限失败或无法读取时按异常处理并暂停覆写，保持保守判定而不误判为“云端为空”。
 
-当前本机数据在覆写前自动备份，用户可以撤销上次同步。若 App/Schema Version 不兼容、同步包损坏、凭据无法重封装或空间不足，则在切换前 fail-closed。
+Steam SDK 的成功回执仅证明接受本机云文件写入，实际网络上传和启动前下载由 Steam 客户端负责。代次检查使用客户端已经取得的云清单，不提供实时跨设备合并或云端 compare-and-swap；多设备同时离线修改仍可能进入 Steam 自身的冲突处理。应用暂存包的回滚、版本及完整性检查以分布式同步和备份服务为准。
 
 ### 5.5 触发时机
 
 | 事件 | 动作 |
 | --- | --- |
-| 应用启动 | 仅检查云端快照元数据并提示，不自动下载或覆写 |
-| 应用退出 | 不自动上传 |
-| 用户手动上传 | 生成并上传当前完整快照 |
-| 用户手动同步 | 下载最新完整快照并原子覆写当前本机数据 |
+| 应用启动 | 比较云清单与本机基线，安全恢复后启动自动保存 |
+| 业务数据修改 | 标记待保存，等待两分钟周期统一处理 |
+| 两分钟轮询 | 保存有修改的数据、补偿事件遗漏、重试待传快照 |
+| 窗口关闭、隐藏、异常或休眠 | 有时间时提前尝试保存 |
+| 正常退出与应用重启 | 最终一致性快照先于 Daemon 停止 |
+| 强杀或断电 | 依赖已落盘业务数据、最近检查点及 Steam 已接受的云文件 |
 
 ---
 
-## 6. 成就系统（预留）
+## 6. 成就系统
 
-仅定义接口，不实现具体触发逻辑：
-
-```typescript
-interface AchievementProvider {
-  unlock(id: string): boolean
-  isUnlocked(id: string): boolean
-}
-
-const ACHIEVEMENTS = {
-  FIRST_ENCOUNTER: 'FIRST_ENCOUNTER',
-  WEEKLY_COMPANION: 'WEEKLY_COMPANION',
-  MONTHLY_BESTIE: 'MONTHLY_BESTIE',
-  INTERACTION_MASTER: 'INTERACTION_MASTER',
-} as const
-
-// Electron: SteamAchievementProvider (基于 steamworks.js)
-// Docker: NoOpAchievementProvider (空实现)
-```
-
-App ID 硬编码 `4457100`，无需提取为配置。
+服务端记录内部成就，Electron 主进程在 Steam 可用时提交已达成记录；远程服务端也可以保存内部成就。当前内置首个成就是 `fresh_start`，Steam API Name 为 `ACH_FRESH_START`。触发条件、身份范围、提交与 Steam 后台配置见 [成就与 Steam 提交](./B30_ACHIEVEMENTS.md)。Steam App ID 在 `electron/main/services/steam.ts` 中配置为 `4457100`。
 
 ---
 
 ## 7. 打包后目录结构
 
-```
-infOS/                          (安装根目录 = @app/)
-├── infOS.exe
-├── steam_api64.dll
-├── resources/
-│   ├── app.asar                   ← 前端 + 主进程代码（只读）
-│   ├── app.asar.unpacked/         ← native addon
-│   ├── backend/
-│   │   ├── dist/                  ← 后端 JS 编译产物（只读）
-│   │   ├── prompts/               ← 官方提示词模板（只读）
-│   │   └── agents/                ← 官方人设定义（只读）
-│   └── assets/
-│       └── 3d/                    ← 官方 3D 模型（只读）
-
-%APPDATA%/infOS/                 (@data/ = 用户可写)
-├── db/
-│   ├── infos.db
-│   └── social_storage.db
-├── memory/
-│   ├── memory.tdb
-│   └── agents/
-├── workspace/
-│   ├── diary/
-│   └── reports/
-├── custom/                        ← 用户覆盖层
-│   ├── prompts/
-│   ├── agents/
-│   ├── models/
-│   └── plugins/
-├── config.json
-└── sync_manifest.json
-```
-
----
-
-_本文档由 Carola 整理，适用于 infOS Steam 集成与资产管理规范。_
+发行资源的实际布局以根目录 `electron-builder.base.yml` 和 `electron-builder.steam.yml` 为准：主进程、预加载及渲染代码进入应用包，Daemon、依赖、应用与资产作为发行资源携带，Steam 配置额外加入 SDK 文件。用户数据与安装资源分离；安装版使用系统 `userData/data`，便携版使用程序同级 `data`。数据路径见 `electron/main/utils/env.ts`，存储组织见 [项目结构](./A01_PROJECT_STRUCTURE.md)。

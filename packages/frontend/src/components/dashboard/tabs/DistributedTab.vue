@@ -15,6 +15,7 @@ import {
 import { isElectron, invoke } from '../../../utils/ipcAdapter'
 import { setWebServerOrigin } from '../../../api/transport'
 import { useNotificationStore } from '../../../stores'
+import { ApiError } from '../../../api/errors'
 
 const notify = useNotificationStore()
 const identity = ref<DistributedIdentity | null>(null)
@@ -29,6 +30,7 @@ const confirmServer = ref<SavedServer | null>(null)
 const invite = ref<{ endpoint: string; pairingCode: string; expiresAt: string } | null>(null)
 const pendingSync = ref<{ snapshotId: string; sourceServerId: string } | null>(null)
 const lastSync = ref<(FullSyncManifest & { backupPath: string }) | null>(null)
+const syncDenied = ref(false)
 
 const isElectronBound = computed(() => isElectron())
 const isElectronRemote = computed(() => window.electron?.connectionMode?.() === 'remote')
@@ -57,18 +59,34 @@ function browserServerToken(serverId: string): string {
   return current[serverId] ?? ''
 }
 
+/** 服务器管理与完整同步仅限管理员；普通设备被拒绝时只隐藏这部分，不影响身份与能力节点。 */
+async function loadSyncManagement() {
+  try {
+    const [serverResult, syncStateResult] = await Promise.all([
+      distributedApi.servers(),
+      distributedApi.pending(),
+    ])
+    syncDenied.value = false
+    servers.value = serverResult.data ?? []
+    pendingSync.value = syncStateResult.data?.pending ?? null
+    lastSync.value = syncStateResult.data?.lastSync ?? null
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.code !== 'FORBIDDEN') throw error
+    syncDenied.value = true
+    servers.value = []
+    pendingSync.value = null
+    lastSync.value = null
+  }
+}
+
 async function refresh() {
-  const [identityResult, serverResult, capabilityResult, syncStateResult] = await Promise.all([
+  const [identityResult, capabilityResult] = await Promise.all([
     distributedApi.identity(),
-    distributedApi.servers(),
     distributedApi.capabilityNodes(),
-    distributedApi.pending(),
+    loadSyncManagement(),
   ])
   identity.value = identityResult.data ?? null
-  servers.value = serverResult.data ?? []
   capabilities.value = capabilityResult.data ?? { nodes: [], sessions: [], offers: [] }
-  pendingSync.value = syncStateResult.data?.pending ?? null
-  lastSync.value = syncStateResult.data?.lastSync ?? null
 }
 
 async function probe() {
@@ -236,7 +254,7 @@ onMounted(() => void refresh())
     <header class="distributed-hero">
       <div class="hero-icon"><PixelIcon name="network" size="xl" /></div>
       <div>
-        <h1>{{ __t('ui.settings', '分布式') }}</h1>
+        <h1>{{ __t('ui.navigation', '多端协同') }}</h1>
         <p>{{ __t('ui.settings', '管理设备、服务器与数据同步') }}</p>
       </div>
       <span class="mode-badge" :class="{ local: isElectronBound && !isElectronRemote }">
@@ -305,7 +323,13 @@ onMounted(() => void refresh())
       </div>
     </section>
 
-    <section class="pixel-card">
+    <section v-if="syncDenied" class="pixel-card">
+      <div class="soft-note">
+        {{ __t('ui.settings', '服务器管理与完整同步需要管理员凭据') }}
+      </div>
+    </section>
+
+    <section v-if="!syncDenied" class="pixel-card">
       <div class="card-heading">
         <PixelIcon name="plus" size="md" />
         <div>
@@ -339,7 +363,7 @@ onMounted(() => void refresh())
       </div>
     </section>
 
-    <section class="pixel-card">
+    <section v-if="!syncDenied" class="pixel-card">
       <div class="card-heading">
         <PixelIcon name="database" size="md" />
         <div>
@@ -461,7 +485,7 @@ onMounted(() => void refresh())
 .distributed-hero h1,
 .card-heading h2 {
   margin: 0;
-  font-family: var(--font-pixel);
+  font-family: var(--ui-font-pixel);
 }
 .distributed-hero h1 {
   font-size: 27px;
@@ -491,7 +515,7 @@ onMounted(() => void refresh())
   border: 1px solid var(--ui-border-default);
   background: var(--dash-panel-soft);
   color: var(--ui-text-secondary);
-  font-family: var(--font-pixel);
+  font-family: var(--ui-font-pixel);
   font-size: 10px;
 }
 .mode-badge.local {
@@ -613,7 +637,7 @@ onMounted(() => void refresh())
   gap: 3px;
 }
 .server-copy strong {
-  font-family: var(--font-pixel);
+  font-family: var(--ui-font-pixel);
   font-size: 12px;
 }
 .server-actions,
@@ -638,13 +662,13 @@ onMounted(() => void refresh())
   background: color-mix(in srgb, var(--ui-accent-purple) 8%, transparent);
 }
 .invite-ticket span {
-  font-family: var(--font-pixel);
+  font-family: var(--ui-font-pixel);
   font-size: 9px;
   color: var(--ui-text-tertiary);
 }
 .invite-ticket strong {
   margin: 7px;
-  font-family: var(--font-pixel);
+  font-family: var(--ui-font-pixel);
   font-size: 22px;
   letter-spacing: 0.14em;
   color: var(--ui-accent-purple);

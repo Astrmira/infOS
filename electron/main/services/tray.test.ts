@@ -17,6 +17,7 @@ const mock = vi.hoisted(() => ({
   connection: vi.fn(async () => {}),
   focusConnection: vi.fn(() => false),
   relaunch: vi.fn(),
+  restart: vi.fn(async () => {}),
 }))
 vi.mock('electron', () => ({
   app: { quit: mock.quit, relaunch: mock.relaunch },
@@ -25,6 +26,7 @@ vi.mock('electron', () => ({
   },
   Menu: { buildFromTemplate: mock.menu },
 }))
+vi.mock('../windows/desktopTabs', () => ({ desktopTabs: { list: vi.fn(() => []) } }))
 vi.mock('../utils/appIcon', () => ({ loadSystemIcon: () => ({}) }))
 vi.mock('../utils/i18n', () => ({ t: (_scope: string, source: string) => source }))
 vi.mock('../utils/logger', () => ({ logger: { info: vi.fn(), error: vi.fn() } }))
@@ -37,6 +39,7 @@ vi.mock('../windows/manager', () => ({
 }))
 vi.mock('../../../packages/shared/src/i18n', () => ({ onLocaleChange: () => () => {} }))
 vi.mock('./resourceRecovery', () => ({ showResourceRecovery: mock.recovery }))
+vi.mock('./clientRestart', () => ({ requestClientRestart: mock.restart }))
 vi.mock('./clientConnectionSetup', () => ({
   showConnectionSetup: mock.connection,
   focusConnectionSetup: mock.focusConnection,
@@ -54,6 +57,7 @@ describe('托盘工作台入口', () => {
       '启动器',
       '桌宠召唤',
       '工作台',
+      '卡片',
       '选择运行方式',
       '拓展恢复',
       '彻底退出',
@@ -61,7 +65,7 @@ describe('托盘工作台入口', () => {
     entries[0]!.click!()
     entries[1]!.click!()
     entries[2]!.click!()
-    entries[4]!.click!()
+    entries[5]!.click!()
     expect(mock.launcher).toHaveBeenCalledOnce()
     expect(mock.pet).toHaveBeenCalledOnce()
     expect(mock.workbench).toHaveBeenCalledOnce()
@@ -73,8 +77,8 @@ describe('托盘工作台入口', () => {
     entry.click!()
     await Promise.resolve()
     expect(mock.connection).toHaveBeenCalledWith(false)
-    expect(mock.relaunch).toHaveBeenCalledOnce()
-    expect(mock.quit).toHaveBeenCalledOnce()
+    expect(mock.restart).toHaveBeenCalledOnce()
+    expect(mock.relaunch).not.toHaveBeenCalled()
   })
   it('左键直接打开综合工作台，不经过启动器', () => {
     createTray()

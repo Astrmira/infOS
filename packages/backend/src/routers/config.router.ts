@@ -1,4 +1,7 @@
 import { t as __t } from '../lib/i18n'
+import { HOME_SETTINGS_KEY } from '@infos/shared'
+import { validHomeSettings } from '../services/home/homeSettingsSchema'
+import { homeMessage } from '../services/home/homeErrors'
 /**
  * 配置 API 路由
  *
@@ -27,18 +30,16 @@ import type { AppContext } from '../container'
 import { createLogger, setLogLevel, parseLogLevel } from '../lib/logger'
 import { AppError } from '../lib/appError'
 import { EmbeddingService } from '../services/embedding/embeddingService'
+import { commitEmbeddingConfig } from '../services/embedding/activateEmbeddingConfig'
 import { LANGUAGE_CONFIG_KEY, normalizeLocale, SUPPORTED_LOCALES } from '@infos/shared/i18n'
-import { getLocale, setLocale } from '../lib/i18n'
+import { getLocale, setLocale, getAutomaticLocale } from '../lib/i18n'
 import {
   EMBEDDING_ENABLED_KEY,
-  MEMORY_BACKGROUND_ENABLED_KEY,
+  isMemoryBackgroundSwitchKey,
   WHOLESOME_MODE_KEY,
   ASSISTANT_PREFILL_KEY,
+  DYNAMIC_CONTEXT_DEPTH_KEY,
 } from '@infos/shared'
-import {
-  MEMORY_RUNTIME_CONFIG_KEY,
-  loadMemoryRuntimeConfig,
-} from '../services/memory/memoryRuntimeConfig'
 
 const logger = createLogger('ConfigRouter')
 
@@ -106,8 +107,16 @@ const importConfigSchema = z.object({
     .record(z.string(), z.string())
     .refine(
       (data) =>
-        [EMBEDDING_ENABLED_KEY, MEMORY_BACKGROUND_ENABLED_KEY, WHOLESOME_MODE_KEY].every(
-          (key) => data[key] === undefined || data[key] === 'true' || data[key] === 'false',
+        data[HOME_SETTINGS_KEY] === undefined ||
+        validHomeSettings(HOME_SETTINGS_KEY, data[HOME_SETTINGS_KEY]!),
+      { message: homeMessage('HOME_INVALID') },
+    )
+    .refine(
+      (data) =>
+        Object.entries(data).every(
+          ([key, value]) =>
+            (!isMemoryBackgroundSwitchKey(key) && ![EMBEDDING_ENABLED_KEY, WHOLESOME_MODE_KEY].includes(key)) ||
+            value === 'true' || value === 'false',
         ),
       { message: '开关配置必须为 true 或 false' },
     )
@@ -122,6 +131,13 @@ const importConfigSchema = z.object({
         data[ASSISTANT_PREFILL_KEY] === undefined ||
         validAssistantPrefillSetting(data[ASSISTANT_PREFILL_KEY]!),
       { message: '预填充配置无效，正文最多 8000 个字符' },
+    )
+    .refine(
+      (data) =>
+        data[DYNAMIC_CONTEXT_DEPTH_KEY] === undefined ||
+        data[DYNAMIC_CONTEXT_DEPTH_KEY] === '0' ||
+        data[DYNAMIC_CONTEXT_DEPTH_KEY] === '1',
+      { message: '动态填充深度只能为 0 或 1' },
     ),
   /** 是否覆盖已有 key (默认 true) */
   overwrite: z.boolean().default(true),
@@ -136,6 +152,65 @@ const importConfigSchema = z.object({
  */
 export function createConfigRouter(ctx: AppContext) {
   const router = new Hono()
+  router.use('*', async (c, next) => {
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) {
+      const body = c.req.method === 'DELETE' ? undefined : await c.req.json().catch(() => undefined)
+      const touchesHome =
+        c.req.param('key') === HOME_SETTINGS_KEY ||
+        c.req.path.split('/').at(-1) === HOME_SETTINGS_KEY ||
+        body?.key === HOME_SETTINGS_KEY ||
+        (Array.isArray(body?.items) &&
+          body.items.some((item: { key?: string } | null) => item?.key === HOME_SETTINGS_KEY)) ||
+        body?.data?.[HOME_SETTINGS_KEY] !== undefined
+      if (touchesHome && !ctx.clientAccess?.authenticate(c.req.raw)?.admin)
+        throw new AppError('FORBIDDEN')
+    }
+    return next()
+  })
+
+  let activatingEmbedding = false
+  let writeChain = Promise.resolve()
+  // Embedding 远程激活期间禁止另一端并发修改配置；常规配置保存走轻量串行链，避免连续点击报错。
+  router.use('*', async (c, next) => {
+    const isActivate = c.req.method === 'POST' && /\/embedding\/activate$/.test(c.req.path)
+    const mutating =
+      isActivate ||
+      c.req.method === 'PUT' ||
+      c.req.method === 'DELETE' ||
+      (c.req.method === 'POST' && /\/import$/.test(c.req.path))
+    if (!mutating) return next()
+    if (activatingEmbedding)
+      throw new AppError('RESOURCE_BUSY', {
+        message: __t('server.index-maintenance', '配置正在保存，请稍后重试'),
+      })
+    if (isActivate) {
+      activatingEmbedding = true
+      try {
+        await writeChain.catch(() => undefined)
+        await next()
+      } finally {
+        activatingEmbedding = false
+      }
+      return
+    }
+    let release!: () => void
+    const prev = writeChain
+    writeChain = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await prev.catch(() => undefined)
+    if (activatingEmbedding) {
+      release()
+      throw new AppError('RESOURCE_BUSY', {
+        message: __t('server.index-maintenance', '配置正在保存，请稍后重试'),
+      })
+    }
+    try {
+      await next()
+    } finally {
+      release()
+    }
+  })
 
   // POST /api/configs/embedding/activate — 真实验证候选Embedding配置，成功后才持久化。
   router.post('/embedding/activate', zValidator('json', activateEmbeddingSchema), async (c) => {
@@ -177,19 +252,18 @@ export function createConfigRouter(ctx: AppContext) {
       })
     }
 
-    const items = [
+    const items: Array<readonly [string, string]> = [
       ['embedding.provider', input.provider],
       ['embedding.model', input.model],
       ['embedding.dimension', String(input.dimension)],
       ['reranker.enabled', String(input.reranker.enabled)],
-    ] as const
-    for (const [key, value] of items) await ctx.configRepo.set(key, value)
-    if (input.apiBase) await ctx.configRepo.set('embedding.apiBase', input.apiBase)
-    if (input.apiKey) await ctx.configRepo.set('embedding.apiKey', input.apiKey)
-    if (input.reranker.model) await ctx.configRepo.set('reranker.model', input.reranker.model)
-    if (input.reranker.apiBase) await ctx.configRepo.set('reranker.apiBase', input.reranker.apiBase)
-    if (input.reranker.apiKey) await ctx.configRepo.set('reranker.apiKey', input.reranker.apiKey)
-    await ctx.reloadEmbeddingConfig()
+    ]
+    if (input.apiBase) items.push(['embedding.apiBase', input.apiBase])
+    if (input.apiKey) items.push(['embedding.apiKey', input.apiKey])
+    if (input.reranker.model) items.push(['reranker.model', input.reranker.model])
+    if (input.reranker.apiBase) items.push(['reranker.apiBase', input.reranker.apiBase])
+    if (input.reranker.apiKey) items.push(['reranker.apiKey', input.reranker.apiKey])
+    await commitEmbeddingConfig(ctx, items, input)
 
     return c.json({
       code: 'OK',
@@ -232,10 +306,6 @@ export function createConfigRouter(ctx: AppContext) {
   router.put('/', zValidator('json', setConfigSchema), async (c) => {
     const { key, value } = c.req.valid('json')
     await ctx.configRepo.set(key, value)
-    if (key === MEMORY_RUNTIME_CONFIG_KEY)
-      ctx.eventMemoryService.syncAdvancedRetrievalConfig(
-        await loadMemoryRuntimeConfig(ctx.configRepo),
-      )
 
     // 日志级别热更新（system.logLevel 配置变更时立即生效）
     applyLogLevelHotReload(key, value)
@@ -269,14 +339,10 @@ export function createConfigRouter(ctx: AppContext) {
       )
     }
     await ctx.configRepo.delete(key)
-    if (key === LANGUAGE_CONFIG_KEY) setLocale('zh-CN')
+    if (key === LANGUAGE_CONFIG_KEY) setLocale(getAutomaticLocale())
     for (const { prefix, method } of HOT_RELOAD_MAP) if (key.startsWith(prefix)) await ctx[method]()
-    if (key === MEMORY_RUNTIME_CONFIG_KEY)
-      ctx.eventMemoryService.syncAdvancedRetrievalConfig(
-        await loadMemoryRuntimeConfig(ctx.configRepo),
-      )
     await ctx.appManager?.notifyConfigChanged?.([key])
-    if (key === LANGUAGE_CONFIG_KEY) await ctx.gatewayHub.pushStateUpdate({ language: getLocale() })
+    if (key === LANGUAGE_CONFIG_KEY) await ctx.gatewayHub.pushStateUpdate({ language: null })
     return c.json({ code: 'OK', message: __t('server.routers', '配置 "{0}" 已删除', [key]) })
   })
 
@@ -294,8 +360,8 @@ export function createConfigRouter(ctx: AppContext) {
   router.put('/batch', zValidator('json', batchSetConfigSchema), async (c) => {
     const { items } = c.req.valid('json')
     const pendingReloads = new Set<string>()
+    await ctx.configRepo.replaceMany(items.map((item) => [item.key, item.value] as const))
     for (const item of items) {
-      await ctx.configRepo.set(item.key, item.value)
       // 日志级别热更新（批量保存时同样生效）
       applyLogLevelHotReload(item.key, item.value)
       for (const { prefix, method } of HOT_RELOAD_MAP) {
@@ -306,11 +372,6 @@ export function createConfigRouter(ctx: AppContext) {
     }
 
     // 批量完成后统一触发热更新 (每个 service 最多一次)
-    if (items.some((item) => item.key === MEMORY_RUNTIME_CONFIG_KEY)) {
-      ctx.eventMemoryService.syncAdvancedRetrievalConfig(
-        await loadMemoryRuntimeConfig(ctx.configRepo),
-      )
-    }
     for (const method of pendingReloads) {
       logger.info(__t('logs.routers', '批量配置变更，触发 {0}', [method]))
       await ctx[
@@ -354,6 +415,7 @@ export function createConfigRouter(ctx: AppContext) {
     let imported = 0
     let skipped = 0
     const changedKeys: string[] = []
+    const pendingWrites: Array<readonly [string, string]> = []
 
     for (const [key, value] of Object.entries(data)) {
       if (!overwrite) {
@@ -363,18 +425,18 @@ export function createConfigRouter(ctx: AppContext) {
           continue
         }
       }
-      await ctx.configRepo.set(key, value)
-      // 日志级别热更新（导入配置时同样生效）
+      pendingWrites.push([key, value])
       changedKeys.push(key)
-      applyLogLevelHotReload(key, value)
       imported++
     }
-
-    if (Object.prototype.hasOwnProperty.call(data, MEMORY_RUNTIME_CONFIG_KEY)) {
-      ctx.eventMemoryService.syncAdvancedRetrievalConfig(
-        await loadMemoryRuntimeConfig(ctx.configRepo),
-      )
+    if (pendingWrites.length > 0) {
+      await ctx.configRepo.replaceMany(pendingWrites)
+      for (const [key, value] of pendingWrites) {
+        // 日志级别热更新（导入配置时同样生效）
+        applyLogLevelHotReload(key, value)
+      }
     }
+
     const reloads = new Set(
       HOT_RELOAD_MAP.filter(({ prefix }) => changedKeys.some((key) => key.startsWith(prefix))).map(
         ({ method }) => method,

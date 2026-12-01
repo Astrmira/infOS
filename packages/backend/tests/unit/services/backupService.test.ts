@@ -19,6 +19,7 @@ import {
   readBackupArchive,
   readBackupRows,
   writeBackupArchive,
+  validateBackupUpload,
 } from '@infos/backend/services/backup/backupArchive'
 import {
   BACKUP_STATE,
@@ -26,7 +27,7 @@ import {
   recoverBackupRestore,
   snapshotOfflineTree,
 } from '@infos/backend/services/backup/backupStorage'
-import { mergeBackupRecords, redactBackupRow } from '@infos/backend/services/backup/backupRecords'
+import { mergeBackupRecords, recordConflicts, redactBackupRow } from '@infos/backend/services/backup/backupRecords'
 import { BackupService } from '@infos/backend/services/backup/backupService'
 import { createBackupRouter, isBackupDownloadRequest } from '@infos/backend/routers/backup.router'
 import { createAuthMiddleware } from '@infos/backend/middleware/auth'
@@ -50,6 +51,8 @@ async function withImportFixture(
     live: Database.Database
     backupId: string
   }) => Promise<void>,
+  password = '',
+  legacyCache?: { path: string; content: string },
 ) {
   const root = directory(),
     source = path.join(root, 'source')
@@ -86,11 +89,18 @@ async function withImportFixture(
     warnings: [],
   }
   const archive = path.join(root, 'backup.infos-backup')
+  if (legacyCache) {
+    const cacheBytes = Buffer.from(legacyCache.content)
+    mkdirSync(path.dirname(path.join(source, legacyCache.path)), { recursive: true })
+    writeFileSync(path.join(source, legacyCache.path), cacheBytes)
+    manifest.files.push({ path: legacyCache.path, size: cacheBytes.length,
+      sha256: createHash('sha256').update(cacheBytes).digest('hex') })
+  }
   async function* records(): AsyncGenerator<{ table: string; row: BackupRow }> {
     // 完整包保留 SQLite 文件，不重复输出逻辑记录。
     yield* []
   }
-  await writeBackupArchive(archive, manifest, source, records())
+  await writeBackupArchive(archive, manifest, source, records(), password)
   const live = new Database(path.join(root, 'infos.db'))
   live.exec("CREATE TABLE example(value TEXT); INSERT INTO example VALUES('原有内容')")
   const service = new BackupService({
@@ -117,6 +127,120 @@ async function withImportFixture(
 }
 
 describe('数据备份与恢复的关键路径', () => {
+  it('心流按会话与角色定位导入冲突，并支持跳过及替换', () => {
+    const db = createDrizzleConnection(':memory:')
+    const sqlite = db.$client
+    try {
+      sqlite.exec("INSERT INTO threads(id,agent_id) VALUES ('thread','pero'); INSERT INTO flow_states(thread_id,agent_id,current_goal) VALUES ('thread','pero','原目标')")
+      const row = { thread_id: 'thread', agent_id: 'pero', current_goal: '导入目标', private_facts: '笔记见 notes/INDEX.md' }
+      expect(recordConflicts(sqlite, 'flow_states', [row])).toBe(1)
+      mergeBackupRecords(sqlite, new Map([['flow_states', [row]]]), { conflict: 'skip', agentTargets: {} }, randomUUID())
+      expect(sqlite.prepare('SELECT current_goal FROM flow_states').get()).toEqual({ current_goal: '原目标' })
+
+      mergeBackupRecords(sqlite, new Map([['flow_states', [row]]]), { conflict: 'replace', agentTargets: {} }, randomUUID())
+
+      expect(sqlite.prepare('SELECT current_goal,private_facts FROM flow_states').all()).toEqual([
+        { current_goal: '导入目标', private_facts: '笔记见 notes/INDEX.md' },
+      ])
+    } finally { closeDrizzleConnection(db) }
+  })
+
+  it('逻辑导入重写角色设置与心流归属，结算旧据点请求并移除等待现场', () => {
+    const db = createDrizzleConnection(':memory:')
+    const sqlite = db.$client
+    try {
+      sqlite.exec("INSERT INTO threads(id,agent_id,thread_kind) VALUES ('local-main','pero','main'); INSERT INTO flow_states(thread_id,agent_id,current_goal) VALUES ('local-main','pero','当前主线')")
+      const tables = new Map<string, BackupRow[]>([
+        ['threads', [{ id: 'source-main', agent_id: 'source', thread_kind: 'main', channel: 'desktop', generation: 1 }]],
+        ['flow_states', [{ thread_id: 'source-main', agent_id: 'source', current_goal: '导入心流', private_facts: '参见记事本', revision: 3 }]],
+        ['group_chat_rooms', [{ id: 'living', name: '客厅', creator_id: 'system' }]],
+        ['group_chat_messages', [{ id: 1, room_id: 'living', sender_id: 'source', role: 'assistant', content: '历史邀请', pair_id: 'old-round',
+          metadata_json: JSON.stringify({ replyIntent: { status: 'pending', targets: [{ agentId: 'source', threadId: 'source-main', generation: 1 }], completed: [], attempts: 0 } }),
+        }]],
+        ['agent_experiences', [{ id: 1, agent_id: 'source', thread_id: 'source-main', generation: 1, source_message_id: 1, room_id: 'living', occurred_at: '2026-11-10 12:00:00' }]],
+        ['configs', [
+          { key: 'proactive.settings', value: JSON.stringify({ mode: 'off', strongholdActivity: false, agents: { source: { mode: 'companion', strongholdActivity: true } } }) },
+          { key: 'proactive.state', value: JSON.stringify({ agents: { source: { consecutiveMessages: 0, nextEligibleAt: 0,
+            waiting: { kind: 'wait_message', threadId: 'source-main', generation: 1, sourcePairId: 'old-round', afterMessageId: 1, roomId: 'living', senderId: 'user' },
+          } } }) },
+        ]],
+      ])
+
+      mergeBackupRecords(sqlite, tables, { conflict: 'replace', agentTargets: { source: 'pero' } }, randomUUID())
+
+      const imported = sqlite.prepare("SELECT id,thread_kind FROM threads WHERE id!='local-main'").get() as { id: string; thread_kind: string }
+      expect(imported.thread_kind).toBe('side')
+      expect(sqlite.prepare('SELECT thread_id,agent_id,current_goal FROM flow_states ORDER BY current_goal').all()).toEqual([
+        { thread_id: imported.id, agent_id: 'pero', current_goal: '导入心流' },
+        { thread_id: 'local-main', agent_id: 'pero', current_goal: '当前主线' },
+      ])
+      const settings = JSON.parse((sqlite.prepare("SELECT value FROM configs WHERE key='proactive.settings'").get() as { value: string }).value)
+      expect(settings.agents).toEqual({ pero: { mode: 'companion', strongholdActivity: true } })
+      const state = JSON.parse((sqlite.prepare("SELECT value FROM configs WHERE key='proactive.state'").get() as { value: string }).value)
+      expect(state.agents).toEqual({ pero: { consecutiveMessages: 0, nextEligibleAt: 0 } })
+      const scene = sqlite.prepare('SELECT id,metadata_json FROM group_chat_messages').get() as { id: number; metadata_json: string }
+      expect(JSON.parse(scene.metadata_json).replyIntent.status).toBe('completed')
+      expect(sqlite.prepare('SELECT agent_id,thread_id,source_message_id FROM agent_experiences').get()).toEqual({
+        agent_id: 'pero', thread_id: imported.id, source_message_id: scene.id,
+      })
+    } finally { closeDrizzleConnection(db) }
+  })
+
+  it.each([
+    { path: 'client-language.txt', content: 'en-US' },
+    { path: 'client-default-agent.txt', content: 'pero' },
+    { path: 'agent_pero/rnn_desktop.bin', content: '旧隐状态' },
+    { path: 'shared/rnn_mingru.bin', content: '旧循环权重' },
+  ])('旧完整备份中的 $path 可以通过完整校验并预览', async (cache) => {
+    await withImportFixture(async ({ service, archive }) => {
+      const preview = await service.previewFile(archive)
+      expect(preview.manifest.files).toEqual(expect.arrayContaining([
+        expect.objectContaining({ path: cache.path, size: Buffer.byteLength(cache.content) }),
+      ]))
+    }, '', cache)
+  })
+
+  it('加密备份缺口令或口令错误时在预约前拒绝，修正后仍使用同一原文件', async () => {
+    await withImportFixture(async ({ service, router, archive, live }) => {
+      const bytes = readFileSync(archive)
+      const prefix = bytes.subarray(0, 12 + 4096 + 10).toString('base64')
+      const begin = (password: string) =>
+        router.request('/imports', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ size: bytes.length, prefix, password }),
+        })
+      const missing = await begin('')
+      expect(missing.status).toBe(400)
+      expect((await missing.json()).message).toBe('请输入备份口令')
+      const wrong = await begin('错误口令')
+      expect(wrong.status).toBe(400)
+      expect((await wrong.json()).message).toBe('备份口令不正确或文件头已损坏，请检查后重试')
+      expect(service.imports.current()).toBeNull()
+      const accepted = await begin('正确的备份口令')
+      expect(accepted.status).toBe(200)
+      expect((await accepted.json()).data).toMatchObject({ phase: 'uploading', receivedBytes: 0 })
+      expect(live.prepare('SELECT value FROM example').pluck().get()).toBe('原有内容')
+    }, '正确的备份口令')
+  })
+
+  it('未加密备份无需口令，预检通过仍不能绕过最终的整包完整性校验', async () => {
+    await withImportFixture(async ({ archive }) => {
+      const bytes = readFileSync(archive)
+      await expect(
+        validateBackupUpload(bytes.subarray(0, 4118), bytes.length, ''),
+      ).resolves.toBeUndefined()
+      const corrupted = Buffer.from(bytes)
+      corrupted[corrupted.length - 1] = corrupted[corrupted.length - 1]! ^ 0xff
+      const file = path.join(directory(), 'corrupt.infos-backup')
+      writeFileSync(file, corrupted)
+      await expect(
+        validateBackupUpload(corrupted.subarray(0, 4118), corrupted.length, ''),
+      ).resolves.toBeUndefined()
+      await expect(readBackupArchive(file, path.join(directory(), 'unpack'))).rejects.toThrow()
+    })
+  })
+
   it('下载票据必须经过鉴权签发，文件只允许下载一次', async () => {
     const root = directory(),
       file = path.join(root, 'download.infos-backup')
@@ -262,6 +386,70 @@ describe('数据备份与恢复的关键路径', () => {
       expect(() => service.imports.begin(10, '')).toThrow('BACKUP_BUSY')
       expect(service.imports.cancel(cancelled.id).phase).toBe('cancelled')
       expect(service.imports.active).toBe(false)
+    })
+  })
+
+  it('分片中断回退到已确认位置，重试和丢失响应不重复写入备份', async () => {
+    await withImportFixture(async ({ service, router, archive, backupId, live }) => {
+      const bytes = readFileSync(archive)
+      const state = service.imports.begin(bytes.length, '')
+      expect(state.uploadChunkBytes).toBe(1024 ** 2)
+      const split = 128
+      const send = (start: number, end: number) =>
+        router.request(`/imports/${state.id}/content`, {
+          method: 'PUT',
+          headers: { 'Content-Range': `bytes ${start}-${end - 1}/${bytes.length}` },
+          body: new Blob([new Uint8Array(bytes.subarray(start, end))]),
+        })
+      expect((await send(0, split)).status).toBe(202)
+      // 丢失首片响应后重发同一片，不能追加第二份内容。
+      expect((await send(0, split)).status).toBe(202)
+      const upload = path.join(service.root, 'work', `${state.id}.upload`)
+      expect(readFileSync(upload)).toEqual(bytes.subarray(0, split))
+      let reads = 0
+      const interrupted = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (reads++ === 0) controller.enqueue(new Uint8Array(bytes.subarray(split, split + 16)))
+          else controller.error(new Error('模拟代理中断上传'))
+        },
+      })
+      await expect(
+        service.imports.receive(state.id, interrupted, {
+          offset: split,
+          length: bytes.length - split,
+          total: bytes.length,
+        }),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      expect(service.imports.get(state.id)).toMatchObject({
+        phase: 'uploading',
+        receivedBytes: split,
+      })
+      expect(readFileSync(upload)).toEqual(bytes.subarray(0, split))
+      expect((await send(split, bytes.length)).status).toBe(202)
+      // 最终片的确认响应同样允许丢失；预览和原始业务数据不受重复请求影响。
+      expect((await send(split, bytes.length)).status).toBe(202)
+      await vi.waitFor(() => expect(service.imports.get(state.id).phase).toBe('ready'), {
+        timeout: 10_000,
+      })
+      expect(service.imports.get(state.id).preview?.manifest.id).toBe(backupId)
+      expect(live.prepare('SELECT value FROM example').get()).toEqual({ value: '原有内容' })
+    })
+  })
+
+  it('分片间取消会清理已上传的暂存文件并释放导入名额', async () => {
+    await withImportFixture(async ({ service, router, archive }) => {
+      const bytes = readFileSync(archive)
+      const state = service.imports.begin(bytes.length, '')
+      const response = await router.request(`/imports/${state.id}/content`, {
+        method: 'PUT',
+        headers: { 'Content-Range': `bytes 0-15/${bytes.length}` },
+        body: new Blob([new Uint8Array(bytes.subarray(0, 16))]),
+      })
+      expect(response.status).toBe(202)
+      service.imports.cancel(state.id)
+      await vi.waitFor(() => expect(service.imports.get(state.id).phase).toBe('cancelled'))
+      expect(service.imports.active).toBe(false)
+      expect(existsSync(path.join(service.root, 'work', `${state.id}.upload`))).toBe(false)
     })
   })
 

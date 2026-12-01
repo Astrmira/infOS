@@ -46,6 +46,7 @@ const STYLE_FALLBACK: Record<string, { icon: string; color: string }> = {
   script: { icon: 'code', color: 'purple' },
   screen: { icon: 'image', color: 'pink' },
   reminder: { icon: 'clock', color: 'orange' },
+  state: { icon: 'heart', color: 'pink' },
   task: { icon: 'check', color: 'green' },
   skill: { icon: 'puzzle', color: 'purple' },
   social: { icon: 'chat', color: 'green' },
@@ -61,7 +62,7 @@ const FALLBACK_TOOL_STYLE: Record<string, string> = {
   edit_file: 'edit',
   write_file: 'edit',
   read_file: 'read',
-  read_image: 'read',
+  read_image: 'screen',
   read_file_range: 'read',
   browser_get_content: 'read',
   code_search: 'search',
@@ -79,6 +80,8 @@ const FALLBACK_TOOL_STYLE: Record<string, string> = {
   terminal_kill: 'terminal',
   terminal_close: 'terminal',
   web_fetch: 'web',
+  web_search: 'search',
+  search_chat_history: 'search',
   browser_open_url: 'browser',
   browser_click: 'browser',
   browser_type: 'browser',
@@ -94,6 +97,8 @@ const FALLBACK_TOOL_STYLE: Record<string, string> = {
   suggest_next_step: 'task',
   list_reminders: 'reminder',
   cancel_reminder: 'reminder',
+  update_state: 'state',
+  update_flow_state: 'state',
   finish_task: 'task',
   load_skill: 'skill',
   social_notify_owner: 'social',
@@ -101,7 +106,12 @@ const FALLBACK_TOOL_STYLE: Record<string, string> = {
   stronghold_list_rooms: 'stronghold',
   stronghold_get_room_info: 'stronghold',
   stronghold_set_environment: 'stronghold',
+  stronghold_summon_agents: 'stronghold',
   stronghold_call_butler: 'stronghold',
+  home_shelf: 'stronghold',
+  home_map: 'stronghold',
+  home_card: 'stronghold',
+  home_files: 'file',
   get_system_info: 'system',
   open_application: 'system',
   get_active_windows: 'system',
@@ -167,6 +177,48 @@ export async function resolveToolDisplay(name: string): Promise<AgentToolDisplay
 }
 
 const FALLBACK_TOOL_LABEL: Record<string, string> = {
+  get conversation() {
+    return __t('common.tools', '主线交流')
+  },
+  get home_declare() {
+    return __t('common.tools', '声明行动范围')
+  },
+  get home_files() {
+    return __t('common.tools', '家的文件通道')
+  },
+  get home_shelf() {
+    return __t('common.tools', '置物架')
+  },
+  get home_map() {
+    return __t('common.tools', '家的地图')
+  },
+  get home_card() {
+    return __t('common.tools', '卡片互动')
+  },
+  get shell_layout() {
+    return __t('common.tools', '查看 infOS 窗口布局')
+  },
+  get shell_window() {
+    return __t('common.tools', '调整 infOS 窗口')
+  },
+  get shell_theme() {
+    return __t('common.tools', '管理 infOS 主题')
+  },
+  get shell_card() {
+    return __t('common.tools', '管理 infOS 桌面卡片')
+  },
+  get shell_fence() {
+    return __t('common.tools', '整理桌面收纳框')
+  },
+  get desktop_plan() {
+    return __t('common.tools', '申请任务预批')
+  },
+  get desktop_safety() {
+    return __t('common.tools', '查看或调整桌面操作权限')
+  },
+  get desktop_direct() {
+    return __t('common.tools', '剪贴板与媒体键')
+  },
   get send_file() {
     return __t('ui.tools', '发送文件')
   },
@@ -236,6 +288,18 @@ const FALLBACK_TOOL_LABEL: Record<string, string> = {
   },
   get web_fetch() {
     return __t('ui.tools', '获取网页')
+  },
+  get web_search() {
+    return __t('common.tools', '联网搜索')
+  },
+  get search_chat_history() {
+    return __t('common.tools', '查聊天原文')
+  },
+  get deepwiki_query() {
+    return __t('common.tools', '查询代码仓库')
+  },
+  get sciverse_search() {
+    return __t('common.tools', '检索学术资料')
   },
   get browser_open_url() {
     return __t('ui.tools', '打开网页')
@@ -325,6 +389,9 @@ const FALLBACK_TOOL_LABEL: Record<string, string> = {
   get update_state() {
     return __t('ui.tools', '更新角色状态')
   },
+  get update_flow_state() {
+    return __t('ui.tools', '整理心流')
+  },
   get load_skill() {
     return __t('ui.tools', '加载技能')
   },
@@ -358,14 +425,30 @@ const FALLBACK_TOOL_LABEL: Record<string, string> = {
 }
 
 /** 工具名 → 显示名；任何情况下都不向用户暴露 snake_case 函数标识。 */
-export function toolDisplayLabel(name: string, display?: AgentToolDisplay): string {
-  if (display?.label) return __t('common.tools', display.label)
+export function toolDisplayLabel(name: string, display?: AgentToolDisplay, label?: string): string {
+  const source = display?.labelKey || label || display?.label
+  if (source) return __t('common.tools', source)
   if (FALLBACK_TOOL_LABEL[name]) return FALLBACK_TOOL_LABEL[name]
   return name
     .split(/[_-]+/)
     .filter(Boolean)
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
     .join(' ')
+}
+
+export function toolListLabel(tool: {
+  name: string
+  display?: AgentToolDisplay
+  label?: string
+}): string {
+  return toolDisplayLabel(tool.name, tool.display, tool.label)
+}
+
+export function toolListDescription(tool: {
+  display?: AgentToolDisplay
+  description: string
+}): string {
+  return __t('common.tools', tool.display?.descriptionKey || tool.description)
 }
 
 /** 工具名 → 图标（display.icon 优先，缺省回退 tool） */
@@ -383,4 +466,22 @@ export function toolDisplayColor(display?: AgentToolDisplay): string {
 export function toolDisplayColorSoft(display?: AgentToolDisplay): string {
   const semantic = display?.color || 'pink'
   return TOOL_COLOR_CSS[semantic]?.soft ?? FALLBACK_COLOR.soft
+}
+
+/** 语义色名 → 主色/软底令牌对 */
+export function toolColorTokens(semantic?: string): { solid: string; soft: string } {
+  return TOOL_COLOR_CSS[semantic || 'pink'] ?? FALLBACK_COLOR
+}
+
+/** 同步读取工具足迹摘要（优先命中已缓存 API 元数据，否则回退内置样式表，避免折叠条闪烁） */
+export function peekToolDisplay(name: string): { icon: string; color: string; label: string } {
+  if (!loaded) void ensureLoaded()
+  const fromApi = metaByTool.get(name) ?? resolvedCache.get(name)
+  const style = fromApi?.style ?? FALLBACK_TOOL_STYLE[name]
+  const fallback = (style ? STYLE_FALLBACK[style] : STYLE_FALLBACK.generic) ?? STYLE_FALLBACK.generic!
+  return {
+    icon: fromApi?.icon || fallback.icon || 'tool',
+    color: fromApi?.color || fallback.color || 'pink',
+    label: toolDisplayLabel(name, fromApi),
+  }
 }

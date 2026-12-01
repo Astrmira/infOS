@@ -40,6 +40,7 @@ export interface LlmModel {
   returnNativeReasoning: boolean
   wireApi: 'chat_completions' | 'responses'
   reasoningDialect: 'auto' | 'openai' | 'deepseek' | 'openrouter' | 'generic'
+  assistantPrefill: 'auto' | 'supported' | 'unsupported'
   stream: boolean
   enableVision: boolean
   enableAudioInput: boolean
@@ -60,12 +61,25 @@ export type ModelTab = 'llm' | 'vector'
 /** 任务槽元数据（供前端 UI 使用） */
 export const TASK_SLOTS = [
   {
+    key: 'background_task',
+    get label() {
+      return __t('ui.settings', '后台任务')
+    },
+    get description() {
+      return __t('ui.settings', '执行交给伙伴的后台任务')
+    },
+    icon: 'briefcase',
+  },
+  {
     key: 'approval',
     get label() {
       return __t('ui.settings', '工具审批')
     },
     get description() {
-      return __t('ui.settings', '自动审批终端操作与工作区外删除；未指派时跟随主模型')
+      return __t(
+        'ui.settings',
+        '自动审批模式下判断其他需审批的操作（终端与高危操作仍由你确认）；未指派时跟随主模型',
+      )
     },
     icon: 'check',
   },
@@ -98,6 +112,26 @@ export const TASK_SLOTS = [
       return __t('ui.settings', '关联相近经历、修正内容并减少重复记忆')
     },
     icon: 'link',
+  },
+  {
+    key: 'expression_learning',
+    get label() {
+      return __t('ui.settings', '学说话习惯')
+    },
+    get description() {
+      return __t('ui.settings', '从你的批注和纠正里总结规律，写进说话手册；未指派时跟随主模型')
+    },
+    icon: 'edit',
+  },
+  {
+    key: 'watch_along',
+    get label() {
+      return __t('ui.settings', '陪看和主动开口')
+    },
+    get description() {
+      return __t('ui.settings', '陪看插话和感知叫醒都用它。选个快的，她开口才及时；未指派时跟随主模型')
+    },
+    icon: 'eye',
   },
   {
     key: 'social_scorer',
@@ -137,6 +171,7 @@ function toLlmModel(item: ModelConfigItem): LlmModel {
     returnNativeReasoning: item.returnNativeReasoning ?? false,
     wireApi: item.wireApi ?? 'chat_completions',
     reasoningDialect: item.reasoningDialect ?? 'auto',
+    assistantPrefill: item.assistantPrefill ?? 'auto',
     stream: item.stream ?? true,
     enableVision: item.enableVision ?? false,
     enableAudioInput: item.enableAudioInput ?? false,
@@ -254,6 +289,7 @@ export function useModelConfig() {
     returnNativeReasoning: false,
     wireApi: 'chat_completions',
     reasoningDialect: 'auto',
+    assistantPrefill: 'auto',
     stream: true,
     enableVision: false,
     enableAudioInput: false,
@@ -375,11 +411,15 @@ export function useModelConfig() {
   const rerankerApiBase = ref('')
   const rerankerApiKey = ref('')
   const isSavingVector = ref(false)
+  const embeddingActivationRevision = ref(0)
   const embeddingActivationResult = ref<{
     status: 'success' | 'error'
     message: string
     durationMs?: number
   } | null>(null)
+  watch([embeddingModelId, embeddingDimension], () => {
+    embeddingActivationResult.value = null
+  })
 
   // ── 多模态转述配置 ──
   const relayEnabled = ref(false)
@@ -653,6 +693,7 @@ export function useModelConfig() {
         returnNativeReasoning: false,
         wireApi: 'chat_completions',
         reasoningDialect: 'auto',
+        assistantPrefill: 'auto',
         stream: true,
         enableVision: false,
         enableAudioInput: false,
@@ -688,7 +729,7 @@ export function useModelConfig() {
         notify.toast(__t('ui.settings', '模型 "{0}" 已添加', [payload.name]), 'success')
       }
       isEditorOpen.value = false
-      await fetchModels()
+      await Promise.all([fetchModels(), fetchMainModel()])
       window.dispatchEvent(new CustomEvent('infos:model-capabilities-changed'))
     } catch (e) {
       error.value = (e as Error).message
@@ -920,14 +961,16 @@ export function useModelConfig() {
       })
       const result = response.data
       if (!result) throw new Error('后端未返回Embedding激活结果')
+      embeddingActivationRevision.value++
       embeddingActivationResult.value = {
         status: 'success',
         durationMs: result.durationMs,
         get message() {
-          return __t('ui.settings', '激活成功：{0} 维，调用耗时 {1} ms', [
-            result.dimension,
-            result.durationMs,
-          ])
+          return __t(
+            'ui.index-maintenance',
+            '激活成功：{0} 维，调用耗时 {1} ms。旧维度索引请重建后使用。',
+            [result.dimension, result.durationMs],
+          )
         },
       }
       notify.toast(embeddingActivationResult.value.message, 'success')
@@ -1098,6 +1141,7 @@ export function useModelConfig() {
     rerankerApiKey,
     isSavingVector,
     embeddingActivationResult,
+    embeddingActivationRevision,
     saveVectorConfig,
     // 向量远程模型列表
     remoteEmbeddingModels,
