@@ -15,6 +15,11 @@ concurrency:
 jobs:
   details:
     name: Contribution details
+    # 用 PR 作者判断，维护者更新机器人分支时也沿用同一规则。
+    if: >-
+      ${{ !(github.event.pull_request.user.login == 'dependabot[bot]' &&
+            github.event.pull_request.head.repo.id == github.event.repository.id &&
+            startsWith(github.event.pull_request.head.ref, 'dependabot/')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
