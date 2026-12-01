@@ -56,6 +56,9 @@ export type AgentUpdatePayload = Pick<
 /** 工具显示元数据（后端 manifest display 字段透传，前端 ReAct 轨迹区渲染用） */
 export interface AgentToolDisplay {
   label?: string
+  description?: string
+  labelKey?: string
+  descriptionKey?: string
   icon?: string
   color?: string
   style?: string
@@ -69,6 +72,8 @@ export interface AgentTool {
   channels?: AgentChannel[]
   locked?: boolean
   display?: AgentToolDisplay
+  /** 子应用工具的来源；仅子应用启动后动态注册的工具携带。 */
+  source?: { kind: 'application'; appId: string; appName: string }
 }
 
 export interface AgentSkillOption {
@@ -100,6 +105,26 @@ export interface AgentPackageExport {
 }
 
 export const agentApi = {
+  previewCard: (file: File) => {
+    const data = new FormData()
+    data.append('file', file)
+    return apiClient.post<AgentCardPreview>('/agents/cards/preview', data)
+  },
+  importCard: (file: File, mode: 'create' | 'overwrite' | 'new') => {
+    const data = new FormData()
+    data.append('file', file)
+    data.append('mode', mode)
+    return apiClient.post<{ id: string; name: string }>(`/agents/cards/import`, data)
+  },
+  exportCard: (id: string, format: 'png' | 'zip', cover?: Blob) => {
+    const data = new FormData()
+    data.append('format', format)
+    if (cover) data.append('cover', cover, 'cover.png')
+    return apiClient.post<{ fileName: string; contentBase64: string }>(
+      `/agents/${encodeURIComponent(id)}/card/export`,
+      data,
+    )
+  },
   /** 获取所有 Agent */
   list: () => apiClient.get<AgentListItem[]>('/agents'),
 
@@ -175,6 +200,13 @@ export const agentApi = {
   /** 启用或关闭角色的主动陪伴调度。 */
   setCompanionState: (agentId: string, enabled: boolean) =>
     apiClient.put<CompanionStateResponse>(`/agents/${agentId}/companion`, { enabled }),
+}
+
+export interface AgentCardPreview {
+  agentId: string
+  name: string
+  exists: boolean
+  avatar: string
 }
 
 /** 角色陪伴调度状态。 */

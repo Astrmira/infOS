@@ -9,8 +9,42 @@ const context = {
   threadId: 'thread-1',
   channel: 'desktop',
 }
+const desktopScope = {
+  profileId: 'desktop',
+  sessionId: '["thread-1",null]',
+  principalId: 'pero',
+}
 
 describe('Browser Tool ABI', () => {
+  it('账号范围由可信工具现场覆盖，模型不能切换其他账号的浏览器', async () => {
+    const invoke = vi.fn(async (_operation: string, _input: unknown) => ({}))
+    const tools = createBrowserToolContributions({
+      offer: { operations: ['open'] },
+      invoke,
+    } as unknown as BoundCapabilityPort)
+    const open = tools.find((tool) => tool.definition.name === 'browser_open_url')!
+    await open.handler(
+      { url: 'example.com', __browserScope: { profileId: 'foreign' } },
+      {
+        ...context,
+        browserScope: { profileId: 'qq:owner', sessionId: 'owner-dm' },
+      },
+    )
+    expect(invoke).toHaveBeenCalledWith(
+      'open',
+      {
+        url: 'https://example.com',
+        __browserScope: { profileId: 'qq:owner', sessionId: 'owner-dm', principalId: 'pero' },
+      },
+      expect.any(Object),
+      undefined,
+    )
+    await open.handler({ url: 'example.com', __browserScope: { profileId: 'foreign' } }, context)
+    expect(invoke.mock.calls.at(-1)![1]).toEqual({
+      url: 'https://example.com',
+      __browserScope: desktopScope,
+    })
+  })
   it('等待工具将取消信号交给能力端，取消观察不会继续打开网页', async () => {
     const parent = new AbortController()
     const invoke = vi.fn(async () => {
@@ -26,7 +60,12 @@ describe('Browser Tool ABI', () => {
       open.handler({ url: 'example.com' }, { ...context, signal: parent.signal }),
     ).rejects.toThrow('父任务已停止')
     expect(invoke).toHaveBeenCalledTimes(1)
-    expect(invoke.mock.calls[0]).toEqual(['inspect', {}, expect.any(Object), parent.signal])
+    expect(invoke.mock.calls[0]).toEqual([
+      'inspect',
+      { __browserScope: desktopScope },
+      expect.any(Object),
+      parent.signal,
+    ])
   })
 
   it('应通过 Bound Port 调用并发布观察结果', async () => {
@@ -40,7 +79,7 @@ describe('Browser Tool ABI', () => {
     const result = await open.handler({ url: 'example.com' }, context)
     expect(invoke).toHaveBeenCalledWith(
       'open',
-      { url: 'https://example.com' },
+      { url: 'https://example.com', __browserScope: desktopScope },
       expect.objectContaining({ principalId: 'pero' }),
       undefined,
     )
@@ -49,14 +88,71 @@ describe('Browser Tool ABI', () => {
   })
 
   it('网页截图应转换为统一多模态截图结构', async () => {
+    const coordinateContext = {
+      screenshotId: 'crop-2',
+      targetId: 'tab-1',
+      generation: 3,
+      coordinateSpace: 'screenshot',
+      sourceCoordinateSpace: 'viewport-css',
+      screenshotWidth: 800,
+      screenshotHeight: 400,
+      bounds: { x: 200, y: 100, width: 400, height: 200 },
+    }
+    const invoke = vi.fn().mockResolvedValue({
+      output: {
+        result: {
+          base64: 'YWJj',
+          mimeType: 'image/png',
+          screenshotId: 'crop-2',
+          referenceScreenshotId: 'full-1',
+          coordinateContext,
+        },
+      },
+    })
     const tools = createBrowserToolContributions({
-      invoke: vi.fn().mockResolvedValue({
-        output: { result: { base64: 'YWJj', mimeType: 'image/png' } },
-      }),
+      invoke,
     } as unknown as BoundCapabilityPort)
     const screenshot = tools.find((tool) => tool.definition.name === 'browser_screenshot')!
-    const output = JSON.parse(String(await screenshot.handler({}, context)))
+    const input = { screenshotId: 'full-1', region: { x: 200, y: 100, width: 400, height: 200 } }
+    const output = JSON.parse(String(await screenshot.handler(input, context)))
+    expect(invoke).toHaveBeenCalledWith(
+      'screenshot',
+      {
+        ...input,
+        __browserScope: desktopScope,
+        __screenshotCaller: JSON.stringify(['pero', context.threadId]),
+      },
+      expect.any(Object),
+      undefined,
+    )
+    expect(output).toMatchObject({ screenshotId: 'crop-2', referenceScreenshotId: 'full-1' })
     expect(output.screenshots[0].dataUri).toBe('data:image/png;base64,YWJj')
+    expect(output.screenshots[0].coordinateContext).toEqual(coordinateContext)
+  })
+
+  it('局部截图坐标通过原交互入口传递，不改写为元素定位', async () => {
+    const invoke = vi.fn().mockResolvedValue({ dispatched: true })
+    const tools = createBrowserToolContributions({
+      invoke,
+    } as unknown as BoundCapabilityPort)
+    const interact = tools.find((tool) => tool.definition.name === 'browser_interact')!
+    await interact.handler({ action: 'click', screenshotId: 'crop-2', x: 80, y: 40 }, context)
+    expect(invoke).toHaveBeenCalledWith(
+      'nativeClick',
+      {
+        action: 'click',
+        screenshotId: 'crop-2',
+        x: 80,
+        y: 40,
+        target: undefined,
+        handle: undefined,
+        allowOccluded: false,
+        __browserScope: desktopScope,
+        __screenshotCaller: JSON.stringify(['pero', context.threadId]),
+      },
+      expect.objectContaining({ principalId: 'pero' }),
+      undefined,
+    )
   })
 
   it('网页局部图片应转换为统一多模态截图结构', async () => {

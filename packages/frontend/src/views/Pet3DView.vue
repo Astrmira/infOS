@@ -8,6 +8,7 @@ import '@infos/shared/i18n/catalogs/petActivity'
 import BedrockAvatar from '../components/avatar/BedrockAvatar.vue'
 import PetOverlayUI from '../components/pet/PetOverlayUI.vue'
 import { usePetWindow } from '../composables/pet/usePetWindow'
+import { useHomeCardReaction } from '../composables/pet/useHomeCardReaction'
 import { useWindowVisibility } from '../composables/main/useWindowVisibility'
 import { usePetGateway } from '../composables/pet/usePetGateway'
 import { usePetVoice } from '../composables/pet/usePetVoice'
@@ -86,6 +87,12 @@ const {
   selectPrincipal,
 } = usePetGateway()
 const { attention, attentionKey, attentionKind, attentionTarget } = usePetAttention(activeAgentId)
+useHomeCardReaction({
+  agentId: activeAgentId,
+  visible: windowVisible,
+  busy: () => isDragging.value || speaking.value,
+  element: () => (avatarRef.value?.$el instanceof HTMLElement ? avatarRef.value.$el : undefined),
+})
 const reaction = ref('')
 const replyText = ref('')
 const transientHint = ref('')
@@ -384,9 +391,12 @@ async function onModelChange(path: string, complete: (success: boolean, message?
     if (success) {
       currentManifestPath.value = path
     }
-    complete(success, success ? undefined : '模型尚未就绪或加载失败')
+    complete(
+      success,
+      success ? undefined : avatarRef.value?.loadError || __t('ui.avatar', '模型尚未就绪'),
+    )
   } catch (error) {
-    complete(false, error instanceof Error ? error.message : '模型加载失败')
+    complete(false, error instanceof Error ? error.message : __t('ui.avatar', '模型加载失败'))
   }
 }
 function keydown(event: KeyboardEvent) {
@@ -542,6 +552,7 @@ onUnmounted(() => {
       :agent-id="activeAgentId"
       :thread-id="activeSessionId"
       :thread-title="activeThread?.title"
+      :thread-kind="activeThread?.threadKind"
       :switching="switching"
       :attention="attention"
       :attention-key="attentionKey"

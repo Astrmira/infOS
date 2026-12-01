@@ -6,6 +6,8 @@ import { createDrizzleConnection, closeDrizzleConnection } from '@infos/backend/
 import { factMemoryOperations, factObjects, factRecords } from '@infos/backend/database/schema'
 import { MemoryStoreRegistry } from '@infos/backend/repositories/storeRegistry'
 import { FactsRepository } from '@infos/backend/repositories/facts.repo'
+import { ThreadRepository } from '@infos/backend/repositories/thread.repo'
+import { threads } from '@infos/backend/database/schema'
 
 const roots: string[] = []
 afterEach(() => {
@@ -25,6 +27,254 @@ function fixture() {
   const stores = new MemoryStoreRegistry(resolver as never, 4)
   return { db, stores, repo: new FactsRepository(db, stores) }
 }
+
+describe('事实的归档还原', () => {
+  it('主线在异步准备期间重置时拒绝旧代次写入，事实和操作回执保持一致', async () => {
+    const { db, stores, repo } = fixture()
+    try {
+      db.insert(threads).values({ id: 'memory-main', agentId: 'pero', threadKind: 'main' }).run()
+      const authority = new ThreadRepository(db)
+      const saving = repo.write({
+        standardName: '准备期间的对象', statement: '旧代次中的信息',
+        observedAt: '2026-11-09T00:00:00Z', createdByAgentId: 'pero', operationId: 'stale-main-write',
+        assertCurrent: () => authority.assertMainMemoryWrite('memory-main', 'pero', 1),
+      })
+      const rejected = expect(saving).rejects.toThrow('主会话')
+      await authority.resetMainThread('memory-main')
+      await rejected
+      expect(db.select().from(factRecords).all()).toEqual([])
+      expect(db.select().from(factObjects).all()).toEqual([])
+      expect(db.select().from(factMemoryOperations).all()).toEqual([])
+      expect((await repo.query('准备期间的对象')).exactMatch).toBeUndefined()
+    } finally {
+      stores.closeAll()
+      closeDrizzleConnection(db)
+    }
+  })
+  it('自动召回匹配对象和别名，只返回有效事实，无关问题不取零分候选', async () => {
+    const { db, stores, repo } = fixture()
+    try {
+      expect(repo.hasActiveFacts()).toBe(false)
+      const old = await repo.write({
+        standardName: '小林',
+        aliases: ['林同学'],
+        statement: '喜欢红茶',
+        observedAt: '2026-10-25T01:00:00Z',
+        createdByAgentId: 'pero',
+      })
+      expect(repo.hasActiveFacts()).toBe(true)
+      expect(repo.recall('林同学喜欢什么饮料？').map((item) => item.id)).toContain(old.id)
+      expect(repo.recall('量子纠缠与宇宙膨胀的关系')).toEqual([])
+      const current = await repo.supersede(old.objectId, old.id, {
+        statement: '喜欢绿茶',
+        observedAt: old.observedAt,
+        createdByAgentId: 'pero',
+      })
+      expect(repo.recall('小林的饮料偏好').map((item) => item.id)).toEqual([current.id])
+      await repo.retractFact(current.id)
+      expect(repo.hasActiveFacts()).toBe(false)
+      expect(repo.recall('小林的偏好')).toEqual([])
+    } finally {
+      stores.closeAll()
+      closeDrizzleConnection(db)
+    }
+  })
+  it('撤回后还原同一记录，保留原始时间、来源与记录者，恢复查询', async () => {
+    const { db, stores, repo } = fixture()
+    try {
+      const fact = await repo.write({
+        standardName: '小林',
+        statement: '喜欢红茶',
+        source: '对话',
+        createdByAgentId: 'pero',
+        observedAt: '2026-10-21T04:00:00.000Z',
+      })
+      await repo.retractFact(fact.id, 'retract-before-restore')
+      expect((await repo.query('小林')).exactMatch?.activeFacts).toEqual([])
+      await repo.restoreFact(fact.id, 'restore-once')
+      expect((await repo.query('小林')).exactMatch?.activeFacts).toEqual([fact])
+      await repo.retractFact(fact.id, 'retract-after-restore')
+      await repo.restoreFact(fact.id, 'restore-once')
+      expect((await repo.query('小林')).exactMatch?.activeFacts).toEqual([])
+      await repo.restoreFact(fact.id, 'restore-again')
+      await repo.retractFact(fact.id, 'retract-before-restore')
+      expect((await repo.query('小林')).exactMatch?.activeFacts).toEqual([fact])
+    } finally {
+      stores.closeAll()
+      closeDrizzleConnection(db)
+    }
+  })
+
+  it('版本替代不能还原，永久删除后连旧还原操作也不能重建记录', async () => {
+    const { db, stores, repo } = fixture()
+    try {
+      const old = await repo.write({
+        standardName: '偏好',
+        statement: '红茶',
+        observedAt: '2026-10-21T04:00:00.000Z',
+        createdByAgentId: 'pero',
+      })
+      const current = await repo.supersede(old.objectId, old.id, {
+        statement: '绿茶',
+        observedAt: old.observedAt,
+        createdByAgentId: 'pero',
+      })
+      await expect(repo.restoreFact(old.id)).rejects.toThrow('ARCHIVE_RESTORE_CONFLICT')
+      await repo.retractFact(current.id)
+      await repo.restoreFact(current.id, 'restore-before-delete')
+      await repo.deleteFact(current.id)
+      await expect(repo.restoreFact(current.id)).rejects.toThrow('ARCHIVE_RESTORE_NOT_FOUND')
+      await expect(repo.restoreFact(current.id, 'restore-before-delete')).rejects.toThrow(
+        'ARCHIVE_RESTORE_NOT_FOUND',
+      )
+      expect((await repo.query('偏好')).exactMatch?.activeFacts).toEqual([])
+    } finally {
+      stores.closeAll()
+      closeDrizzleConnection(db)
+    }
+  })
+
+  it('TDB 写入中断可重试，但稍后的永久遗忘标记阻止还原重放', async () => {
+    const { db, stores, repo } = fixture()
+    try {
+      const fact = await repo.write({
+        standardName: '行程',
+        statement: '周五复盘',
+        observedAt: '2026-10-21T04:00:00.000Z',
+        createdByAgentId: 'pero',
+      })
+      await repo.retractFact(fact.id)
+      const store = stores.getSharedStore('facts')
+      const update = vi.spyOn(store, 'updatePayload').mockImplementationOnce(() => {
+        throw new Error('模拟磁盘故障')
+      })
+      await expect(repo.restoreFact(fact.id, 'restore-failure')).rejects.toThrow('模拟磁盘故障')
+      update.mockRestore()
+      await repo.restoreFact(fact.id)
+      await repo.restoreFact(fact.id, 'restore-failure')
+      expect((await repo.query('行程')).exactMatch?.activeFacts).toEqual([fact])
+      repo.setPrivacyPolicy(
+        {
+          deleted: (_kind: string, id: string) => id === fact.id,
+          assertPayload: () => {
+            throw new Error('已永久遗忘')
+          },
+        } as never,
+        vi.fn(),
+      )
+      await expect(repo.restoreFact(fact.id)).rejects.toThrow('ARCHIVE_RESTORE_NOT_FOUND')
+      await expect(repo.restoreFact(fact.id, 'restore-failure')).rejects.toThrow('已永久遗忘')
+    } finally {
+      stores.closeAll()
+      closeDrizzleConnection(db)
+    }
+  })
+})
+
+describe('事实的人工修订', () => {
+  it('保留原记录者、观察时间与历史关系，人工修改单独留痕并支持重试', async () => {
+    const { db, stores, repo } = fixture()
+    try {
+      const old = await repo.write({
+        standardName: '小林',
+        statement: '偏好红茶',
+        observedAt: '2026-10-21T04:00:00.000Z',
+        source: '对话',
+        createdByAgentId: 'pero',
+      })
+      const input = {
+        statement: '偏好乌龙茶',
+        source: '用户核实',
+        confidence: 0.9,
+        operationId: 'manual-fact',
+      }
+      const edited = await repo.editFact(old.id, input)
+      expect(edited).toMatchObject({
+        objectId: old.objectId,
+        createdByAgentId: 'pero',
+        observedAt: old.observedAt,
+        statement: input.statement,
+        source: input.source,
+        confidence: 0.9,
+      })
+      expect((await repo.query('小林')).exactMatch?.activeFacts.map((fact) => fact.id)).toEqual([
+        edited.id,
+      ])
+      expect((await repo.archive()).items[0]?.historicalFacts).toContainEqual(
+        expect.objectContaining({ id: old.id, statement: old.statement, supersededBy: edited.id }),
+      )
+      const audit = (await db.select().from(factMemoryOperations)).find(
+        (item) => item.operationId === input.operationId,
+      )!
+      expect(JSON.parse(audit.payloadJson).manualEdit).toMatchObject({
+        actor: 'user',
+        previousId: old.id,
+      })
+      expect((await repo.editFact(old.id, input)).id).toBe(edited.id)
+      await repo.retractFact(edited.id)
+      await expect(repo.editFact(old.id, input)).rejects.toThrow('ARCHIVE_EDIT_CONFLICT')
+      expect((await repo.query('小林')).exactMatch?.activeFacts).toEqual([])
+    } finally {
+      stores.closeAll()
+      closeDrizzleConnection(db)
+    }
+  })
+
+  it('并发修改旧事实只能生成一条有效替代记录', async () => {
+    const { db, stores, repo } = fixture()
+    try {
+      const old = await repo.write({
+        standardName: '计划',
+        statement: '周一复盘',
+        observedAt: '2026-10-21T04:00:00.000Z',
+        createdByAgentId: 'pero',
+      })
+      const results = await Promise.allSettled([
+        repo.editFact(old.id, { statement: '周二复盘', operationId: 'manual-fact-a' }),
+        repo.editFact(old.id, { statement: '周三复盘', operationId: 'manual-fact-b' }),
+      ])
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1)
+      expect((await repo.query('计划')).exactMatch?.activeFacts).toHaveLength(1)
+      expect(await db.select().from(factRecords)).toHaveLength(2)
+    } finally {
+      stores.closeAll()
+      closeDrizzleConnection(db)
+    }
+  })
+
+  it('人工修订中断后再撤回，重放不会重新激活新旧事实', async () => {
+    const { db, stores, repo } = fixture()
+    try {
+      const old = await repo.write({
+        standardName: '计划',
+        statement: '周一复盘',
+        observedAt: '2026-10-21T04:00:00.000Z',
+        createdByAgentId: 'pero',
+      })
+      const store = stores.getSharedStore('facts')
+      const commit = vi.spyOn(store, 'commitTransaction').mockImplementationOnce(() => {
+        throw new Error('模拟提交中断')
+      })
+      await expect(
+        repo.editFact(old.id, { statement: '周二复盘', operationId: 'manual-interrupted' }),
+      ).rejects.toThrow('模拟提交中断')
+      commit.mockRestore()
+      const replacement = (await repo.archive()).items[0]!.activeFacts[0]!
+      await expect(repo.retractFact(replacement.id, 'manual-retract')).rejects.toThrow(
+        'TDB节点不存在',
+      )
+      await repo.replayPending()
+      await repo.replayPending()
+      expect((await repo.query('计划')).exactMatch?.activeFacts).toEqual([])
+      expect((await repo.archive()).items[0]?.retractedFacts).toContainEqual(
+        expect.objectContaining({ id: replacement.id, status: 'retracted' }),
+      )
+    } finally {
+      stores.closeAll()
+      closeDrizzleConnection(db)
+    }
+  })
+})
 
 describe('FactsRepository共享事实库', () => {
   it('应创建对象与事实，并通过标准名和别名精确查询', async () => {

@@ -7,30 +7,8 @@
 import { apiClient } from '../client'
 import type { TaskStats } from './schedulerApi'
 
-export type IndexScope = 'main' | 'social' | 'facts' | 'knowledge'
-export interface IndexMaintenanceStatus {
-  dimension: number
-  model: string
-  embeddingAvailable: boolean
-  busy: boolean
-  indexes: Array<{
-    scope: IndexScope
-    agentId?: string
-    exists: boolean
-    dimension: number | null
-    nodeCount: number | null
-    error?: string
-  }>
-  jobs: Array<{
-    executionId?: string
-    scope: IndexScope | 'all'
-    agentId?: string
-    state: string
-    completed: number
-    total: number
-    error?: string
-  }>
-}
+import type { IndexScope, IndexMaintenanceStatus } from '@infos/shared'
+export type { IndexScope, IndexMaintenanceStatus } from '@infos/shared'
 
 /** 维护系统状态 */
 export interface MaintenanceStatus {
@@ -54,10 +32,18 @@ export interface MemoryRuntimeConfig {
     'desktop' | 'group',
     {
       contextPairs: number
+      historyTokenBudget: number
       enableAutoRag: boolean
       retrievalLimit: number
+      /** 自动注入记忆的专属 Token 上限，0 表示不限 */
+      memoryTokenBudget: number
     }
   >
+  /** 基础检索（未开启 SA-PPR）的相关度门槛 */
+  basic: {
+    enableRelevanceGate: boolean
+    minSimilarity: number
+  }
   advanced: {
     enableSaPpr: boolean
     expandDepth: number
@@ -65,9 +51,7 @@ export interface MemoryRuntimeConfig {
     minScore: number
     enableFista: boolean
     enableDpp: boolean
-    enableContextRnn: boolean
     enableLeiden: boolean
-    enableFeedback: boolean
   }
 }
 

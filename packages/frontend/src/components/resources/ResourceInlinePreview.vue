@@ -29,6 +29,16 @@ const enabled = computed(() => visible.value && props.active)
 const kind = computed(() => resourcePreviewKind(props.resource))
 const url = computed(() => resourceUrl(props.resource))
 const playable = computed(() => enabled.value && !resourcePreview.value)
+const audioLoaded = ref(false)
+watch(
+  [enabled, url, kind],
+  ([ready, source, type], previous) => {
+    if (source !== previous?.[1]) audioLoaded.value = false
+    // 首次进入视口才准备音频；之后离屏保留播放器，关闭卡片时再清理。
+    if (ready && type === 'audio') audioLoaded.value = true
+  },
+  { immediate: true },
+)
 const mediaHeight = ref(0)
 let sizeObserver: ResizeObserver | undefined
 onMounted(() => {
@@ -47,10 +57,13 @@ const loading = ref(false),
   frameUrl = ref('')
 let request: AbortController | undefined
 let revision = 0
+let stopMathReady: (() => void) | undefined
 watch(
   [enabled, () => props.resource],
   async ([ready]) => {
     const version = ++revision
+    stopMathReady?.()
+    stopMathReady = undefined
     request?.abort()
     loading.value = false
     if (!ready) {
@@ -78,8 +91,19 @@ watch(
         if (version !== revision) return
         text.value = result.text.slice(0, 4000)
         if (kind.value === 'office' || kind.value === 'markdown') {
-          const { renderChatRichText } = await import('../../lib/chatRichRenderer')
-          if (version === revision) html.value = renderChatRichText(text.value, { cache: false })
+          const { prepareChatRichText, renderChatRichTextResult, onChatMathReady } =
+            await import('../../lib/chatRichRenderer')
+          await prepareChatRichText(text.value)
+          if (version !== revision) return
+          const rendered = renderChatRichTextResult(text.value, { cache: false })
+          html.value = rendered.html
+          if (!rendered.mathReady)
+            stopMathReady = onChatMathReady(() => {
+              if (version !== revision) return
+              html.value = renderChatRichTextResult(text.value, { cache: false }).html
+              stopMathReady?.()
+              stopMathReady = undefined
+            })
         }
       }
     } catch {
@@ -92,6 +116,7 @@ watch(
 )
 onBeforeUnmount(() => {
   ++revision
+  stopMathReady?.()
   request?.abort()
   sizeObserver?.disconnect()
 })
@@ -109,7 +134,7 @@ onBeforeUnmount(() => {
   >
     <template v-if="kind === 'audio'">
       <ResourceAudioPlayer
-        v-if="enabled"
+        v-if="audioLoaded"
         :key="url"
         :src="url"
         :name="resource.name"

@@ -2,6 +2,8 @@ import { errorHandler } from '@infos/backend/middleware/errorHandler'
 import { AppError } from '@infos/backend/lib/appError'
 import { describe, expect, it, vi } from 'vitest'
 import { createChatRouter as rawcreateChatRouter } from '@infos/backend/routers/chat.router'
+import { createAgentRouter } from '@infos/backend/routers/agent.router'
+import { integrationDefinitions } from '@infos/backend/services/integrations/integrationDefinitions'
 
 async function readJson(response: Response) {
   return response.json() as Promise<Record<string, unknown>>
@@ -13,7 +15,15 @@ function createThread() {
     id: 't1',
     agentId: 'pero',
     channel: 'desktop',
+    threadKind: 'side',
+    generation: 1,
+    canDelete: true,
+    canFork: true,
+    canReset: false,
     interactionMode: 'work',
+    purpose: 'conversation',
+    disabledTools: [],
+    enabledSkills: [] as string[],
     platform: undefined,
     platformIdentifier: undefined,
     title: '测试 Thread',
@@ -63,14 +73,17 @@ function createMessages() {
 function createCtx() {
   const thread = createThread()
   const messages = createMessages()
+  const abortSignal = new AbortController().signal
   return {
     conversationQueue: {
+      assertHistoryStable: vi.fn(),
       beginHistoryChange: vi.fn(() => vi.fn()),
       pause: vi.fn(),
       afterTurn: vi.fn(),
       historyChanged: vi.fn(),
       setLive: vi.fn(),
     },
+    runtimeDebug: { close: vi.fn(async () => undefined) },
     agentService: {
       chatWithCompiledMessages: vi.fn(() => Promise.resolve('回复')),
       chatStreamWithCompiledMessages: vi.fn(),
@@ -81,12 +94,25 @@ function createCtx() {
     },
     // AIOS: ThreadService 替代旧 SessionService + LogService
     threadService: {
+      getMainThread: vi.fn(async () => ({ ...thread, threadKind: 'main', canDelete: false, canFork: false, canReset: true })),
+      assertGeneration: vi.fn(async () => {}),
       getThread: vi.fn(() => Promise.resolve(thread)),
       appendUserMessage: vi.fn(() => Promise.resolve(messages[1])),
       appendAssistantMessage: vi.fn(() => Promise.resolve(messages[0])),
       listThreads: vi.fn(() => Promise.resolve({ items: [thread], total: 1 })),
       listMessages: vi.fn(() => Promise.resolve({ items: messages, total: messages.length })),
       createThread: vi.fn(() => Promise.resolve(thread)),
+      updateInteractionMode: vi.fn(async () => undefined),
+      updateEnabledSkills: vi.fn(async (_id: string, enabledSkills: string[]) => {
+        thread.enabledSkills = [...enabledSkills]
+      }),
+      rewindThread: vi.fn(async () => ({ deletedMessageIds: [1, 2] })),
+      previewThreadRewind: vi.fn(async () => ({
+        pairCount: 1,
+        pairIds: ['p1'],
+        messageCount: 2,
+        affectedPaths: [],
+      })),
       getOrCreateLatest: vi.fn(() => Promise.resolve(thread)),
       editMessage: vi.fn(() => Promise.resolve(true)),
       deleteMessage: vi.fn(() => Promise.resolve(true)),
@@ -149,27 +175,32 @@ function createCtx() {
     toolRegistry: {
       getDefinitions: vi.fn((): Array<{ name: string; description: string }> => []),
       isChatEnabled: vi.fn(() => false),
+      isRuntimeScoped: vi.fn(() => false),
     },
     applicationRealms: {
       isPrivateTool: vi.fn((_name: string) => false),
     },
     capabilityGate: {
-      resolve: vi.fn(() => ({ allowedTools: new Set<string>() })),
+      resolve: vi.fn((): {
+        allowedTools: Set<string>
+        enabledSkills?: Array<{ id: string; name: string; description: string }>
+      } => ({ allowedTools: new Set<string>(), enabledSkills: [] })),
     },
     flowStateService: {
+      deleteThread: vi.fn(async () => undefined),
       get: vi.fn(),
       listByThread: vi.fn(),
       clear: vi.fn(),
       rollbackPairs: vi.fn(),
     },
-    toolContextService: { deletePairs: vi.fn() },
+    toolContextService: { deletePairs: vi.fn(), deleteThread: vi.fn() },
     backgroundTaskService: {
       hasActiveWork: vi.fn(() => Promise.resolve(false)),
     },
     // AIOS: RuntimeStateService 替代旧 TaskManager（按 threadId 索引）
     runtimeStateService: {
       getTaskInfo: vi.fn(() => null),
-      getAbortSignal: vi.fn(() => new AbortController().signal),
+      getAbortSignal: vi.fn(() => abortSignal),
       registerTask: vi.fn(),
       unregisterTask: vi.fn(),
       cancelTask: vi.fn(() => true),
@@ -182,6 +213,117 @@ function createCtx() {
 }
 
 describe('ChatRouter', () => {
+  it('SSE 将 Surface 和业务错误各编码一次，保留换行与引号', async () => {
+    const ctx = createCtx()
+    const message = '模型返回了“错误”\n第二行 "detail"'
+    ctx.conversationTurnService.streamTurn.mockImplementation(() => { throw new AppError('CONFIG_ERROR', { message }) })
+    const response = await createChatRouter(ctx as never).request('http://test/stream', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ threadId: 't1', agentId: 'pero', content: '你好' }),
+    })
+    expect(response.status).toBe(200)
+    const events = (await response.text()).trim().split(/\r?\n\r?\n/).map(block => {
+      const fields = Object.fromEntries(block.split(/\r?\n/).map(line => {
+        const colon = line.indexOf(':')
+        return [line.slice(0, colon), line.slice(colon + 1).trimStart()]
+      }))
+      return { event: fields.event, data: JSON.parse(fields.data!) }
+    })
+    expect(events).toMatchObject([
+      { event: 'surface', data: { sequence: 1, operation: { type: 'surface.open', threadId: 't1' } } },
+      { event: 'surface', data: { sequence: 2, operation: { type: 'surface.fail', code: 'CONFIG_ERROR', message } } },
+      { event: 'error', data: { code: 'CONFIG_ERROR', message } },
+    ])
+  })
+
+  it('会话 Skills 选择保存后可读取，取消后不再启用', async () => {
+    const ctx = createCtx()
+    ctx.capabilityGate.resolve.mockReturnValue({
+      allowedTools: new Set(),
+      enabledSkills: [{ id: 'writing', name: '写作', description: '改写与润色' }],
+    })
+    const router = createChatRouter(ctx as never)
+    const request = (enabledSkills: string[]) => router.request('http://test/threads/t1/skills', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabledSkills }),
+    })
+    expect((await request(['writing'])).status).toBe(200)
+    expect(await (await router.request('http://test/threads/t1/skills')).json()).toMatchObject({
+      data: { enabledSkills: ['writing'], skills: [{ id: 'writing', enabled: true }] },
+    })
+    expect((await request([])).status).toBe(200)
+    expect(await (await router.request('http://test/threads/t1/skills')).json()).toMatchObject({
+      data: { enabledSkills: [], skills: [{ id: 'writing', enabled: false }] },
+    })
+  })
+
+  it('会话拒绝选择角色未授权的 Skills，也拒绝生成期间改写', async () => {
+    const ctx = createCtx()
+    const router = createChatRouter(ctx as never)
+    const request = () => router.request('http://test/threads/t1/skills', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabledSkills: ['not-allowed'] }),
+    })
+    expect((await request()).status).toBe(400)
+    expect(ctx.threadService.updateEnabledSkills).not.toHaveBeenCalled()
+    ctx.runtimeStateService.listActiveTasks.mockReturnValue([{ threadId: 't1', state: 'running' }])
+    expect((await request()).status).toBe(409)
+    expect(ctx.threadService.updateEnabledSkills).not.toHaveBeenCalled()
+  })
+  it('切换非工作模式、清除整条会话及删除历史均撤销当前调试', async () => {
+    const ctx = createCtx()
+    const router = createChatRouter(ctx as never)
+    const headers = { 'content-type': 'application/json' }
+    expect(
+      (
+        await router.request('/threads/t1/interaction-mode', {
+          method: 'PUT',
+          headers,
+          body: '{"interactionMode":"chat"}',
+        })
+      ).status,
+    ).toBe(200)
+    expect(
+      (
+        await router.request('/threads/t1/rewind', {
+          method: 'POST',
+          headers,
+          body: '{"wholeThread":true}',
+        })
+      ).status,
+    ).toBe(200)
+    expect((await router.request('/threads/t1', { method: 'DELETE' })).status).toBe(200)
+    expect(ctx.runtimeDebug.close).toHaveBeenCalledTimes(3)
+    expect(ctx.runtimeDebug.close).toHaveBeenLastCalledWith('t1')
+  })
+  it('同一后端的角色与会话工具清单分别按请求语言返回联网搜索文案', async () => {
+    const ctx = createCtx()
+    ctx.toolRegistry.getDefinitions.mockReturnValue([integrationDefinitions.search])
+    ctx.capabilityGate.resolve.mockReturnValue({ allowedTools: new Set(['web_search']) })
+    const chat = createChatRouter(ctx as never)
+    const agents = createAgentRouter({ ...ctx, applicationTools: new Map() } as never)
+
+    for (const [language, label, description] of [
+      ['en-US', 'Internet search', 'Search the web and related sources.'],
+      ['zh-TW', '聯網搜索', '搜索網頁和相關來源。'],
+      ['zh-CN', '联网搜索', '搜索网页和相关来源。'],
+    ] as const) {
+      const headers = { 'Accept-Language': language }
+      const [agentResponse, chatResponse] = await Promise.all([
+        agents.request('/tools', { headers }),
+        chat.request('/threads/t1/tools', { headers }),
+      ])
+      const tool = {
+        name: 'web_search',
+        label,
+        description,
+        display: { label, description, labelKey: '联网搜索', descriptionKey: '搜索网页和相关来源。' },
+      }
+      expect(await readJson(agentResponse)).toMatchObject({ code: 'OK', data: [tool] })
+      expect(await readJson(chatResponse)).toMatchObject({ code: 'OK', data: { tools: [tool] } })
+    }
+  })
+
   it('group 会话工具应严格限制为 Channel 白名单，不得回退注册表全量工具', async () => {
     const ctx = createCtx()
     const registryTools = Array.from({ length: 44 }, (_, index) => ({

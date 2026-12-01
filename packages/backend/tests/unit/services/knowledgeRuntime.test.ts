@@ -174,6 +174,43 @@ function jsonRequest(app: Hono, endpoint: string, body: unknown) {
 }
 
 describe('文档知识库持久化与 API', () => {
+  it('备份恢复省略锁文件后可重新初始化，并检索已恢复的 SQLite 正文', async () => {
+    const { app, run, close, reopen, stores } = await fixture()
+    const response = await jsonRequest(app, '/documents', {
+      kind: 'text',
+      title: '恢复验收资料',
+      content: '蓝莓项目的唯一操作规范是先保存资料再进行检索。',
+    })
+    const payload = (await response.json()) as ApiResponse<KnowledgeDocumentInfo>
+    expect(response.status).toBe(202)
+    await run()
+    const target = stores.resolveSharedStorePath('knowledge')
+    await close()
+    await rm(`${target}.lock`)
+    const restored = await reopen()
+    const result = await restored.index.search({ keywords: ['蓝莓'] })
+    expect(result.items.map((item) => item.documentId)).toContain(payload.data!.id)
+    expect(restored.service.detail(payload.data!.id)).toMatchObject({
+      status: 'ready',
+      partCount: 1,
+    })
+  })
+
+  it('激活新维度后保留旧索引，重启可初始化，显式重建才切换文件维度', async () => {
+    const resources = await fixture()
+    const { stores, service, index, embeddingConfig } = resources
+    const target = stores.resolveSharedStorePath('knowledge')
+    expect(stores.describeStore(target).dimension).toBe(4)
+    embeddingConfig.dimension = 8
+    stores.setDimension(8)
+    expect(() => service.embeddingChanged()).not.toThrow()
+    expect(stores.describeStore(target).dimension).toBe(4)
+    await service.initialize()
+    expect(stores.describeStore(target).dimension).toBe(4)
+    await index.resetPhysicalStoreForMaintenance()
+    expect(stores.describeStore(target)).toMatchObject({ exists: true, dimension: 8, nodeCount: 0 })
+  })
+
   it('文本入库立即返回202，后台完成后真实BM25和ripgrep都能检索，删除后不再召回', async () => {
     const { app, service, repo, jobs, run, llm, embedding } = await fixture()
     const response = await jsonRequest(app, '/documents', {
@@ -185,9 +222,11 @@ describe('文档知识库持久化与 API', () => {
     const payload = (await response.json()) as ApiResponse<KnowledgeDocumentInfo>
     const id = payload.data!.id
     expect(repo.get(id)?.status).toBe('queued')
+    expect(repo.hasReadyParts()).toBe(false)
     expect(jobs).toHaveLength(1)
     expect(llm.chatText).not.toHaveBeenCalled()
     await run()
+    expect(repo.hasReadyParts()).toBe(true)
     expect(service.detail(id)).toMatchObject({
       status: 'ready',
       vectorStatus: 'skipped',
@@ -202,6 +241,7 @@ describe('文档知识库持久化与 API', () => {
     const invalid = await jsonRequest(app, '/search', { keywords: ['蓝莓'], limit: 21 })
     expect(invalid.status).toBe(400)
     await service.delete(id)
+    expect(repo.hasReadyParts()).toBe(false)
     expect((await service.index.search({ keywords: ['蓝莓'] })).items).toEqual([])
     expect(repo.parts(id)).toEqual([])
   })

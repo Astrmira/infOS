@@ -1,5 +1,62 @@
+import themeServerZhCn from '../locales/zh-CN/server/theme.json'
+import themeServerZhTw from '../locales/zh-TW/server/theme.json'
+import themeServerEnUs from '../locales/en-US/server/theme.json'
+import themeLogsZhCn from '../locales/zh-CN/logs/theme.json'
+import themeLogsZhTw from '../locales/zh-TW/logs/theme.json'
+import themeLogsEnUs from '../locales/en-US/logs/theme.json'
+import indexMaintenanceCn from '../locales/zh-CN/server/index-maintenance.json'
+import resourcesCn from '../locales/zh-CN/server/resources.json'
+import resourcesTw from '../locales/zh-TW/server/resources.json'
+import resourcesEn from '../locales/en-US/server/resources.json'
+import { registerCatalog as registerResourcesCatalog } from '../index'
+registerResourcesCatalog('server.resources', 'zh-CN', resourcesCn)
+registerResourcesCatalog('server.resources', 'zh-TW', resourcesTw)
+registerResourcesCatalog('server.resources', 'en-US', resourcesEn)
+import indexMaintenanceTw from '../locales/zh-TW/server/index-maintenance.json'
+import indexMaintenanceEn from '../locales/en-US/server/index-maintenance.json'
+import { registerCatalog as registerIndexMaintenanceCatalog } from '../index'
+registerIndexMaintenanceCatalog('server.index-maintenance', 'zh-CN', indexMaintenanceCn)
+registerIndexMaintenanceCatalog('server.index-maintenance', 'zh-TW', indexMaintenanceTw)
+registerIndexMaintenanceCatalog('server.index-maintenance', 'en-US', indexMaintenanceEn)
+import audioInputCn from '../locales/zh-CN/server/audio-input.json'
+import backupCn from '../locales/zh-CN/server/backup.json'
+import backupTw from '../locales/zh-TW/server/backup.json'
+import backupEn from '../locales/en-US/server/backup.json'
+import { registerCatalog as registerBackupCatalog } from '../index'
+registerBackupCatalog('server.backup', 'zh-CN', backupCn)
+registerBackupCatalog('server.backup', 'zh-TW', backupTw)
+registerBackupCatalog('server.backup', 'en-US', backupEn)
+import knowledgeRecallCn from '../locales/zh-CN/logs/knowledge-recall.json'
+import knowledgeRecallTw from '../locales/zh-TW/logs/knowledge-recall.json'
+import knowledgeRecallEn from '../locales/en-US/logs/knowledge-recall.json'
+import audioInputTw from '../locales/zh-TW/server/audio-input.json'
+import audioInputEn from '../locales/en-US/server/audio-input.json'
+import tts0 from '../locales/zh-CN/server/tts.json'
+import tts1 from '../locales/zh-TW/server/tts.json'
+import tts2 from '../locales/en-US/server/tts.json'
+import packagesZhCn from '../locales/zh-CN/server/packages.json'
+import runtimeDebugZhCn from '../locales/zh-CN/server/runtime-debug.json'
+import runtimeDebugZhTw from '../locales/zh-TW/server/runtime-debug.json'
+import runtimeDebugEnUs from '../locales/en-US/server/runtime-debug.json'
+import packagesZhTw from '../locales/zh-TW/server/packages.json'
+import packagesEnUs from '../locales/en-US/server/packages.json'
 // 按模块、语言分别维护词库；此入口只装配当前运行端需要的资源。
 import { registerCatalog } from '../index'
+import terminalReadonlyCn from '../locales/zh-CN/errors/terminal-readonly.json'
+import terminalReadonlyTw from '../locales/zh-TW/errors/terminal-readonly.json'
+import terminalReadonlyEn from '../locales/en-US/errors/terminal-readonly.json'
+registerCatalog('errors.terminal-readonly', 'zh-CN', terminalReadonlyCn)
+registerCatalog('errors.terminal-readonly', 'zh-TW', terminalReadonlyTw)
+registerCatalog('errors.terminal-readonly', 'en-US', terminalReadonlyEn)
+import userAvatarServerZhCn from '../locales/zh-CN/server/user-avatar.json'
+import userAvatarServerZhTw from '../locales/zh-TW/server/user-avatar.json'
+import userAvatarServerEnUs from '../locales/en-US/server/user-avatar.json'
+import userAvatarErrorsZhCn from '../locales/zh-CN/errors/user-avatar.json'
+import userAvatarErrorsZhTw from '../locales/zh-TW/errors/user-avatar.json'
+import userAvatarErrorsEnUs from '../locales/en-US/errors/user-avatar.json'
+import archiveEditZhCn from '../locales/zh-CN/server/archive-edit.json'
+import archiveEditZhTw from '../locales/zh-TW/server/archive-edit.json'
+import archiveEditEnUs from '../locales/en-US/server/archive-edit.json'
 import messages0 from '../locales/zh-CN/common/tools.json'
 import messages1 from '../locales/zh-TW/common/tools.json'
 import messages2 from '../locales/en-US/common/tools.json'
@@ -159,9 +216,6 @@ import messages155 from '../locales/en-US/logs/model.json'
 import messages156 from '../locales/zh-CN/server/model.json'
 import messages157 from '../locales/zh-TW/server/model.json'
 import messages158 from '../locales/en-US/server/model.json'
-import messages159 from '../locales/zh-CN/logs/retrieval.json'
-import messages160 from '../locales/zh-TW/logs/retrieval.json'
-import messages161 from '../locales/en-US/logs/retrieval.json'
 import messages162 from '../locales/zh-CN/logs/runtime.json'
 import messages163 from '../locales/zh-TW/logs/runtime.json'
 import messages164 from '../locales/en-US/logs/runtime.json'
@@ -216,6 +270,12 @@ import messages212 from '../locales/en-US/logs/prompt.json'
 import messages213 from '../locales/zh-CN/logs/daemon.json'
 import messages214 from '../locales/zh-TW/logs/daemon.json'
 import messages215 from '../locales/en-US/logs/daemon.json'
+registerCatalog('server.user-avatar', 'zh-CN', userAvatarServerZhCn)
+registerCatalog('server.user-avatar', 'zh-TW', userAvatarServerZhTw)
+registerCatalog('server.user-avatar', 'en-US', userAvatarServerEnUs)
+registerCatalog('errors.user-avatar', 'zh-CN', userAvatarErrorsZhCn)
+registerCatalog('errors.user-avatar', 'zh-TW', userAvatarErrorsZhTw)
+registerCatalog('errors.user-avatar', 'en-US', userAvatarErrorsEnUs)
 registerCatalog('common.tools', 'zh-CN', messages0)
 registerCatalog('common.tools', 'zh-TW', messages1)
 registerCatalog('common.tools', 'en-US', messages2)
@@ -375,9 +435,6 @@ registerCatalog('logs.model', 'en-US', messages155)
 registerCatalog('server.model', 'zh-CN', messages156)
 registerCatalog('server.model', 'zh-TW', messages157)
 registerCatalog('server.model', 'en-US', messages158)
-registerCatalog('logs.retrieval', 'zh-CN', messages159)
-registerCatalog('logs.retrieval', 'zh-TW', messages160)
-registerCatalog('logs.retrieval', 'en-US', messages161)
 registerCatalog('logs.runtime', 'zh-CN', messages162)
 registerCatalog('logs.runtime', 'zh-TW', messages163)
 registerCatalog('logs.runtime', 'en-US', messages164)
@@ -432,3 +489,42 @@ registerCatalog('logs.prompt', 'en-US', messages212)
 registerCatalog('logs.daemon', 'zh-CN', messages213)
 registerCatalog('logs.daemon', 'zh-TW', messages214)
 registerCatalog('logs.daemon', 'en-US', messages215)
+registerCatalog('server.archive-edit', 'zh-CN', archiveEditZhCn)
+registerCatalog('server.archive-edit', 'zh-TW', archiveEditZhTw)
+registerCatalog('server.archive-edit', 'en-US', archiveEditEnUs)
+
+registerCatalog('server.packages', 'zh-CN', packagesZhCn)
+registerCatalog('server.packages', 'zh-TW', packagesZhTw)
+registerCatalog('server.packages', 'en-US', packagesEnUs)
+registerCatalog('server.runtime-debug', 'zh-CN', runtimeDebugZhCn)
+registerCatalog('server.runtime-debug', 'zh-TW', runtimeDebugZhTw)
+registerCatalog('server.runtime-debug', 'en-US', runtimeDebugEnUs)
+registerCatalog('server.theme', 'zh-CN', themeServerZhCn)
+registerCatalog('server.theme', 'zh-TW', themeServerZhTw)
+registerCatalog('server.theme', 'en-US', themeServerEnUs)
+registerCatalog('logs.theme', 'zh-CN', themeLogsZhCn)
+registerCatalog('logs.theme', 'zh-TW', themeLogsZhTw)
+registerCatalog('logs.theme', 'en-US', themeLogsEnUs)
+
+registerCatalog('server.tts', 'zh-CN', tts0)
+registerCatalog('server.tts', 'zh-TW', tts1)
+registerCatalog('server.tts', 'en-US', tts2)
+import resourceVersionsZh from '../locales/zh-CN/server/resource-versions.json'
+import resourceVersionsTw from '../locales/zh-TW/server/resource-versions.json'
+import resourceVersionsEn from '../locales/en-US/server/resource-versions.json'
+registerCatalog('server.resource-versions', 'zh-CN', resourceVersionsZh)
+registerCatalog('server.resource-versions', 'zh-TW', resourceVersionsTw)
+registerCatalog('server.resource-versions', 'en-US', resourceVersionsEn)
+
+registerCatalog('server.audio-input', 'zh-CN', audioInputCn)
+registerCatalog('logs.knowledge-recall', 'zh-CN', knowledgeRecallCn)
+registerCatalog('logs.knowledge-recall', 'zh-TW', knowledgeRecallTw)
+registerCatalog('logs.knowledge-recall', 'en-US', knowledgeRecallEn)
+registerCatalog('server.audio-input', 'zh-TW', audioInputTw)
+registerCatalog('server.audio-input', 'en-US', audioInputEn)
+import desktopShellServerZhCn from '../locales/zh-CN/server/desktop-shell.json'
+import desktopShellServerZhTw from '../locales/zh-TW/server/desktop-shell.json'
+import desktopShellServerEnUs from '../locales/en-US/server/desktop-shell.json'
+registerCatalog('server.desktopShell', 'zh-CN', desktopShellServerZhCn)
+registerCatalog('server.desktopShell', 'zh-TW', desktopShellServerZhTw)
+registerCatalog('server.desktopShell', 'en-US', desktopShellServerEnUs)

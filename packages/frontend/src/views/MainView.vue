@@ -33,6 +33,10 @@ import MainTabLoading from '../components/main/MainTabLoading.vue'
 import SurfaceTransition from '../components/motion/SurfaceTransition.vue'
 import { PixelIcon, PDialog } from '../components/pixel'
 import DesktopTabBar from '../components/layout/DesktopTabBar.vue'
+import DesktopHomeIndicator from '../components/desktop/DesktopHomeIndicator.vue'
+import PerceptionStatus from '../components/desktop/perception/PerceptionStatus.vue'
+import { revealPerceptionSettings } from '../composables/usePerception'
+import { detachedPageIds } from '../composables/shell/useDetachedPanels'
 import AppWallpaper from '../components/layout/AppWallpaper.vue'
 import DesktopNewTab from '../components/layout/DesktopNewTab.vue'
 import DesktopBrowserToolbar from '../components/layout/DesktopBrowserToolbar.vue'
@@ -43,6 +47,7 @@ import { useDesktopToasts } from '../composables/main/useDesktopToasts'
 import { resolveArcaUiUrl } from '../applications/openArcaSurface'
 import { resolvePictoriaUiUrl } from '../applications/openPictoriaSurface'
 import MainNav from '../components/main/MainNav.vue'
+import SettingsHubModal from '../components/main/SettingsHubModal.vue'
 import UpdateCenterDialog from '../components/main/UpdateCenterDialog.vue'
 import { TaskToastContainer } from '../components/taskCenter'
 import { createDashboardContext, DASHBOARD_CTX_KEY, useGateway } from '../composables/dashboard'
@@ -50,7 +55,9 @@ import { useMainNav } from '../composables/main/useMainNav'
 import { useConversationNavigation } from '../composables/chat/useConversationNavigation'
 import { useTaskNavigation } from '../composables/main/useTaskNavigation'
 import { useRemoteNotifications } from '../composables/main/useRemoteNotifications'
-import { useAppBackground } from '../composables/ui/useAppBackground'
+import { useProactiveMessageHandler } from '../composables/main/useProactiveMessages'
+import { useAppBackground, type WallpaperTone } from '../composables/ui/useAppBackground'
+import { useCustomTheme } from '../composables/ui/useCustomTheme'
 import {
   useNotificationStore,
   useAgentStore,
@@ -84,6 +91,7 @@ const showUpdateCenter = ref(false)
 const { isMobile } = useMobileLayout()
 const mobileNavOpen = ref(false)
 const desktopGuideActive = ref(false)
+const desktopEntryComplete = ref(!isElectron())
 provide('infos:onboarding-active', desktopGuideActive)
 function closeMobileNav(event: KeyboardEvent) {
   if (event.key === 'Escape') mobileNavOpen.value = false
@@ -146,7 +154,7 @@ async function openWebArca(): Promise<void> {
     openingWebArca.value = false
   }
 }
-const desktopShell = useDesktopTabs()
+const desktopShell = useDesktopTabs({ openHomeSection })
 const {
   enabled: desktopEnabled,
   state: desktopState,
@@ -194,46 +202,52 @@ const createTabComponent = (id: string): Component => {
   return defineAsyncComponent({
     loader,
     loadingComponent: MainTabLoading,
-    delay: 80,
+    delay: 0,
     timeout: 30_000,
     suspensible: false,
   })
 }
 
 const tabComponents: Record<string, Component> = Object.fromEntries(
-  [
-    'chat',
-    'workspace',
-    'overview',
-    'logs',
-    'memories',
-    'knowledge',
-    'tasks',
-    'stronghold',
-    'agent_config',
-    'user_settings',
-    'model_config',
-    'prompts',
-    'voice_config',
-    'mcp_config',
-    'distributed',
-    'social',
-    'terminal',
-    'system_reset',
-  ].map((id) => [id, createTabComponent(id)]),
+  ['chat', 'stronghold', 'workspace', 'companions', 'memory_hub', 'tasks', 'cards'].map((id) => [
+    id,
+    createTabComponent(id),
+  ]),
 )
 
 /** 不属于 Dashboard 主题作用域的独立页面。 */
 const STANDALONE_TABS = new Set(['chat', 'workspace', 'stronghold'])
-/** 仅高成本重建且需要保持交互现场的页面进入缓存。 */
-const CACHED_TABS = new Set(['chat', 'workspace', 'stronghold', 'social'])
-const cachedTabNames = ['ChatTab', 'WorkspaceTab', 'StrongholdTab', 'SocialTab']
+/** 一级常驻主舞台页面全部纳入有界 KeepAlive 缓存，实现主侧栏全入口零重建瞬切。 */
+const CACHED_TABS = new Set([
+  'chat',
+  'workspace',
+  'stronghold',
+  'companions',
+  'memory_hub',
+  'tasks',
+  'cards',
+])
+const cachedTabNames = [
+  'ChatTab',
+  'WorkspaceTab',
+  'StrongholdTab',
+  'CompanionsTab',
+  'MemoryHubTab',
+  'TasksTab',
+  'CardsTab',
+]
 
 /** 当前页面是否使用 Dashboard 主题套件。 */
 const isDashboardTab = computed(() => !STANDALONE_TABS.has(currentTab.value))
 
-/** 需要全屏 overflow:hidden 的 Tab */
-const FULL_HEIGHT_TABS = new Set(['chat', 'workspace', 'logs', 'terminal', 'social', 'stronghold'])
+/** 需要全屏 overflow:hidden 的一级舞台 Tab（内部自管滚动） */
+const FULL_HEIGHT_TABS = new Set([
+  'chat',
+  'stronghold',
+  'workspace',
+  'companions',
+  'memory_hub',
+])
 
 // ── 导航状态 ──
 
@@ -241,19 +255,26 @@ const {
   currentTab,
   pendingTab,
   tabDirection,
+  companionsSubTab,
+  settingsOpen,
   currentAmbient,
   theme,
   toggleTheme,
   setTab,
-  navGroups,
+  openSettings,
+  getPageLabel,
 } = useMainNav()
-const mobilePageTitle = computed(
-  () =>
-    navGroups.flatMap((group) => group.items).find((item) => item.id === currentTab.value)?.label ||
-    'infOS',
-)
+const mobilePageTitle = computed(() => getPageLabel(currentTab.value))
 watch(currentTab, () => {
   mobileNavOpen.value = false
+})
+watch(settingsOpen, (open) => {
+  if (open) {
+    mobileNavOpen.value = false
+    if (desktopEnabled && !desktopIsHome.value) {
+      void desktopShell.activate('home')
+    }
+  }
 })
 useDesktopToasts(theme)
 const conversationNavigation = useConversationNavigation()
@@ -276,11 +297,29 @@ watch(
   { immediate: true },
 )
 async function openHomeSection(id: string): Promise<void> {
-  await desktopShell.activate('home')
+  if (desktopEnabled && !desktopIsHome.value) {
+    await desktopShell.activate('home')
+  }
   await setTab(id)
+}
+function openPerceptionSettings(): void {
+  if (detachedPageIds.value.has('desktop_home')) {
+    revealPerceptionSettings()
+    void setTab('desktop_home')
+    return
+  }
+  void openHomeSection('perception_pet')
+}
+function openDesktopSecuritySettings(): void {
+  if (detachedPageIds.value.has('desktop_home')) {
+    void setTab('desktop_home')
+    return
+  }
+  void openHomeSection('desktop_security')
 }
 const appBackground = useAppBackground()
 const backgroundReadyUrl = ref('')
+const wallpaperTone = ref<WallpaperTone>('balanced')
 const backgroundEnabled = computed(
   () => appBackground.settings.value.enabled && appBackground.hasImage.value,
 )
@@ -292,6 +331,7 @@ watch(
   [appBackground.imageUrl, backgroundEnabled],
   () => {
     backgroundReadyUrl.value = ''
+    wallpaperTone.value = 'balanced'
   },
   { flush: 'sync' },
 )
@@ -301,6 +341,7 @@ function handleBackgroundReady(src: string): void {
 function handleBackgroundError(src: string): void {
   if (src !== appBackground.imageUrl.value) return
   backgroundReadyUrl.value = ''
+  wallpaperTone.value = 'balanced'
   logger.warn('MainView', __t('logs.frontend.navigation', '应用背景图片加载失败，保留默认页面材质'))
 }
 
@@ -310,8 +351,13 @@ const activeTabComponent = computed(() => tabComponents[currentTab.value] ?? nul
 /** 当前 Tab 是否需要全屏高度 */
 const isFullHeightTab = computed(() => FULL_HEIGHT_TABS.has(currentTab.value))
 
-/** 是否显示环境光(仅总览页) */
-const showAmbient = computed(() => currentTab.value === 'overview' && !showsAppBackground.value)
+/** 是否显示环境光(仅伙伴状态总览页) */
+const showAmbient = computed(
+  () =>
+    currentTab.value === 'companions' &&
+    companionsSubTab.value === 'overview' &&
+    !showsAppBackground.value,
+)
 
 // ── Dashboard 全局上下文 (provide 给所有 Tab) ──
 
@@ -331,7 +377,6 @@ const {
   confirmPromptPlaceholder,
   handleConfirm,
   handleCancel,
-  handleQuitApp,
 } = ctx
 const desktopGuideReady = computed(
   () =>
@@ -466,7 +511,7 @@ taskCenterStore.bindGateway({ onPush, offPush })
 // 初始拉取一次进行中任务（之后由 Gateway 事件增量维护）
 void taskCenterStore.refreshActive()
 
-// 审批事件优先走 Gateway 即时同步，4 秒轮询仅用于断线或漏事件兜底。
+// 审批事件优先走 Gateway；全局兜底补齐其他席位/角色的事件，前台 4 秒、后台 60 秒。
 const handleApprovalRequested = (payload: Record<string, unknown>) => {
   const request = payload.request as ApprovalRequest | undefined
   if (request) approvalStore.receive(request)
@@ -512,6 +557,7 @@ async function refreshPendingAgentInputs(): Promise<void> {
 watch(
   mainSurfaceVisible,
   (visible) => {
+    approvalStore.setPollingPaused(!visible)
     if (agentInputPollTimer) clearInterval(agentInputPollTimer)
     agentInputPollTimer = null
     if (visible) {
@@ -526,19 +572,7 @@ onPush('tool_approval_resolved', handleApprovalResolved)
 onPush('agent_input_requested', handleAgentInputRequested)
 onPush('agent_input_resolved', handleAgentInputResolved)
 
-function handleProactiveMessage(payload: Record<string, unknown>): void {
-  if (payload.threadId !== threadStore.threadId || payload.agentId !== threadStore.agentId) return
-  if (!threadStore.isGenerating)
-    void threadStore
-      .refreshCurrentThread()
-      .catch((error) =>
-        logger.warn(
-          'MainView',
-          __t('logs.frontend.navigation', '主动消息已保存，刷新会话失败'),
-          error,
-        ),
-      )
-}
+const handleProactiveMessage = useProactiveMessageHandler()
 onPush('proactive_message', handleProactiveMessage)
 
 let recoveryRefresh: Promise<void> | null = null
@@ -615,6 +649,82 @@ function initParticles() {
   }))
 }
 
+// 仅对首次桌面文档交接；后续 TAB 切换、角色切换和网络重连均不重播。
+let entryObserver: MutationObserver | undefined
+let entryFrame = 0
+let entryAnnounced = false
+const desktopEntryReady = computed(
+  () =>
+    desktopEnabled &&
+    windowVisible.value &&
+    isBackendOnline.value &&
+    !isRefreshing.value &&
+    !agentStore.isLoading &&
+    desktopState.value.revision >= 0 &&
+    (desktopIsHome.value
+      ? !pendingTab.value && !threadStore.isLoadingHistory
+      : !desktopOpening.value &&
+        (!desktopActiveTab.value.loading || !!desktopActiveTab.value.error)),
+)
+function inspectDesktopEntry(): void {
+  if (entryAnnounced || !desktopEntryReady.value) return
+  const page = document.querySelector<HTMLElement>(
+    desktopIsHome.value ? '[data-onboarding-tab]' : '.main-view-root',
+  )
+  if (
+    !page ||
+    (desktopIsHome.value &&
+      (page.matches('.main-tab-loading') || page.querySelector('.main-tab-loading')))
+  )
+    return
+  const surface = desktopIsHome.value ? page.closest('.surface-transition') : null
+  if (surface && !surface.classList.contains('is-idle')) return
+  if (!page.getBoundingClientRect().width) return
+  entryAnnounced = true
+  entryObserver?.disconnect()
+  document.documentElement.dataset.desktopEntryReady = 'true'
+}
+function scheduleDesktopEntry(): void {
+  if (entryAnnounced || entryFrame) return
+  entryFrame = requestAnimationFrame(() => {
+    entryFrame = 0
+    inspectDesktopEntry()
+  })
+}
+function desktopEntryFinished(): void {
+  desktopEntryComplete.value = true
+}
+watch(desktopEntryReady, scheduleDesktopEntry, { flush: 'post' })
+watch(
+  motionLevel,
+  (level) => {
+    if (desktopEnabled) document.documentElement.dataset.desktopEntryMotion = level
+  },
+  { immediate: true },
+)
+onMounted(() => {
+  if (!desktopEnabled) return
+  if (!document.getElementById('infos-desktop-entry')) {
+    desktopEntryComplete.value = true
+    entryAnnounced = true
+    return
+  }
+  window.addEventListener('infos:desktop-entry-finished', desktopEntryFinished)
+  entryObserver = new MutationObserver(scheduleDesktopEntry)
+  entryObserver.observe(document.querySelector('.main-view-root')!, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['class'],
+  })
+  scheduleDesktopEntry()
+})
+onUnmounted(() => {
+  entryObserver?.disconnect()
+  cancelAnimationFrame(entryFrame)
+  window.removeEventListener('infos:desktop-entry-finished', desktopEntryFinished)
+})
+
 let stopWarmup: (() => void) | undefined
 let stopPerformance: (() => void) | undefined
 onUnmounted(() => {
@@ -624,14 +734,30 @@ onUnmounted(() => {
 onMounted(() => {
   stopPerformance = startFrontendPerformanceObserver()
   stopWarmup = warmTabsWhenIdle(
-    ['workspace', 'stronghold'],
+    // 首屏空闲后优先预热一级导航页与高频设置分区，点击侧栏常用 TAB 与「设置」时直接秒开。
+    isElectron()
+      ? [
+          'companions',
+          'memory_hub',
+          'tasks',
+          'cards',
+          'user_settings',
+          'model_config',
+          'perception_pet',
+          'mcp_config',
+          'workspace',
+          'stronghold',
+        ]
+      : ['companions', 'memory_hub', 'tasks', 'user_settings', 'model_config'],
     () =>
       mainSurfaceVisible.value &&
+      desktopEntryComplete.value &&
       !agentStore.isLoading &&
       !threadStore.isLoadingHistory &&
       !threadStore.isGenerating,
   )
   initParticles()
+  void useCustomTheme().start()
   void appBackground
     .load()
     .catch((error) =>
@@ -648,11 +774,12 @@ onMounted(() => {
     class="main-view-root"
     :class="{ 'main-view-root--hidden': !windowVisible }"
     :data-app-background="showsAppBackground ? 'active' : undefined"
+    :data-wallpaper-tone="showsAppBackground ? wallpaperTone : undefined"
     :style="appBackground.style.value"
   >
     <DesktopOnboarding
       v-if="desktopEnabled"
-      :ready="desktopGuideReady"
+      :ready="desktopGuideReady && desktopEntryComplete"
       :current-tab="currentTab"
       :navigate="openHomeSection"
       @active="desktopGuideActive = $event"
@@ -660,6 +787,7 @@ onMounted(() => {
     <AppWallpaper
       v-if="backgroundEnabled"
       :src="appBackground.imageUrl.value"
+      @tone="wallpaperTone = $event.tone"
       @ready="handleBackgroundReady"
       @error="handleBackgroundError"
     />
@@ -676,6 +804,7 @@ onMounted(() => {
     />
 
     <!-- 首页持续挂载，切换到子应用不会中断聊天与后台事件。 -->
+    <DesktopHomeIndicator style="position: relative; z-index: 20; flex-shrink: 0" />
     <div
       v-show="desktopIsHome"
       id="desktop-home-panel"
@@ -684,7 +813,7 @@ onMounted(() => {
       role="tabpanel"
       :aria-labelledby="desktopEnabled ? 'desktop-tab-home' : undefined"
     >
-      <header v-if="isMobile" class="main-mobile-header">
+      <header v-if="isMobile" class="main-mobile-header" :inert="settingsOpen || undefined">
         <button
           :aria-label="__t('ui.navigation', '打开应用导航')"
           aria-controls="mobile-main-navigation"
@@ -694,11 +823,11 @@ onMounted(() => {
           <PixelIcon name="menu" size="sm" />
         </button>
         <strong>{{ mobilePageTitle }}</strong>
-        <button :aria-label="__t('ui.navigation', '系统设定')" @click="setTab('user_settings')">
+        <button :aria-label="__t('ui.navigation', '打开设置')" @click="openSettings()">
           <PixelIcon name="settings" size="sm" />
         </button>
       </header>
-      <div class="main-view-body">
+      <div class="main-view-body" :inert="settingsOpen || undefined">
         <!-- 左侧导航 -->
         <button
           v-if="isMobile && mobileNavOpen"
@@ -723,7 +852,7 @@ onMounted(() => {
         <!-- 右侧内容区 -->
         <main
           class="main-content"
-          :inert="isMobile && mobileNavOpen"
+          :inert="(isMobile && mobileNavOpen) || settingsOpen || undefined"
           :class="{
             'main-content--full': isFullHeightTab,
           }"
@@ -753,7 +882,7 @@ onMounted(() => {
             :direction="tabDirection"
             :label="__t('ui.navigation', '正在切换页面')"
           >
-            <KeepAlive :include="cachedTabNames" :max="4">
+            <KeepAlive :include="cachedTabNames" :max="7">
               <component
                 :is="activeTabComponent"
                 v-if="activeTabComponent"
@@ -774,7 +903,7 @@ onMounted(() => {
       </div>
 
       <!-- 底部状态栏 -->
-      <footer class="main-statusbar">
+      <footer class="main-statusbar" :inert="settingsOpen || undefined">
         <div class="main-statusbar-left">
           <span
             class="main-status-dot"
@@ -787,6 +916,10 @@ onMounted(() => {
           <span class="main-status-text">
             {{ agentStore.currentAgent?.name || __t('ui.navigation', '助手') }}
           </span>
+          <PerceptionStatus
+            @settings="openPerceptionSettings"
+            @desktop-security="openDesktopSecuritySettings"
+          />
         </div>
 
         <div class="main-statusbar-right">
@@ -819,16 +952,11 @@ onMounted(() => {
             <PixelIcon name="refresh" size="xs" :animation="isRefreshing ? 'spin' : ''" />
           </button>
           <span class="main-status-version font-pixel">v{{ appVersion }}</span>
-          <button
-            v-if="isElectron()"
-            class="main-statusbar-btn main-statusbar-btn--danger"
-            :title="__t('ui.navigation', '退出')"
-            @click="handleQuitApp"
-          >
-            <PixelIcon name="power" size="xs" />
-          </button>
         </div>
       </footer>
+
+      <!-- 设置中心 HUD 挂载在主工作面内部，天然保留顶部窗口标签栏与主题切换能力 -->
+      <SettingsHubModal />
     </div>
 
     <section

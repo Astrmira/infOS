@@ -1,26 +1,36 @@
 # 角色状态与桌宠表现
 
-## 状态来源
+## 职责与权威数据
 
-`pet_states` 是角色三状态的持久来源：`update_state` 与 `finish_task` 写入，ContextCompiler、角色状态 API 和桌宠读取。提示词不再读取 ConfigRepo 内旧的 `agent.<id>.mood/vibe/mind`。未创建状态时共用 `DEFAULT_CHARACTER_STATE` 默认值。
+角色表达状态包括 `mood`（情感底色）、`vibe`（外在表现）、`mind`（简短角色心声），持续字段包括 `ongoingGoals`、`commitments` 和 `relationships`。执行中、等待回答、录音和播报由运行时单独投影。心流表达当前关注、理解和行动意图，任务进度由任务领域持有，主动记下的要点写入记事本。
 
-- `mood`：角色的情感底色。
-- `vibe`：当下外在表现。
-- `mind`：简短角色心声，不承担任务计划、推理过程或系统信息。
+权威记录是角色级 `agent_character_state_events`。`PetStateService.get(agentId, threadId)` 核验来源后重放该角色的有效事件，主侧会话与据点执行读取同一权威。省略 Thread 时使用主线。新事件流为空，表达使用 `DEFAULT_CHARACTER_STATE`，持续字段为空。旧 `thread_character_state_events` 和 `pet_states` 保留兼容资料。迁移和生命周期见 [主侧会话](./B26_MAIN_SIDE_THREADS.md)。
 
-任务执行、等待回答、录音与播报等继续使用已有运行状态，不推导为角色心情。
+## 写入、撤回与清理
 
-## 更新规则
+`update_state` 与 `finish_task` 共用状态入口，写入携带角色、Thread、代次、轮次与工具调用关联。表达字段独立可选，忽略空白。持续文本字段最多 8000 字符，空字符串清除。显式重复设置相同值仍记录本轮来源，支持独立撤回。
 
-三个字段独立可选，空白表示保留已有值；只提交有变化的相关项。状态工具与持久化入口共用去除首尾空白的规则。重复值不刷新状态时间，也不重复广播；状态未变化时工具成功返回 `updated: false`。完成任务时可通过 `finish_task` 顺带更新。
+新共享事件包含 update 与 retract，读取时按来源撤销贡献并重放后续有效补丁。编译器提供角色版本，执行与 NIT 子调用共用版本引用，遇到跨场景并发更新时返回冲突和当前状态。消息来源与代次在写入事务内核验，重试按完整来源幂等。主线清空重置保留角色共享状态。
 
-提示词说明这些是上次记录的状态，要求结合当前交流维持连贯，不要求每轮更新，也不按离线时长推演情绪。动态台词继续使用原来的追加、去重与六小时有效期。
+临时点击、待机和返回台词同样随事件补丁保存，合并去重，每池最多 12 条，有效期六小时。读取时过滤过期台词；临时台词到期不等于 mood/vibe/mind 清空。
 
-## 模型表现
+## 上下文与界面投影
 
-`Pet3DView` 将当前角色的心情与外在表现传给 `BedrockAvatar`，以少量明确词语匹配自然、明快、低落、担心、认真、害羞预设；不读取角色心声猜测情绪。未知、否定或混合描述回退自然待机，原始状态文字不变。
+主 ContextCompiler 读取角色共享状态，通过状态模板与 `character_continuity` 提供动态字段。角色主会话与据点读取同一份 MainThread 心流，侧会话持有自己的心流。心流字段沿用 `currentGoal / privateFacts` 协议，可以简短引用文件路径、工具与已有操作标识。Social 延续独立 Compiler、Realm、心流和记忆边界，详见 [B21](./B21_SOCIAL_CAPABILITIES.md)。
 
-- 表现切换去抖 650ms，最短停留 2.2 秒，逐帧平滑过渡；不延迟文字更新。
-- 只在现有支持骨骼上叠加小幅眼皮、眉毛和头部姿态，保留模型自身眨眼与动画。
-- 拖拽、触摸和手动动画优先；角色或模型切换重置表现缓存，组件卸载清理计时器。
-- 缺失对应骨骼时跳过该部分。没有添加常驻 HUD、模型资源、情绪数值或额外模型调用，表现层不会回写持久状态。
+心流补丁在持久事务内合并，`flow_state_revisions.patch_fields_json` 保存实际更新字段，含显式重复设置。撤回某个来源时重放后续有效补丁，保留其他场景之后的贡献。迁移 `0035_flow_patch_fields.sql` 为已有修订增加可选字段，旧记录依据前后值推导变化。
+
+`Pet3DView` 把心情与外在表现交给 `BedrockAvatar`，以明确词语选择自然、明快、低落、担心、认真、害羞等表现；不读取心声推断情绪。未知、否定或混合描述回退自然待机，原始文字保持原值。
+
+- 表现切换去抖 650ms，最短停留 2.2 秒，逐帧过渡；文字投影不等待动画。
+- 仅在已有骨骼上叠加小幅眼皮、眉毛与头部姿态，保留模型眨眼和动画。
+- 拖拽、触摸和手动动画优先。角色/模型切换重置缓存，卸载清理计时器，缺失骨骼时跳过。
+- 表现层不会回写状态，也不会为情绪判断追加模型请求。
+
+## 维护入口
+
+- 事件类型与持久结构：`packages/backend/src/database/schema.ts`。
+- 重放、更新与撤回：`packages/backend/src/services/agent/petStateService.ts`。
+- 主会话注入：`packages/backend/src/services/context/contextCompiler.ts` 与 `packages/backend/src/services/mdp/prompts/slots/800_pet_state.md`。
+- 表现层：`packages/frontend/src/views/Pet3DView.vue`。
+- 回归入口为 `packages/backend/tests/unit/services/agent/petStateService.test.ts` 与 `packages/backend/tests/unit/services/mainSideLifecycle.test.ts`，覆盖角色共享、来源补偿、版本冲突与重置代次。

@@ -1,5 +1,80 @@
+import indexMaintenanceCn from '../locales/zh-CN/ui/index-maintenance.json'
+import steamCloudCn from '../locales/zh-CN/ui/steam-cloud.json'
+import steamCloudTw from '../locales/zh-TW/ui/steam-cloud.json'
+import steamCloudEn from '../locales/en-US/ui/steam-cloud.json'
+import { registerCatalog as registerSteamCloud } from '../index'
+registerSteamCloud('ui.steam-cloud', 'zh-CN', steamCloudCn)
+registerSteamCloud('ui.steam-cloud', 'zh-TW', steamCloudTw)
+registerSteamCloud('ui.steam-cloud', 'en-US', steamCloudEn)
+import browserObserverCn from '../locales/zh-CN/ui/browser-observer.json'
+import browserObserverTw from '../locales/zh-TW/ui/browser-observer.json'
+import browserObserverEn from '../locales/en-US/ui/browser-observer.json'
+import { registerCatalog as registerBrowserObserver } from '../index'
+registerBrowserObserver('ui.browser-observer', 'zh-CN', browserObserverCn)
+registerBrowserObserver('ui.browser-observer', 'zh-TW', browserObserverTw)
+registerBrowserObserver('ui.browser-observer', 'en-US', browserObserverEn)
+import indexMaintenanceTw from '../locales/zh-TW/ui/index-maintenance.json'
+import indexMaintenanceEn from '../locales/en-US/ui/index-maintenance.json'
+import { registerCatalog as registerIndexMaintenanceCatalog } from '../index'
+registerIndexMaintenanceCatalog('ui.index-maintenance', 'zh-CN', indexMaintenanceCn)
+registerIndexMaintenanceCatalog('ui.index-maintenance', 'zh-TW', indexMaintenanceTw)
+registerIndexMaintenanceCatalog('ui.index-maintenance', 'en-US', indexMaintenanceEn)
+import audioInputCn from '../locales/zh-CN/ui/audio-input.json'
+import knowledgeRecallCn from '../locales/zh-CN/ui/knowledge-recall.json'
+import knowledgeRecallTw from '../locales/zh-TW/ui/knowledge-recall.json'
+import knowledgeRecallEn from '../locales/en-US/ui/knowledge-recall.json'
+import desktopShellCn from '../locales/zh-CN/ui/desktop-shell.json'
+import desktopShellTw from '../locales/zh-TW/ui/desktop-shell.json'
+import desktopShellEn from '../locales/en-US/ui/desktop-shell.json'
+import audioInputTw from '../locales/zh-TW/ui/audio-input.json'
+import audioInputEn from '../locales/en-US/ui/audio-input.json'
+import tts0 from '../locales/zh-CN/ui/tts.json'
+import inputControlsZhCn from '../locales/zh-CN/ui/input-controls.json'
+import inputControlsZhTw from '../locales/zh-TW/ui/input-controls.json'
+import inputControlsEnUs from '../locales/en-US/ui/input-controls.json'
+import promptPresetsZhCn from '../locales/zh-CN/ui/prompt-presets.json'
+import promptPresetsZhTw from '../locales/zh-TW/ui/prompt-presets.json'
+import promptPresetsEnUs from '../locales/en-US/ui/prompt-presets.json'
+import tts1 from '../locales/zh-TW/ui/tts.json'
+import tts2 from '../locales/en-US/ui/tts.json'
+import packagesZhCn from '../locales/zh-CN/ui/packages.json'
+import packageToolSettingsZhCn from '../locales/zh-CN/ui/package-tool-settings.json'
+import packageToolSettingsZhTw from '../locales/zh-TW/ui/package-tool-settings.json'
+import packageToolSettingsEnUs from '../locales/en-US/ui/package-tool-settings.json'
+import runtimeDebugZhCn from '../locales/zh-CN/ui/runtime-debug.json'
+import runtimeDebugZhTw from '../locales/zh-TW/ui/runtime-debug.json'
+import runtimeDebugEnUs from '../locales/en-US/ui/runtime-debug.json'
+import packagesZhTw from '../locales/zh-TW/ui/packages.json'
+import packagesEnUs from '../locales/en-US/ui/packages.json'
 // 按模块、语言分别维护词库；此入口只装配当前运行端需要的资源。
 import { registerCatalog } from '../index'
+import homeShelfCn from '../locales/zh-CN/ui/home-shelf.json'
+import homeShelfTw from '../locales/zh-TW/ui/home-shelf.json'
+import homeShelfEn from '../locales/en-US/ui/home-shelf.json'
+import homeMapCn from '../locales/zh-CN/ui/home-map.json'
+import homeMapTw from '../locales/zh-TW/ui/home-map.json'
+import homeMapEn from '../locales/en-US/ui/home-map.json'
+registerCatalog('home.shelf', 'zh-CN', homeShelfCn)
+registerCatalog('home.shelf', 'zh-TW', homeShelfTw)
+registerCatalog('home.shelf', 'en-US', homeShelfEn)
+registerCatalog('home.map', 'zh-CN', homeMapCn)
+registerCatalog('home.map', 'zh-TW', homeMapTw)
+registerCatalog('home.map', 'en-US', homeMapEn)
+import backupCn from '../locales/zh-CN/ui/backup.json'
+import backupTw from '../locales/zh-TW/ui/backup.json'
+import backupEn from '../locales/en-US/ui/backup.json'
+registerCatalog('ui.backup', 'zh-CN', backupCn)
+registerCatalog('ui.backup', 'zh-TW', backupTw)
+registerCatalog('ui.backup', 'en-US', backupEn)
+import userAvatarUiZhCn from '../locales/zh-CN/ui/user-avatar.json'
+import userAvatarUiZhTw from '../locales/zh-TW/ui/user-avatar.json'
+import userAvatarUiEnUs from '../locales/en-US/ui/user-avatar.json'
+import archiveEditZhCn from '../locales/zh-CN/ui/archive-edit.json'
+import archiveEditZhTw from '../locales/zh-TW/ui/archive-edit.json'
+import archiveEditEnUs from '../locales/en-US/ui/archive-edit.json'
+import providerChecksZhCn from '../locales/zh-CN/ui/provider-connections.json'
+import providerChecksZhTw from '../locales/zh-TW/ui/provider-connections.json'
+import providerChecksEnUs from '../locales/en-US/ui/provider-connections.json'
 import ragZhCn from '../locales/zh-CN/ui/rag.json'
 import ragZhTw from '../locales/zh-TW/ui/rag.json'
 import ragEnUs from '../locales/en-US/ui/rag.json'
@@ -198,6 +273,9 @@ import messages191 from '../locales/en-US/ui/petShortcuts.json'
 import messages192 from '../locales/zh-CN/errors/frontend.json'
 import messages193 from '../locales/zh-TW/errors/frontend.json'
 import messages194 from '../locales/en-US/errors/frontend.json'
+registerCatalog('ui.user-avatar', 'zh-CN', userAvatarUiZhCn)
+registerCatalog('ui.user-avatar', 'zh-TW', userAvatarUiZhTw)
+registerCatalog('ui.user-avatar', 'en-US', userAvatarUiEnUs)
 registerCatalog('common.tools', 'zh-CN', messages0)
 registerCatalog('common.tools', 'zh-TW', messages1)
 registerCatalog('common.tools', 'en-US', messages2)
@@ -396,3 +474,59 @@ registerCatalog('errors.frontend', 'en-US', messages194)
 registerCatalog('ui.rag', 'zh-CN', ragZhCn)
 registerCatalog('ui.rag', 'zh-TW', ragZhTw)
 registerCatalog('ui.rag', 'en-US', ragEnUs)
+registerCatalog('ui.provider-connections', 'zh-CN', providerChecksZhCn)
+registerCatalog('ui.provider-connections', 'zh-TW', providerChecksZhTw)
+registerCatalog('ui.provider-connections', 'en-US', providerChecksEnUs)
+registerCatalog('ui.archive-edit', 'zh-CN', archiveEditZhCn)
+registerCatalog('ui.archive-edit', 'zh-TW', archiveEditZhTw)
+registerCatalog('ui.archive-edit', 'en-US', archiveEditEnUs)
+
+registerCatalog('ui.packages', 'zh-CN', packagesZhCn)
+registerCatalog('ui.packages', 'zh-TW', packagesZhTw)
+registerCatalog('ui.packages', 'en-US', packagesEnUs)
+registerCatalog('ui.package-tool-settings', 'zh-CN', packageToolSettingsZhCn)
+registerCatalog('ui.package-tool-settings', 'zh-TW', packageToolSettingsZhTw)
+registerCatalog('ui.package-tool-settings', 'en-US', packageToolSettingsEnUs)
+registerCatalog('ui.runtime-debug', 'zh-CN', runtimeDebugZhCn)
+registerCatalog('ui.runtime-debug', 'zh-TW', runtimeDebugZhTw)
+registerCatalog('ui.runtime-debug', 'en-US', runtimeDebugEnUs)
+registerCatalog('ui.input-controls', 'zh-CN', inputControlsZhCn)
+registerCatalog('ui.input-controls', 'zh-TW', inputControlsZhTw)
+registerCatalog('ui.input-controls', 'en-US', inputControlsEnUs)
+
+registerCatalog('ui.tts', 'zh-CN', tts0)
+registerCatalog('ui.tts', 'zh-TW', tts1)
+registerCatalog('ui.tts', 'en-US', tts2)
+registerCatalog('ui.prompt-presets', 'zh-CN', promptPresetsZhCn)
+registerCatalog('ui.prompt-presets', 'zh-TW', promptPresetsZhTw)
+registerCatalog('ui.prompt-presets', 'en-US', promptPresetsEnUs)
+import resourceVersionsZh from '../locales/zh-CN/ui/resource-versions.json'
+import resourceVersionsTw from '../locales/zh-TW/ui/resource-versions.json'
+import resourceVersionsEn from '../locales/en-US/ui/resource-versions.json'
+registerCatalog('ui.resource-versions', 'zh-CN', resourceVersionsZh)
+registerCatalog('ui.resource-versions', 'zh-TW', resourceVersionsTw)
+registerCatalog('ui.resource-versions', 'en-US', resourceVersionsEn)
+import attachmentsZh from '../locales/zh-CN/ui/attachments.json'
+import attachmentsTw from '../locales/zh-TW/ui/attachments.json'
+import attachmentsEn from '../locales/en-US/ui/attachments.json'
+registerCatalog('ui.attachments', 'zh-CN', attachmentsZh)
+registerCatalog('ui.attachments', 'zh-TW', attachmentsTw)
+registerCatalog('ui.attachments', 'en-US', attachmentsEn)
+
+registerCatalog('ui.audio-input', 'zh-CN', audioInputCn)
+registerCatalog('ui.knowledge-recall', 'zh-CN', knowledgeRecallCn)
+registerCatalog('ui.knowledge-recall', 'zh-TW', knowledgeRecallTw)
+registerCatalog('ui.knowledge-recall', 'en-US', knowledgeRecallEn)
+registerCatalog('ui.audio-input', 'zh-TW', audioInputTw)
+registerCatalog('ui.audio-input', 'en-US', audioInputEn)
+registerCatalog('ui.desktop-shell', 'zh-CN', desktopShellCn)
+registerCatalog('ui.desktop-shell', 'zh-TW', desktopShellTw)
+registerCatalog('ui.desktop-shell', 'en-US', desktopShellEn)
+
+import achievementsCn from '../locales/zh-CN/ui/achievements.json'
+import achievementsTw from '../locales/zh-TW/ui/achievements.json'
+import achievementsEn from '../locales/en-US/ui/achievements.json'
+import { registerCatalog as registerAchievements } from '../index'
+registerAchievements('ui.achievements', 'zh-CN', achievementsCn)
+registerAchievements('ui.achievements', 'zh-TW', achievementsTw)
+registerAchievements('ui.achievements', 'en-US', achievementsEn)

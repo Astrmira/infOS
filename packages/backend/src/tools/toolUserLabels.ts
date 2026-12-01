@@ -1,11 +1,15 @@
-import { t } from '../lib/i18n'
+import { normalizeLocale } from '@infos/shared/i18n'
+import { getLocale, t } from '../lib/i18n'
+import type { ToolDefinition } from '../services/pipeline/types'
 
 /** 官方工具面向用户的名称。模型使用的函数名不会受这里影响。 */
 export const TOOL_USER_LABELS: Record<string, string> = {
+  conversation: '主线交流',
+  clear_work_context: '清理工作上下文',
   send_file: '发送文件',
   document: '处理文档',
+  make_avatar_model: '制作造型',
   finish_task: '完成任务',
-  load_skill: '加载技能',
   skill_list_resources: '查看技能资源',
   skill_read_resource: '读取技能资源',
   update_flow_state: '更新心流',
@@ -86,6 +90,7 @@ export const TOOL_USER_LABELS: Record<string, string> = {
   activate_window: '切换应用窗口',
   automation_execute: '操作桌面应用',
   get_mouse_position: '查看鼠标位置',
+  desktop_direct: '剪贴板与媒体键',
   set_reminder: '创建提醒',
   list_reminders: '查看提醒',
   cancel_reminder: '取消提醒',
@@ -102,13 +107,13 @@ export const TOOL_USER_LABELS: Record<string, string> = {
 
 /** 工具管理界面使用的简明说明，避免暴露内部协议与开发术语。 */
 export const TOOL_USER_DESCRIPTIONS: Record<string, string> = {
+  conversation: '发表消息、记录待回应的问题，并在收到回答后接续。',
   finish_task: '结束当前任务，并把最终结果回复给你。',
-  load_skill: '按需加载一项技能的详细工作指引。',
   skill_list_resources: '列出技能捆绑的参考资料、资源和脚本。',
   skill_read_resource: '安全读取技能目录内的文本资源。',
   update_flow_state: '记录当前目标和临时要点，帮助助手保持任务思路。',
   update_plan: '维护当前工作的步骤与进度，标记完成或受阻；不会创建后台任务。仅工作模式可用。',
-  manage_task: '安排后台任务、查看进度，或暂停、恢复、取消任务及处理问答。仅工作模式可用。',
+  manage_task: '安排后台任务、查看结果，或暂停、恢复、取消任务及处理问答。聊天与工作模式可用。',
   expand_advanced_tools:
     '需要操作网页、桌面软件或远程命令行时，按需展开已获授权的工具。仅当前执行有效；关闭此项也会停用包内工具。',
   ask_user: '在缺少必要信息时向你提问，并等待回答后继续。',
@@ -175,6 +180,7 @@ export const TOOL_USER_DESCRIPTIONS: Record<string, string> = {
   activate_window: '把指定应用窗口切换到最前面。',
   automation_execute: '使用鼠标和键盘操作桌面应用。',
   get_mouse_position: '查看鼠标指针当前所在的位置。',
+  desktop_direct: '读写剪贴板、按媒体键、用默认浏览器打开网址。',
   set_reminder: '按指定时间创建提醒。',
   list_reminders: '查看当前已有的提醒。',
   cancel_reminder: '删除不再需要的提醒。',
@@ -186,26 +192,22 @@ export const TOOL_USER_DESCRIPTIONS: Record<string, string> = {
   stronghold_call_butler: '呼叫据点管家协助处理事务。',
 }
 
-/** 解析工具的用户可见名称，未知扩展也不再暴露英文函数名。 */
-export function resolveToolUserLabel(name: string, declared?: string): string {
-  if (declared?.trim()) return t('common.tools', declared.trim())
-  if (TOOL_USER_LABELS[name]) return t('common.tools', TOOL_USER_LABELS[name])
-  return t('common.tools', '扩展工具')
-}
-
-/** 解析工具的用户可见说明；开发者描述只保留给模型和开发界面。 */
-export function resolveToolUserDescription(
-  name: string,
-  declared?: string,
-  legacyDescription?: string,
-): string {
-  if (declared?.trim()) return t('common.tools', declared.trim())
-  if (TOOL_USER_DESCRIPTIONS[name]) return t('common.tools', TOOL_USER_DESCRIPTIONS[name])
-  if (
-    legacyDescription?.trim() &&
-    !/\b(Channel|AgentApplication|SubAgent|command|API|DOM|CDP)\b/i.test(legacyDescription)
-  ) {
-    return t('common.tools', legacyDescription.trim())
+/** 清单按请求语言返回文案，同时保留原文键供客户端切换语言。 */
+export function toolListPresentation(tool: ToolDefinition, acceptLanguage?: string) {
+  const language = acceptLanguage ? normalizeLocale(acceptLanguage) : getLocale()
+  const labelKey = tool.display?.label?.trim() || TOOL_USER_LABELS[tool.name] || '扩展工具'
+  const legacy = tool.description?.trim()
+  const descriptionKey =
+    tool.display?.description?.trim() ||
+    TOOL_USER_DESCRIPTIONS[tool.name] ||
+    (legacy && !/\b(Channel|AgentApplication|SubAgent|command|API|DOM|CDP)\b/i.test(legacy)
+      ? legacy
+      : '为当前任务提供额外能力。关闭后，助手将无法使用这项功能。')
+  const label = t('common.tools', labelKey, [], language)
+  const description = t('common.tools', descriptionKey, [], language)
+  return {
+    label,
+    description,
+    display: { ...tool.display, label, description, labelKey, descriptionKey },
   }
-  return t('common.tools', '为当前任务提供额外能力。关闭后，助手将无法使用这项功能。')
 }

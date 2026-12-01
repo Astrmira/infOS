@@ -3,22 +3,32 @@ import { t as __t } from '../../i18n/index'
 
 /** Agent 绑定的 Workspace 懒加载资源栏，提供文件浏览与全文搜索两种工作模式。 */
 import { onBeforeUnmount, ref, watch } from 'vue'
+import { MAX_WORKSPACE_UPLOAD_BYTES } from '@infos/shared'
 import { PDialog, PixelIcon } from '../pixel'
 import WorkspaceTreeBranch, { type WorkspaceTreeNode } from './WorkspaceTreeBranch.vue'
 import { workspaceApi, type WorkspaceFileNode } from '../../api/modules/approvalsApi'
 import { useNotificationStore } from '../../stores'
+import { useWorkspaceTreeData } from '../../composables/workspace/useWorkspaceTreeData'
 
-const props = defineProps<{ agentId: string; agentName: string; threadId: string }>()
+const props = withDefaults(
+  defineProps<{
+    agentId: string
+    agentName: string
+    threadId: string
+    active?: boolean
+    opening?: boolean
+    allowReveal?: boolean
+  }>(),
+  { active: true, opening: false, allowReveal: false },
+)
 const emit = defineEmits<{
   select: [node: WorkspaceFileNode]
   renamed: [payload: { oldPath: string; newPath: string; name: string }]
   deleted: [path: string]
+  reveal: []
 }>()
 const notification = useNotificationStore()
 
-const roots = ref<WorkspaceTreeNode[]>([])
-const rootPath = ref('')
-const loading = ref(false)
 const search = ref('')
 const mode = ref<'files' | 'search'>('files')
 const searchResults = ref<Array<{ file: string; line: number; content: string }>>([])
@@ -26,58 +36,35 @@ const contextMenu = ref<{ x: number; y: number; node: WorkspaceTreeNode } | null
 const pendingRename = ref<WorkspaceTreeNode | null>(null)
 const pendingDelete = ref<WorkspaceTreeNode | null>(null)
 const fileOperationPending = ref(false)
-
-/** 收集已展开目录，以便自动刷新后恢复用户浏览状态。 */
-function collectExpanded(nodes: WorkspaceTreeNode[], output = new Set<string>()): Set<string> {
-  for (const node of nodes) {
-    if (node.type === 'directory' && node.expanded) {
-      output.add(node.path)
-      if (node.children) collectExpanded(node.children, output)
-    }
-  }
-  return output
-}
-
-/** 按路径递归恢复已展开目录内容。 */
-async function restoreExpanded(nodes: WorkspaceTreeNode[], expanded: Set<string>): Promise<void> {
-  for (const node of nodes) {
-    if (node.type !== 'directory' || !expanded.has(node.path)) continue
-    node.expanded = true
-    const res = await workspaceApi.listDir(props, node.path)
-    node.children = res.data?.nodes ?? []
-    await restoreExpanded(node.children, expanded)
-  }
-}
-
-async function loadRoot(): Promise<void> {
-  if (!props.agentId || !props.threadId) return
-  const expanded = collectExpanded(roots.value)
-  loading.value = true
-  try {
-    const res = await workspaceApi.listDir(props, undefined)
-    roots.value = res.data?.nodes ?? []
-    rootPath.value = res.data?.root ?? ''
-    await restoreExpanded(roots.value, expanded)
-  } finally {
-    loading.value = false
-  }
-}
+const filePicker = ref<HTMLInputElement | null>(null)
+const uploading = ref(false)
+let uploadTarget: { agentId: string; threadId: string; directory: string } | undefined
+let uploadController: AbortController | undefined
+let searchRevision = 0
+const {
+  roots,
+  rootPath,
+  loading,
+  error: refreshError,
+  refresh: loadRoot,
+  toggle: toggleDirectory,
+} = useWorkspaceTreeData(
+  () => ({ agentId: props.agentId, threadId: props.threadId }),
+  () =>
+    props.active &&
+    mode.value === 'files' &&
+    !fileOperationPending.value &&
+    !pendingRename.value &&
+    !pendingDelete.value &&
+    !contextMenu.value,
+)
 
 async function toggle(node: WorkspaceTreeNode): Promise<void> {
   if (node.type === 'file') {
     emit('select', node)
     return
   }
-  node.expanded = !node.expanded
-  if (node.expanded && !node.children) {
-    node.loading = true
-    try {
-      const res = await workspaceApi.listDir(props, node.path)
-      node.children = res.data?.nodes ?? []
-    } finally {
-      node.loading = false
-    }
-  }
+  await toggleDirectory(node)
 }
 
 async function runSearch(): Promise<void> {
@@ -86,8 +73,22 @@ async function runSearch(): Promise<void> {
     searchResults.value = []
     return
   }
-  const res = await workspaceApi.search(props, { query })
-  searchResults.value = res.data?.matches ?? []
+  const request = ++searchRevision
+  const scope = { agentId: props.agentId, threadId: props.threadId }
+  try {
+    const res = await workspaceApi.search(scope, { query })
+    if (
+      request === searchRevision &&
+      scope.agentId === props.agentId &&
+      scope.threadId === props.threadId &&
+      mode.value === 'search' &&
+      query === search.value.trim()
+    )
+      searchResults.value = res.data?.matches ?? []
+  } catch {
+    if (request === searchRevision)
+      notification.toast(__t('ui.workspace', '搜索失败，请稍后重试'), { type: 'error' })
+  }
 }
 
 function selectMode(nextMode: 'files' | 'search'): void {
@@ -96,15 +97,62 @@ function selectMode(nextMode: 'files' | 'search'): void {
 }
 
 function openContextMenu(event: MouseEvent, node: WorkspaceTreeNode): void {
+  const anchor = (event.currentTarget as HTMLElement).getBoundingClientRect()
   contextMenu.value = {
-    x: Math.min(event.clientX, window.innerWidth - 170),
-    y: Math.min(event.clientY, window.innerHeight - 100),
+    x: Math.max(0, Math.min(event.clientX || anchor.left, window.innerWidth - 170)),
+    y: Math.max(0, Math.min(event.clientY || anchor.bottom, window.innerHeight - 120)),
     node,
   }
 }
 
 function closeContextMenu(): void {
   contextMenu.value = null
+}
+
+function pickUpload(directory: string): void {
+  closeContextMenu()
+  if (uploading.value || !props.threadId || !props.agentId) return
+  uploadTarget = { agentId: props.agentId, threadId: props.threadId, directory }
+  filePicker.value?.click()
+}
+
+async function uploadPicked(): Promise<void> {
+  const file = filePicker.value?.files?.[0]
+  if (filePicker.value) filePicker.value.value = ''
+  const target = uploadTarget
+  uploadTarget = undefined
+  if (!file || !target || uploading.value) return
+  if (file.size > MAX_WORKSPACE_UPLOAD_BYTES) {
+    notification.toast(__t('ui.workspace', '单个文件不能超过 100 MiB'), { type: 'error' })
+    return
+  }
+  const controller = new AbortController()
+  uploadController = controller
+  uploading.value = true
+  try {
+    const { agentId, threadId, directory } = target
+    await workspaceApi.upload({ agentId, threadId }, directory, file, controller.signal)
+    if (controller.signal.aborted) return
+    notification.toast(__t('ui.workspace', '已上传 {0}', [file.name]), { type: 'success' })
+    await loadRoot()
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      const message = error instanceof Error ? error.message : __t('ui.workspace', '上传失败，请重试')
+      notification.toast(message, { type: 'error' })
+    }
+  } finally {
+    if (uploadController === controller) {
+      uploadController = undefined
+      uploading.value = false
+    }
+  }
+}
+
+function cancelUpload(): void {
+  uploadTarget = undefined
+  uploadController?.abort()
+  uploadController = undefined
+  uploading.value = false
 }
 
 /** 打开应用内重命名对话框，避免 Electron 中不可靠的 window.prompt。 */
@@ -129,8 +177,10 @@ async function confirmRename(value?: string): Promise<void> {
     return
   }
   fileOperationPending.value = true
+  const scope = { agentId: props.agentId, threadId: props.threadId }
   try {
-    const res = await workspaceApi.renameFile(props, { path: node.path, newName })
+    const res = await workspaceApi.renameFile(scope, { path: node.path, newName })
+    if (scope.agentId !== props.agentId || scope.threadId !== props.threadId) return
     if (!res.data) throw new Error('重命名接口未返回文件信息')
     const { oldPath, newPath } = res.data
     const remap = (nodes: WorkspaceTreeNode[]) => {
@@ -164,8 +214,10 @@ async function confirmDelete(): Promise<void> {
   const node = pendingDelete.value
   if (!node || fileOperationPending.value) return
   fileOperationPending.value = true
+  const scope = { agentId: props.agentId, threadId: props.threadId }
   try {
-    const res = await workspaceApi.deleteFile(props, { path: node.path })
+    const res = await workspaceApi.deleteFile(scope, { path: node.path })
+    if (scope.agentId !== props.agentId || scope.threadId !== props.threadId) return
     if (!res.data) throw new Error('删除接口未返回文件信息')
     emit('deleted', node.path)
     await loadRoot()
@@ -194,27 +246,63 @@ defineExpose({ refresh: loadRoot })
 window.addEventListener('click', closeContextMenu)
 window.addEventListener('blur', closeContextMenu)
 onBeforeUnmount(() => {
+  cancelUpload()
+  ++searchRevision
   window.removeEventListener('click', closeContextMenu)
   window.removeEventListener('blur', closeContextMenu)
 })
 
-watch(() => [props.agentId, props.threadId], loadRoot, { immediate: true })
+watch(
+  () => [props.agentId, props.threadId],
+  () => {
+    cancelUpload()
+    ++searchRevision
+    contextMenu.value = null
+    pendingRename.value = null
+    pendingDelete.value = null
+    searchResults.value = []
+  },
+)
 </script>
 
 <template>
   <div class="workspace-tree">
+    <input ref="filePicker" type="file" hidden @change="uploadPicked" />
     <header class="workspace-tree__header">
       <div class="workspace-tree__identity">
         <span class="workspace-tree__eyebrow">RESOURCE RAIL</span>
         <strong>{{ agentName }} {{ __t('ui.workspace', '的工作区') }}</strong>
       </div>
-      <button
-        class="workspace-tree__icon-button"
-        :title="__t('ui.workspace', '刷新资源')"
-        @click="loadRoot"
-      >
-        <PixelIcon name="refresh" size="xs" :animation="loading ? 'spin' : ''" />
-      </button>
+      <div class="workspace-tree__actions">
+        <button
+          v-if="mode === 'files'"
+          class="workspace-tree__icon-button"
+          :title="__t('ui.workspace', '上传到根目录')"
+          :aria-label="__t('ui.workspace', '上传到根目录')"
+          :aria-busy="uploading"
+          :disabled="uploading || !rootPath"
+          @click="pickUpload('.')"
+        >
+          <PixelIcon :name="uploading ? 'refresh' : 'upload'" size="xs" :animation="uploading ? 'spin' : ''" />
+        </button>
+        <button
+          v-if="allowReveal"
+          class="workspace-tree__icon-button"
+          :title="__t('ui.workspace', '在系统文件管理器中打开工作区')"
+          :aria-label="__t('ui.workspace', '在系统文件管理器中打开工作区')"
+          :disabled="opening || !rootPath"
+          @click="emit('reveal')"
+        >
+          <PixelIcon name="folder" size="xs" :animation="opening ? 'pulse' : ''" />
+        </button>
+        <button
+          class="workspace-tree__icon-button"
+          :title="__t('ui.workspace', '刷新资源')"
+          @click="loadRoot"
+        >
+          <PixelIcon name="refresh" size="xs" :animation="loading ? 'spin' : ''" />
+        </button>
+      </div>
     </header>
 
     <nav class="workspace-tree__modes" :aria-label="__t('ui.workspace', '资源栏模式')">
@@ -246,6 +334,9 @@ watch(() => [props.agentId, props.threadId], loadRoot, { immediate: true })
       </button>
     </form>
 
+    <p v-if="refreshError" class="workspace-tree__refresh-error" role="status">
+      {{ refreshError }}
+    </p>
     <div class="workspace-tree__body workspace-tree__scrollbar">
       <template v-if="mode === 'search'">
         <div class="workspace-tree__section-title">
@@ -343,21 +434,40 @@ watch(() => [props.agentId, props.threadId], loadRoot, { immediate: true })
 
     <!-- 文件与文件夹右键菜单：Teleport 避免被资源栏滚动容器裁切。 -->
     <Teleport to="body">
-      <div
-        v-if="contextMenu"
-        class="workspace-context-menu"
-        :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
-        @click.stop
-      >
-        <button @click.stop="renameSelected">
-          <PixelIcon name="edit" size="xs" />
-          {{ __t('ui.workspace', '重命名') }}
-        </button>
-        <button class="danger" @click.stop="deleteSelected">
-          <PixelIcon name="trash" size="xs" />
-          {{ __t('ui.workspace', '删除') }}
-        </button>
-      </div>
+      <Transition name="motion-pop">
+        <div
+          v-if="contextMenu"
+          class="workspace-context-menu"
+          :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
+          @click.stop
+        >
+          <button
+            v-if="contextMenu.node.type === 'directory'"
+            :disabled="uploading"
+            @click="pickUpload(contextMenu.node.path)"
+          >
+            <PixelIcon name="upload" size="xs" />
+            {{ __t('ui.workspace', '上传到此文件夹') }}
+          </button>
+          <a
+            v-else
+            :href="workspaceApi.contentUrl({ agentId, threadId }, './' + contextMenu.node.path, undefined, true)"
+            :download="contextMenu.node.name"
+            @click="closeContextMenu"
+          >
+            <PixelIcon name="download" size="xs" />
+            {{ __t('ui.workspace', '下载') }}
+          </a>
+          <button @click.stop="renameSelected">
+            <PixelIcon name="edit" size="xs" />
+            {{ __t('ui.workspace', '重命名') }}
+          </button>
+          <button class="danger" @click.stop="deleteSelected">
+            <PixelIcon name="trash" size="xs" />
+            {{ __t('ui.workspace', '删除') }}
+          </button>
+        </div>
+      </Transition>
     </Teleport>
   </div>
 </template>
@@ -381,6 +491,21 @@ watch(() => [props.agentId, props.threadId], loadRoot, { immediate: true })
   gap: 8px;
   padding: 10px 10px 8px 12px;
   border-bottom: 1px solid var(--ui-border-subtle);
+}
+.workspace-tree__actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 2px;
+}
+.workspace-tree__icon-button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.workspace-tree__refresh-error {
+  margin: 0;
+  padding: 8px 12px;
+  color: var(--ui-text-tertiary);
+  font-size: 11px;
 }
 .workspace-tree__identity {
   display: flex;
@@ -548,7 +673,7 @@ watch(() => [props.agentId, props.threadId], loadRoot, { immediate: true })
   min-width: 18px;
   height: 18px;
   place-items: center;
-  border-radius: 9px;
+  border-radius: var(--ui-radius-full);
   background: var(--ui-bg-hover);
   color: var(--ui-text-secondary);
   font-style: normal;
@@ -655,6 +780,7 @@ watch(() => [props.agentId, props.threadId], loadRoot, { immediate: true })
 }
 
 .workspace-context-menu {
+  --motion-origin: top left;
   position: fixed;
   z-index: 10050;
   display: flex;
@@ -667,7 +793,7 @@ watch(() => [props.agentId, props.threadId], loadRoot, { immediate: true })
   background: var(--ui-bg-elevated);
   box-shadow: var(--ui-shadow-lg);
 }
-.workspace-context-menu button {
+.workspace-context-menu :is(button, a) {
   display: flex;
   min-height: 30px;
   align-items: center;
@@ -678,10 +804,11 @@ watch(() => [props.agentId, props.threadId], loadRoot, { immediate: true })
   background: transparent;
   color: var(--ui-text-secondary);
   font-size: 11px;
+  text-decoration: none;
   text-align: left;
   cursor: pointer;
 }
-.workspace-context-menu button:hover {
+.workspace-context-menu :is(button, a):hover {
   background: var(--ui-bg-hover);
   color: var(--ui-text-primary);
 }

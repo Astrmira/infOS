@@ -21,6 +21,15 @@ function createMessage(partial: Partial<InboundMessage> = {}): InboundMessage {
     senderName: partial.senderName ?? '主人',
     content: partial.content ?? '你好',
     agentId: partial.agentId ?? 'pero',
+    accountId:
+      partial.accountId ??
+      String((partial.rawEvent as Record<string, unknown> | undefined)?.self_id ?? ''),
+    messageId:
+      partial.messageId ??
+      String((partial.rawEvent as Record<string, unknown> | undefined)?.message_id ?? ''),
+    isMentioned:
+      partial.isMentioned ??
+      (partial.rawEvent as Record<string, unknown> | undefined)?._isMentioned === true,
     rawEvent: partial.rawEvent ?? {},
     attachments: partial.attachments,
   }
@@ -184,7 +193,8 @@ describe('SocialSessionManager', () => {
     const session = manager.getActiveSessions('group')[0]!
     expect(callback).not.toHaveBeenCalled()
     expect(session.phase).toBe('ready')
-    expect(session.pendingMessages.map((item) => item.content)).toEqual(['二', '三'])
+    // 观察窗口至少保留默认评估门槛的三条消息，避免容量小于触发门槛。
+    expect(session.pendingMessages.map((item) => item.content)).toEqual(['一', '二', '三'])
   })
 
   it('回复后进入 engaged/cooldown，并在过期后回到 idle/ready', () => {
@@ -231,6 +241,7 @@ describe('SocialSessionManager', () => {
     await manager.handleInbound(
       createMessage({ channelId: 'g3', rawEvent: { _isMentioned: true } }),
     )
+    await vi.advanceTimersByTimeAsync(0)
     const session = manager.getActiveSessions('group')[0]!
 
     expect(callback).toHaveBeenCalled()
@@ -322,7 +333,7 @@ describe('StickerService', () => {
       ),
     )
     expect(result.success).toBe(false)
-    expect(result.error).toContain('不属于当前 QQ 账号')
+    expect(result.error).toBe('SOCIAL_MESSAGE_SOURCE_INVALID')
     expect(adapter.collect).not.toHaveBeenCalled()
   })
 

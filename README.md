@@ -11,13 +11,13 @@
   <h3>让 AI 成为真正有温度的伙伴</h3>
   <p>一个容纳人格、记忆与行动的数字空间。陪你聊天，也陪你把想法做出来。</p>
   <p>
-    <a href="https://github.com/YoKONCy/infOS/releases/latest"><img src="https://img.shields.io/github/v/release/YoKONCy/infOS?style=flat-square&amp;label=Release&amp;labelColor=252737&amp;color=9b87cf" alt="最新发布版本" /></a>
-    <a href="https://github.com/YoKONCy/infOS/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/YoKONCy/infOS/ci.yml?branch=main&amp;style=flat-square&amp;logo=githubactions&amp;logoColor=white&amp;label=CI&amp;labelColor=252737" alt="CI 工作流状态" /></a>
-    <a href="./LICENSE"><img src="https://img.shields.io/github/license/YoKONCy/infOS?style=flat-square&amp;label=License&amp;labelColor=252737&amp;color=789cce" alt="Apache-2.0 开源许可证" /></a>
-    <a href="https://github.com/YoKONCy/infOS/releases"><img src="https://img.shields.io/github/downloads/YoKONCy/infOS/total?style=flat-square&amp;label=Downloads&amp;labelColor=252737&amp;color=c78faf" alt="Release 累计下载量" /></a>
-    <a href="https://github.com/YoKONCy/infOS/stargazers"><img src="https://img.shields.io/github/stars/YoKONCy/infOS?style=flat-square&amp;logo=github&amp;labelColor=252737&amp;color=b5a0da" alt="GitHub Stars" /></a>
+    <a href="https://github.com/Astrmira/infOS/releases/latest"><img src="https://img.shields.io/github/v/release/Astrmira/infOS?style=flat-square&amp;label=Release&amp;labelColor=252737&amp;color=9b87cf" alt="最新发布版本" /></a>
+    <a href="https://github.com/Astrmira/infOS/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Astrmira/infOS/ci.yml?branch=main&amp;style=flat-square&amp;logo=githubactions&amp;logoColor=white&amp;label=CI&amp;labelColor=252737" alt="CI 工作流状态" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/github/license/Astrmira/infOS?style=flat-square&amp;label=License&amp;labelColor=252737&amp;color=789cce" alt="Apache-2.0 开源许可证" /></a>
+    <a href="https://github.com/Astrmira/infOS/releases"><img src="https://img.shields.io/github/downloads/Astrmira/infOS/total?style=flat-square&amp;label=Downloads&amp;labelColor=252737&amp;color=c78faf" alt="Release 累计下载量" /></a>
+    <a href="https://github.com/Astrmira/infOS/stargazers"><img src="https://img.shields.io/github/stars/Astrmira/infOS?style=flat-square&amp;logo=github&amp;labelColor=252737&amp;color=b5a0da" alt="GitHub Stars" /></a>
   </p>
-  <p><a href="#quick-start"><b>下载安装</b></a>　 /　 <a href="https://www.perofamily.top"><b>阅读文档</b></a>　 /　 <a href="#sub-apps"><b>探索子应用</b></a>　 /　 <a href="https://github.com/YoKONCy/infOS/issues"><b>交流与反馈</b></a></p>
+  <p><a href="#quick-start"><b>下载安装</b></a>　 /　 <a href="https://wiki.perofamily.top"><b>阅读文档</b></a>　 /　 <a href="#sub-apps"><b>探索子应用</b></a>　 /　 <a href="https://github.com/Astrmira/infOS/issues"><b>交流与反馈</b></a></p>
 </div>
 
 <br />
@@ -86,7 +86,7 @@
 - **主动的关怀 (Proactive Care)**：它不满足于单纯的"你问我答"，还能理解你的状态，在合适的时机递上一句关心。
 - **成长的能力 (Evolution)**：它会犯错，但也会反思。通过 NIT 工具协议和 Reflection 自省系统，它在一次次交互中学会如何更好地理解你。
 
-PeroperoChat 不仅仅是一个桌宠应用，它是 **Pero** 的"灵魂容器"；而 **infOS** 是承载它的智能运行时内核——一个以"主 Agent"为中心的 AI 工作站。它已从 Python 版全面重写为 **TypeScript 全栈架构**（Hono + Vue 3 + Electron），并用 **Rust** 重写了最耗性能的核心算法：会话（Thread）负责承载对话、编译器负责统一整理上下文、记忆则经过"候选 → 门控 → 正式记忆"三层把关——让每一份温暖都建立在清晰、可审计的工程之上。
+PeroperoChat 不仅仅是一个桌宠应用，它是 **Pero** 的"灵魂容器"；而 **infOS** 是承载它的智能运行时内核——一个以"主 Agent"为中心的 AI 工作站。它已从 Python 版全面重写为 **TypeScript 全栈架构**（Hono + Vue 3 + Electron），并通过上游 npm 依赖 **TriviumDB** 接入原生存储与检索能力：会话（Thread）负责承载对话、编译器负责统一整理上下文、记忆则经过"候选 → 门控 → 正式记忆"三层把关——让每一份温暖都建立在清晰、可审计的工程之上。
 
 <br/>
 
@@ -106,13 +106,12 @@ PeroperoChat 不仅仅是一个桌宠应用，它是 **Pero** 的"灵魂容器"�
 
 ### 🏗️ Infrastructure · 基础设施
 
-让 AI 伙伴能**真正跑起来**的地基：桌面端用 Electron 呈现，后端用 Node 服务（Hono）承载，高性能算子交给 Rust——三条技术栈各司其职，共同组成一个可独立部署、可审计、可扩展的「AI 操作系统」底座。
+让 AI 伙伴能**真正跑起来**的地基：桌面端用 Electron 呈现，后端用 Node 服务（Hono）承载，原生存储与检索接入上游 TriviumDB 包——各层通过明确接口协作，共同组成一个可独立部署、可审计、可扩展的「AI 操作系统」底座。
 
 <p>
   <img src="https://img.shields.io/badge/TypeScript-3178c6?style=flat-square&amp;logo=typescript&amp;logoColor=white" alt="TypeScript" />
   <img src="https://img.shields.io/badge/Vue_3-4b8978?style=flat-square&amp;logo=vuedotjs&amp;logoColor=white" alt="Vue 3" />
   <img src="https://img.shields.io/badge/Electron-657e96?style=flat-square&amp;logo=electron&amp;logoColor=white" alt="Electron" />
-  <img src="https://img.shields.io/badge/Rust-936d85?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Rust" />
   <img src="https://img.shields.io/badge/Node.js-668c6a?style=flat-square&amp;logo=nodedotjs&amp;logoColor=white" alt="Node.js" />
   <img src="https://img.shields.io/badge/Docker-648fc4?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker" />
   <img src="https://img.shields.io/badge/SQLite-637a9c?style=flat-square&amp;logo=sqlite&amp;logoColor=white" alt="SQLite" />
@@ -147,7 +146,7 @@ PeroperoChat 不仅仅是一个桌宠应用，它是 **Pero** 的"灵魂容器"�
 - **🎮 沉浸式 3D 交互**：Pero 并非一张贴图——它是一个会动、有骨骼动画的 3D 角色（基于 Bedrock 3D 引擎）。你可以拖它、戳它，它会有物理反馈；透明渲染让它仿佛"浮"在桌面窗口之上。
 - **🎭 多角色并存与自定义人设**：想同时养好几个伙伴？没问题。每个人设文件声明一个角色的性格、会用什么工具、擅长什么技能，多个性格迥异的 AI 伙伴可以同时住在你的桌面上。
 - **🏠 据点多角色房间（Stronghold）**：把多位伙伴放进同一间"房"。它们各有各的记忆和权限，却能在房间里自然地互动聊天——这是"一个主 Agent 管全局、不同房间互不越界"这一设计的直观体现。
-- **🗂️ 存档与创意工坊**：角色、模型、扩展都能通过 Steam 云存档和创意工坊保存、订阅、分享，来源分成「官方 / 工坊 / 本地」三档，装上即用，换设备也不丢。
+- **🗂️ 资源与存档**：支持官方和本地资源；桌面客户端可扫描 Steam 创意工坊模型。Steam 本地模式自动保存完整快照，退出前再次保存，失败后保留本机检查点并重试；跨设备恢复时保护本机数据并处理冲突。
 - **🎨 Pixel + Glass 设计语言**：像素风图标 + 毛玻璃质感，再配柔和的阴影和微动效，看起来轻盈又有呼吸感。整套界面由自研组件库（PButton、PCard、PModal 等）统一风格。
 
 <br />
@@ -188,7 +187,7 @@ PeroperoChat 不仅仅是一个桌宠应用，它是 **Pero** 的"灵魂容器"�
 
 > 面向开发者——这是引擎底层"凭什么能做到"的部分，术语会多一些，但都配了白话解释。
 
-- **⚡ 毫秒级联想记忆**：从海量记忆里"想起"相关的事，快到毫秒级。它用的是自研检索算法（PEDSA），核心代码用 Rust 写（TriviumDB 引擎），在 1 亿条噪音数据的测试里能做到约 **2.95ms** 出结果。检索时还会综合语义分解、图谱扩散、多样性采样等多种手段，既找得准、又不重复。
+- **⚡ 联想记忆**：通过上游 TriviumDB npm 包接入文本、向量与图检索。infOS 负责事件记事、来源追溯、检索编排与数据一致性，原生引擎源码及其编译链由上游维护。
 - **🧠 主 Agent + 会话（Thread）模型**：把每个伙伴的「身份、记忆、工作区、上下文、会话、能力」六样东西统一管理。一次对话就是一个 Thread（会话），而 channel（`desktop` 桌面 / `group` 据点群聊）决定它用什么上下文、记住什么、能做什么（「陪伴」已退役为请求级 `ambient` 作用域，不再是持久 channel）。谁在哪个窗口、哪个房间，就归谁管，互不串台。
 - **✍️ 只读上下文编译器**：喂给 AI 的提示词并非前端随手拼凑，它由后端统一"编译"——历史消息不重复、每条信息都能说清"为什么进了这轮提示词"，方便排查和审计。
 - **📜 NIT 工具协议**：给 AI 准备的一套"脚本语言"，让它能像写小程序一样把多步操作编排起来（支持条件、循环、并行、容错），再通过标准的工具调用交给系统执行。
@@ -219,9 +218,9 @@ flowchart TD
             API["Hono REST API (:9120)"]
             Agent["Agent Service + ReAct Loop"]
 
-            subgraph "Memory Core"
-                TDB["TriviumDB (Rust N-API)"]
-                NIT["NIT Runtime (Rust N-API)"]
+            subgraph "Storage & Tool Runtime"
+                TDB["TriviumDB（上游原生依赖）"]
+                NIT["NIT Runtime（TypeScript）"]
             end
 
             API --> Agent
@@ -309,7 +308,8 @@ infOS/
 │   │       ├── components/        # 🧱 UI 组件库 (Chat / Avatar / Stronghold / pixel/)
 │   │       ├── stores/            # 📦 Pinia 全局状态
 │   │       └── api/               # 📡 Transport 层 (IPC / REST 自动切换)
-│   └── wiki/                      # 📖 VitePress 文档站
+│   ├── wiki/                      # 📖 VitePress 文档站
+│   └── site/                      # 🌸 萌动链接官网
 │
 ├── electron/                      # 🖥️ Electron 壳层 (主进程/预加载)
 ├── docker/                        # 🐳 Dockerfile (backend + frontend)
@@ -324,7 +324,7 @@ infOS/
 | :-------------- | :--------------- | :------------------------------------------------- |
 | **后端框架**    | Hono             | 轻量、原生 TypeScript、遵循 Web 标准               |
 | **数据库访问**  | Drizzle          | 写法贴近 SQL，对 SQLite 支持好                     |
-| **向量+图谱**   | TriviumDB (Rust) | 自研引擎，向量、图谱、关系三合一                   |
+| **向量+图谱**   | TriviumDB npm 包 | 上游原生引擎；仓库维护 TS 适配与数据兼容 |
 | **前端**        | Vue 3 + Pinia    | 响应式 + 组合式写法，状态管理清晰                  |
 | **通信**        | JSON over WS     | 通过 WebSocket 传输轻量 JSON 消息（Protobuf 为后续可扩展项） |
 | **桌面壳**      | Electron         | 支持 3D 渲染与系统级交互                           |
@@ -345,7 +345,7 @@ infOS/
 
 PeroperoChat 的陪伴体验，建立在 infOS 的记忆引擎之上——这是整个项目最核心的技术。这套引擎并非简单的"存了再取"，它是一个完整的 **感知 → 存储 → 关联 → 检索 → 反思** 闭环：先记下发生的事，再在需要时"联想"出相关记忆，事后还会自我整理。
 
-所有算法和性能都由自研的 **TriviumDB** 引擎（用 Rust 编写的"向量 + 图谱"数据库）承载。重构后的长记忆不再是"摘要节点"，而是 **Agent 对与用户真实互动的主观事件记事（EventNote）**：以系统时间轴为权威主干，每条记事都带**来源追溯（Provenance）**，能回答"它从哪来、为什么重要、是否已被取代"。
+向量与图存储通过上游 **TriviumDB** npm 包接入，应用侧检索编排与记忆生命周期由 TypeScript 服务维护。重构后的长记忆不再是"摘要节点"，而是 **Agent 对与用户真实互动的主观事件记事（EventNote）**：以系统时间轴为权威主干，每条记事都带**来源追溯（Provenance）**，能回答"它从哪来、为什么重要、是否已被取代"。
 
 ### 记忆的一生
 
@@ -364,9 +364,7 @@ PeroperoChat 的陪伴体验，建立在 infOS 的记忆引擎之上——这是
                                   ├─ SA-PPR 图扩散              Token 预算严格受控
                                   ├─ FISTA 残差寻隐
                                   ├─ DPP 多样性采样
-                                  ├─ ContextRNN 扩散偏置
-                                  ├─ Leiden 社区加权
-                                  └─ 检索反馈在线学习
+                                  └─ Leiden 社区加权
                  │                         │
                  └────────────┬────────────┘
                               ▼
@@ -406,75 +404,42 @@ infOS 将“系统自动想起记忆”和“Agent 主动查图”拆成两条�
 
 | 模式 | 入口 | 检索方式 | 关键保证 |
 | :--- | :--- | :--- | :--- |
-| **自动 RAG** | 每轮上下文编译 | 默认向量 + BM25；可在总览页启用 SA-PPR 高级管线 | 固定补充物理时间轴末尾与每个命中事件的直接前驱，均不占 `top_k` |
+| **自动 RAG** | 每轮上下文编译 | 默认向量 + BM25；可在「核心记忆 → RAG 配置 → 高级检索」启用 SA-PPR 高级管线 | 固定补充物理时间轴末尾与每个命中事件的直接前驱，均不占 `top_k` |
 | **主动图查询** | `query_event_notes` 工具 | 确定性 BFS | 严格遵守方向、边标签、最大深度、最大节点数与返回 Token 预算；不受 SA-PPR 开关影响 |
 
-自动 RAG 的高级模式调用 TriviumDB `searchAdvanced()`。`启用 SA-PPR 高级管线` 是总开关；关闭后 FISTA、DPP、ContextRNN、Leiden 和反馈闭环会被前后端共同强制关闭。
+自动 RAG 的高级模式调用 TriviumDB `searchAdvanced()`。`启用 SA-PPR 高级管线` 是总开关，FISTA、DPP 与 Leiden 通过各自开关选择参与。
 
-| 模块 | 作用 | 配置关系 |
-| :--- | :--- | :--- |
-| SA-PPR | 从向量锚点沿事件关系图扩散，召回语义距离较远但图上相关的事件 | 高级管线总开关，可配置扩散深度、回跳概率和最低分数 |
-| FISTA | 从基础候选未解释的残差中补充弱信号 | 依赖 SA-PPR，可独立开关 |
-| DPP | 降低最终候选之间的语义重复 | 依赖 SA-PPR，可独立开关 |
-| ContextRNN | 根据当前对话轨迹生成与 Embedding 同维度的 `diffusionBias` | 依赖 SA-PPR，可独立开关 |
-| Leiden | 发现事件社区，并按 Query 或 ContextRNN 方向计算社区加权 | 依赖 SA-PPR，可独立开关 |
-| 反馈闭环 | 在回复成功持久化后，根据命中记忆是否被回答引用在线训练 minGRU 和输出权重 | 依赖 SA-PPR，可独立开关 |
+| 模块 | 职责 | 配置关系 |
+| --- | --- | --- |
+| SA-PPR | 根据当前查询向量及事件关系图扩散召回 | 高级管线总开关 |
+| FISTA | 从残差信号中补充较弱的关联线索 | 依赖 SA-PPR，可独立开关 |
+| DPP | 降低召回结果的语义重复 | 依赖 SA-PPR，可独立开关 |
+| Leiden | 发现事件社区，按当前查询向量计算社区加权 | 依赖 SA-PPR，可独立开关 |
 
 <details>
-<summary><b>深入阅读：ContextRNN、Leiden 与检索反馈闭环</b></summary>
+<summary><b>深入阅读：查询驱动的高级检索</b></summary>
 
-### 高级自动 RAG 的三个认知构件
-
-这三个构件各管一件事：**ContextRNN** 感知"现在在聊什么"，**Leiden 聚类** 自动把记忆分主题，**反馈闭环** 负责事后纠错。
-
-#### A. ContextRNN — 对话轨迹感知 (minGRU)
-
-它像一个持续更新的“对话方向感知器”。启用 SA-PPR 与 ContextRNN 后，每轮自动 RAG 会使用 Query Embedding 更新轻量级 **minGRU** 隐状态（256 维），再投影成与当前 Embedding 配置相同维度的扩散偏置：
-
-```
-  z_t = σ(W_z @ x_t)                    门控
-  h̃_t = W_h @ x_t                      候选状态
-  h_{t+1} = (1 - z_t) ⊙ h_t + z_t ⊙ h̃_t   状态更新
-```
-
-- **生成扩散偏置**：`diffusionBias = W_out × h_t`，交给 TriviumDB 调制 SA-PPR 扩散方向
-- **动态输入维度**：投影矩阵跟随当前 Memory Store 的 Embedding 维度，不再固定为 1536
-- **隐状态持久化**：每分钟 checkpoint，并在系统关闭时保存状态和在线学习权重
-- **实现**：Retrieval 域纯 TypeScript minGRU + `ContextRnn`
-
-#### B. Leiden 聚类 — 自动社区发现
-
-自动 RAG 可调用 TriviumDB `leidenCluster()` 发现事件社区，并计算 Query/ContextRNN 方向与各社区质心的亲和度，将其作为高级候选排序加权。ContextRNN 关闭时，Leiden 仍可使用 Query Embedding 独立工作。
-
-#### C. 检索反馈闭环 — 隐式信号采集
-
-反馈只针对当前 Pair 的高级自动 RAG 命中，Trace 以 Pair ID 隔离，避免并发 Thread 相互覆盖。Assistant 回复成功持久化后，系统通过事件 topics/participants 是否出现在回复中生成隐式正负反馈，并在线更新 minGRU 与输出矩阵；临时回合不训练，训练失败也不会影响已经完成的回复。
-
-#### 高级自动 RAG 实时流程
+Leiden 聚类通过 TriviumDB `leidenCluster()` 取得事件社区与质心，当前查询向量与质心的亲和度用于候选加权。每次查询读取当前检索配置，记忆删除和恢复通过检索版本校验使在途旧结果失效。
 
 ```text
-  用户输入 ──→ Query Embedding
-               ├─ 可选 ContextRNN 更新并生成 diffusionBias
-               ├─ TriviumDB searchAdvanced
-               │  ├─ 向量/文本锚定
-               │  ├─ 可选 FISTA
-               │  ├─ SA-PPR 图扩散
-               │  └─ 可选 DPP
-               ├─ 可选 Leiden 社区加权
-               ├─ 截取 top_k
-               ├─ 补时间轴末尾与直接前驱
-               └─ 注入 Prompt → LLM → 可选 Pair 级反馈训练
+本次查询 → Embedding → searchAdvanced()
+                         ├─ SA-PPR 图扩散
+                         ├─ 可选 FISTA 残差补充
+                         └─ 可选 DPP 多样性选择
+                       → 可选 Leiden 社区加权
+                       → 时间轴补充与 Token 预算选择
+                       → ContextCompiler 装配
 ```
 
-> 这条流程只属于自动 RAG。`query_event_notes` 始终走确定性 BFS，不经过 ContextRNN、SA-PPR、Leiden、FISTA、DPP 或反馈训练。
+主动查询 `query_event_notes` 沿确定性 BFS、边类型、方向和返回预算完成图查询。
 
 </details>
 
 ### 3. TriviumDB 引擎层
 
-所有向量、图谱与检索算法都由 **TriviumDB**（自研的 Rust 引擎）统一承载：
+向量与图索引由上游 **TriviumDB** npm 包提供，infOS 负责应用侧检索与数据生命周期：
 
-- **向量 + 图谱一体存储**：`.tdb` 文件同时保存"相似度索引"（HNSW）和"关系图谱"，一个文件就能完整迁移
+- **向量 + 图谱统一管理**：TriviumDB 提供向量与关系索引；迁移须使用一致性快照并保留完整文件组，不能只复制 `.tdb` 主文件
 - **原生双层图谱**：一张"时间链图谱"（按时间先后串）+ 一张"实体概念图谱"（按概念关系串），都用同一套接口写入
 - **记忆隔离与日记互通**：每个伙伴拥有独立的事件记忆库（`memory.tdb`）；社交运行时可通过宿主日记端口读取该 Agent 的每日日记（`dailynotes/*.md`），与桌面共享同一份日记。
 
@@ -606,7 +571,7 @@ infOS 提供由 GHCR 预构建镜像驱动的 Docker Compose 一键部署。无�
 
 ```bash
 # 下载最新 Release 中的一键部署文件
-curl -LO https://github.com/YoKONCy/infOS/releases/latest/download/docker-compose.yml
+curl -LO https://github.com/Astrmira/infOS/releases/latest/download/docker-compose.yml
 
 # 拉取 Backend + Frontend 固定版本镜像并启动
 docker compose up -d
@@ -624,10 +589,12 @@ docker compose up -d
 
 | 容器 | 镜像 | 默认端口 |
 | :--- | :--- | :--- |
-| `backend` | `ghcr.io/yokoncy/infos-backend:<版本>` | `:9120`（API）、`:9121`（能力通道） |
-| `frontend` | `ghcr.io/yokoncy/infos-frontend:<版本>` | `:3000`（Web） |
+| `backend` | `ghcr.io/astrmira/infos-backend:<版本>` | `:9120`（API）、`:9121`（能力通道） |
+| `frontend` | `ghcr.io/astrmira/infos-frontend:<版本>` | `:3000`（Web） |
 
 数据持久化至 Docker Volume `infos-data` 与 `infos-workspaces`。可在启动前设置 `INFOS_WEB_PORT`、`INFOS_PORT`、`INFOS_CAPABILITY_PORT`、`INFOS_LOG_LEVEL` 和 `INFOS_API_TOKEN`。仓库根目录的 `docker-compose.yml` 仍用于开发者从源码构建本地镜像。
+
+开发验收：`pnpm docker:validate` 调用 Compose 校验配置；在隔离环境的容器启动后，运行 `pnpm docker:smoke http://localhost:3000`，验证子应用启动、传输与停止。烟测要求初始子应用未启动，鉴权令牌通过 `INFOS_API_TOKEN` 传入。
 
 <br/>
 
@@ -641,15 +608,36 @@ docker compose up -d
       <sub>08 / HELLO, COMPANION</sub>
       <h3>选一位伙伴，开始相处</h3>
       <ol>
-        <li>下载最新 <a href="https://github.com/YoKONCy/infOS/releases/latest">Windows Release</a>。</li>
+        <li>下载最新 <a href="https://github.com/Astrmira/infOS/releases/latest">Windows Release</a>。</li>
         <li>安装到非中文路径。</li>
         <li>运行 <b>萌动链接：PeroperoChat！.exe</b>，在启动器中选择伙伴和启动方式。</li>
       </ol>
-      <p><a href="https://github.com/YoKONCy/infOS/releases/latest"><b>前往下载 →</b></a></p>
+      <p><a href="https://github.com/Astrmira/infOS/releases/latest"><b>前往下载 →</b></a></p>
     </td>
     <td width="66%" valign="top"><a href=".github/assets/showcase-launcher.png"><img src=".github/assets/showcase-launcher.png" width="100%" alt="浅色 infOS 启动器中的伙伴选择和服务检查" /></a></td>
   </tr>
 </table>
+
+### 数据与备份
+
+侧栏 **设置 → 数据与备份** 管理当前连接的服务端数据。连接远程服务器时，备份保存在远端，点击“导出到本机”或“下载”才会下载到当前设备。
+
+| 范围 | 用途 |
+| :--- | :--- |
+| 配置 | 模型、服务商、提示词与偏好设置 |
+| 角色 | 所选角色的人设、头像和资源、主模式及社交记忆、对话与受管工作区 |
+| 内容 | 按会话、文档、事实对象、任务筛选，组合选择数据模块 |
+| 完整服务端 | 服务端业务数据及子应用数据的整体迁移与恢复 |
+
+局部导出采用逻辑记录；完整导出采用 SQLite 与 TDB 一致性快照。任务导出会附带关联会话和受管工作区；子应用内部的成果需同时选择“子应用数据”。筛选留空表示全部，选择角色范围时须明确勾选角色。筛选列表显示最近 1,000 项；空筛选仍包含全部数据。外部工作目录需单独备份。
+
+导入流程：上传 `.infos-backup` 文件或选择已有备份 → 查看数据量、来源版本与冲突 → 选择保留、覆盖或追加副本，可映射到新角色 → 确认暂存 → **重启当前服务端**。刷新浏览器不会应用导入。完整恢复仅支持整体覆盖，子应用数据不支持追加副本。未确认预览一小时后清理；已确认计划保留至应用或取消。
+
+实际应用前自动建立加密恢复点；恢复点可在备份记录中再次预览和恢复。安装使用数据目录内部的影子目录和恢复日志，保留 Docker 挂载根目录、本机身份及配对信息。分布式同步导入也接入恢复点机制。恢复后的在途任务、审批和待投递请求不会自动重放。
+
+默认排除连接凭据；包含凭据时须设置至少八位口令，使用 scrypt 与 AES-256-GCM 加密。对话正文与用户文件保持原文，其中自行记录的敏感内容也会随包携带。自动恢复点使用服务端本地密钥保护，下载时须指定至少八位口令重新加密；迁移恢复点应从界面下载。备份文件和归档中原文件总量各限 20 GiB，局部逻辑记录总量限 256 MiB。备份目录为数据目录内的 `.backup-state/`，应保留足够空间存放暂存副本和恢复点。
+
+备份捕获时须无正在执行的前台或后台任务；备份子应用或完整服务端时须先停止 Arca、Pictoria。导入目前要求主数据库位于标准路径 `<数据目录>/infos.db`；自定义数据库路径仍可导出，导入前需迁回标准路径。当前支持手动备份与导入前恢复点，暂不包含定时备份。
 
 ### 2. 开发者 (源码运行)
 
@@ -665,7 +653,7 @@ docker compose up -d
 #### Step 1：克隆仓库
 
 ```bash
-git clone https://github.com/YoKONCy/infOS.git
+git clone https://github.com/Astrmira/infOS.git
 cd infOS
 ```
 
@@ -734,7 +722,7 @@ pnpm electron:build:portable
 
 ## 11 · 爱与社区
 
-<p><a href="./LICENSE"><img src="https://img.shields.io/badge/Open_Source-Apache_2.0-9b87cf?style=flat-square&amp;labelColor=252737" alt="Apache-2.0 开源项目" /></a>　<a href="https://github.com/YoKONCy/infOS/pulls">贡献代码</a> · <a href="https://github.com/YoKONCy/infOS/issues">提出建议</a> · <a href="https://www.perofamily.top">一起完善文档</a></p>
+<p><a href="./LICENSE"><img src="https://img.shields.io/badge/Open_Source-Apache_2.0-9b87cf?style=flat-square&amp;labelColor=252737" alt="Apache-2.0 开源项目" /></a>　<a href="https://github.com/Astrmira/infOS/pulls">贡献代码</a> · <a href="https://github.com/Astrmira/infOS/issues">提出建议</a> · <a href="https://wiki.perofamily.top">一起完善文档</a></p>
 
 **infOS 与 PeroperoChat 是完全非盈利的开源项目。**
 
@@ -755,8 +743,8 @@ pnpm electron:build:portable
 
 一个人的想法可以成为起点，一群人的参与才能让它走得更远。无论你擅长开发、设计、创作，还是愿意分享使用体验，都欢迎参与 infOS，一起决定桌面伙伴未来的模样。
 
-<a href="https://github.com/YoKONCy/infOS/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=YoKONCy/infOS" alt="infOS 的 GitHub 贡献者，随贡献记录自动更新" />
+<a href="https://github.com/Astrmira/infOS/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=Astrmira/infOS" alt="infOS 的 GitHub 贡献者，随贡献记录自动更新" />
 </a>
 
 <sub>贡献者展示随 GitHub 贡献记录自动更新，点击头像区域可查看完整名单。也感谢通过建议、测试、文档与创作参与共建的每一位伙伴，期待在这里看到更多新面孔。</sub>
@@ -775,16 +763,16 @@ pnpm electron:build:portable
 
 ### 一起见证它的成长
 
-<a href="https://star-history.com/#YoKONCy/infOS&amp;Date">
+<a href="https://star-history.com/#Astrmira/infOS&amp;Date">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=YoKONCy/infOS&amp;type=Date&amp;theme=dark" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=YoKONCy/infOS&amp;type=Date" />
-    <img src="https://api.star-history.com/svg?repos=YoKONCy/infOS&amp;type=Date" width="100%" alt="infOS 的 GitHub Star 历史曲线" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Astrmira/infOS&amp;type=Date&amp;theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Astrmira/infOS&amp;type=Date" />
+    <img src="https://api.star-history.com/svg?repos=Astrmira/infOS&amp;type=Date" width="100%" alt="infOS 的 GitHub Star 历史曲线" />
   </picture>
 </a>
 
 <p align="center"><b>用扎实的基础设施，承载有温度的信息体。</b><br /><sub>Infrastructure · Infomorph · Infinity</sub></p>
-<p align="center"><a href="#top">回到顶部 ↑</a> · <a href="https://github.com/YoKONCy/infOS/releases/latest">下载 infOS</a> · <a href="https://store.steampowered.com/app/4457100">在 Steam 认识萌动链接</a></p>
+<p align="center"><a href="#top">回到顶部 ↑</a> · <a href="https://github.com/Astrmira/infOS/releases/latest">下载 infOS</a> · <a href="https://store.steampowered.com/app/4457100">在 Steam 认识萌动链接</a></p>
 
 <!--
   🐾 "Meow! If you found this, you're officially a friend of Pero."

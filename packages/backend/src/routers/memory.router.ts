@@ -4,6 +4,8 @@ import { z } from 'zod'
 import { validate as zValidator } from '../lib/validation'
 import type { AppContext } from '../container'
 import type { EventNoteArchiveFilter, EventNoteStatus, EventNoteOriginMode } from '@infos/shared'
+import { memoryEditSchema } from '../schemas/archiveEdit.schema'
+import { throwArchiveEditError, throwArchiveRestoreError } from './archiveEditError'
 
 /** 逗号分隔字符串 → 去重数组 */
 function csv(value: string | undefined): string[] | undefined {
@@ -43,6 +45,15 @@ const archiveQuerySchema = z.object({
 
 export function createMemoryRouter(ctx: AppContext) {
   const router = new Hono()
+
+  router.patch('/:id', zValidator('json', memoryEditSchema), async (c) => {
+    try {
+      const data = await ctx.eventMemoryService.edit(c.req.param('id'), c.req.valid('json'))
+      return c.json({ code: 'OK', data })
+    } catch (error) {
+      throwArchiveEditError(error)
+    }
+  })
 
   // GET /api/memories — 档案组合过滤 + 分页 + facets + stats
   router.get('/', zValidator('query', archiveQuerySchema), async (c) => {
@@ -99,23 +110,11 @@ export function createMemoryRouter(ctx: AppContext) {
     const detail = await ctx.eventMemoryService.detail(c.req.param('id'))
     if (!detail)
       return c.json({ code: 'NOT_FOUND', message: __t('server.routers', '事件记忆不存在') }, 404)
-    const messages = await ctx.threadRepo.findMessagesByPairIds(
-      detail.origin.threadId,
-      detail.origin.pairIds,
-    )
+    const source = await ctx.threadRepo.memorySource(detail.origin)
     return c.json({
       code: 'OK',
       message: __t('server.routers', '获取成功'),
-      data: {
-        available: messages.length > 0,
-        messages: messages.map((message) => ({
-          id: message.id,
-          role: message.role,
-          content: message.content,
-          timestamp: message.timestamp,
-          pairId: message.pairId,
-        })),
-      },
+      data: source,
     })
   })
 
@@ -125,14 +124,15 @@ export function createMemoryRouter(ctx: AppContext) {
   })
 
   router.post('/:id/restore', async (c) => {
-    await ctx.eventMemoryService.restore(c.req.param('id'))
+    try {
+      await ctx.eventMemoryService.restore(c.req.param('id'))
+    } catch (error) {
+      throwArchiveRestoreError(error)
+    }
     return c.json({ code: 'OK', message: __t('server.routers', '记忆已恢复') })
   })
   router.delete('/:id', async (c) => {
-    await ctx.privacyDeletionService.deleteMemory(
-      c.req.param('id'),
-      c.req.query('deleteSource') === 'true',
-    )
+    await ctx.privacyDeletionService.deleteMemory(c.req.param('id'))
     return c.json({ code: 'OK', message: __t('server.routers', '记忆已永久删除') })
   })
   router.get('/deletions/status', (c) =>
@@ -149,7 +149,6 @@ export function createMemoryRouter(ctx: AppContext) {
       z.object({
         ids: z.array(z.string().min(1)).min(1).max(100),
         action: z.enum(['archive', 'restore', 'delete']),
-        deleteSource: z.boolean().default(false),
       }),
     ),
     async (c) => {
@@ -157,10 +156,15 @@ export function createMemoryRouter(ctx: AppContext) {
       const pending: string[] = []
       for (const id of new Set(input.ids)) {
         if (input.action === 'archive') await ctx.eventMemoryService.archive(id)
-        else if (input.action === 'restore') await ctx.eventMemoryService.restore(id)
-        else {
+        else if (input.action === 'restore') {
           try {
-            await ctx.privacyDeletionService.deleteMemory(id, input.deleteSource)
+            await ctx.eventMemoryService.restore(id)
+          } catch (error) {
+            throwArchiveRestoreError(error)
+          }
+        } else {
+          try {
+            await ctx.privacyDeletionService.deleteMemory(id)
           } catch {
             pending.push(id)
           }

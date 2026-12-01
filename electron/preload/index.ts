@@ -14,9 +14,11 @@
 
 import { contextBridge, ipcRenderer } from 'electron'
 import { createEmbeddedSurfaceMotion } from './surfaceMotion'
+import { installDesktopEntry } from './desktopEntry'
 
 const embedded = process.argv.includes('--infos-embedded-app')
 const toastOverlay = process.argv.includes('--infos-toast-overlay')
+if (!embedded && !toastOverlay) installDesktopEntry()
 const toastInvokes = new Set(['desktop-toasts:get-state', 'i18n:get-language'])
 const toastEvents = new Set(['desktop-toasts:changed', 'desktop-toasts:active', 'i18n:changed'])
 const applicationInvokes = new Set([
@@ -42,10 +44,14 @@ contextBridge.exposeInMainWorld('electron', {
   embedded,
   toastOverlay,
   /** 只有主应用页面可取安装实例凭据，子应用和通知层不开放。 */
-  clientCredential: () =>
-    embedded || toastOverlay ? '' : ipcRenderer.sendSync('client-access:credential'),
+  clientCredential: (refresh = false) =>
+    embedded || toastOverlay
+      ? ''
+      : ipcRenderer.sendSync('client-access:credential', refresh ? 'refresh' : undefined),
   backendOrigin: () =>
     embedded || toastOverlay ? '' : ipcRenderer.sendSync('client-access:credential', 'origin'),
+  connectionMode: () =>
+    embedded || toastOverlay ? '' : ipcRenderer.sendSync('client-access:credential', 'mode'),
   /**
    * 调用主进程 (请求/响应式 IPC)
    * 对应 ipcMain.handle()

@@ -1,5 +1,6 @@
 import { t as __t } from '../utils/i18n'
 import { createHash, randomUUID } from 'node:crypto'
+import type { BrowserObserverFrame } from '@infos/shared'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import {
   WebContentsView,
@@ -12,8 +13,41 @@ import {
 import fs from 'node:fs'
 import path from 'node:path'
 import { desktopTabs } from '../windows/desktopTabs'
+import {
+  browserInvocationScope,
+  assertBrowserTargetScope,
+  type BrowserInvocationScope,
+} from './browserScope'
+import {
+  mapScreenshotRegion,
+  screenshotMaxWidth,
+  screenshotPixelRect,
+  type ScreenshotRect,
+} from './screenshotGeometry'
+
+interface BrowserViewport {
+  width: number
+  height: number
+  scrollX: number
+  scrollY: number
+  revision: number
+  zoomFactor: number
+}
+
+interface BrowserScreenshot {
+  owner: string
+  targetId: string
+  scopeKey: string
+  generation: number
+  createdAt: number
+  viewport: BrowserViewport
+  bounds: ScreenshotRect
+  width: number
+  height: number
+}
 
 interface BrowserTarget {
+  scope: BrowserInvocationScope
   id: string
   view: WebContentsView
   tabId: string
@@ -32,10 +66,13 @@ interface BrowserTarget {
   debuggerReady?: Promise<void>
   debuggerEventsBound?: boolean
   pendingScreenshot?: Promise<NativeImage>
+  pendingObserver?: Promise<BrowserObserverFrame>
+  observerFrame?: BrowserObserverFrame
   network: Array<Record<string, unknown>>
 }
 
 interface BrowserDownload {
+  scopeKey: string
   id: string
   filename: string
   state: 'running' | 'completed' | 'cancelled' | 'failed'
@@ -69,6 +106,21 @@ const PARTITION = 'persist:infos-browser'
 const SEARCH_ENDPOINT = 'https://www.bing.com/search?q='
 const NAVIGATION_TIMEOUT_MS = 15_000
 const SCREENSHOT_TIMEOUT_MS = 8_000
+// 独立世界只维护观察版本，不向页面脚本暴露截图引用或宿主状态。
+const SCREENSHOT_WORLD_ID = 1105
+const SCREENSHOT_READ_OPERATIONS = new Set([
+  'screenshot',
+  'elementScreenshot',
+  'inspect',
+  'extract',
+  'listTargets',
+  'domQuery',
+  'sourceSearch',
+  'frameQuery',
+  'runtimeStatus',
+  'networkQuery',
+  'networkBody',
+])
 const MAX_TEXT_LENGTH = 120_000
 const MAX_TARGETS = 8
 const IDLE_TIMEOUT_MS = 5 * 60 * 1000
@@ -85,10 +137,33 @@ type SearchEngine = keyof typeof SEARCH_ENGINES
 
 export class ElectronBrowserRuntime {
   private readonly targets = new Map<string, BrowserTarget>()
-  private activeTargetId?: string
+  private readonly screenshots = new Map<string, BrowserScreenshot>()
+  private defaultActiveTargetId?: string
+  private readonly scopedActiveTargets = new Map<string, string>()
+  private get activeTargetId(): string | undefined {
+    const context = this.invocationContext.getStore()
+    return context ? context.targetId : this.defaultActiveTargetId
+  }
+  private set activeTargetId(id: string | undefined) {
+    const context = this.invocationContext.getStore()
+    if (!context) {
+      this.defaultActiveTargetId = id
+      return
+    }
+    context.targetId = id
+    if (id) this.scopedActiveTargets.set(context.scope.key, id)
+    else this.scopedActiveTargets.delete(context.scope.key)
+    if (context.scope.key === 'legacy') this.defaultActiveTargetId = id
+  }
   private nextTarget = 1
-  private sessionConfigured = false
-  private downloadsAllowed = false
+  private readonly configuredPartitions = new Set<string>()
+  private readonly downloadPermissions = new Map<string, boolean>()
+  private get downloadsAllowed(): boolean {
+    return this.downloadPermissions.get(this.scope().key) ?? false
+  }
+  private set downloadsAllowed(value: boolean) {
+    this.downloadPermissions.set(this.scope().key, value)
+  }
   private readonly downloads = new Map<string, BrowserDownload>()
   private readonly downloadDir = path.join(app.getPath('userData'), 'browser-downloads')
   private invocationQueue: Promise<void> = Promise.resolve()
@@ -96,6 +171,8 @@ export class ElectronBrowserRuntime {
   private invocationTargetId?: string
   private invocationRunning = false
   private readonly invocationContext = new AsyncLocalStorage<{
+    scope: BrowserInvocationScope
+    screenshotCaller?: string
     targetId?: string
     cancelled: boolean
   }>()
@@ -113,11 +190,23 @@ export class ElectronBrowserRuntime {
     input: Record<string, unknown>,
     operatorName = 'Agent',
   ): Promise<unknown> {
+    const scope = browserInvocationScope(input.__browserScope, operatorName)
+    // 旁观不进入操作队列，不锁页面、不续命、不创建或作废 Agent 截图引用。
+    if (operation === 'observeFrame') return this.observeFrame(scope)
     const run = this.invocationQueue.then(() => {
       this.activeOperator = operatorName
       this.touchRuntime()
-      return this.invocationContext.run({ targetId: this.activeTargetId, cancelled: false }, () =>
-        this.invokeOnce(operation, input),
+      return this.invocationContext.run(
+        {
+          scope,
+          screenshotCaller:
+            typeof input.__screenshotCaller === 'string' ? input.__screenshotCaller : undefined,
+          targetId:
+            this.scopedActiveTargets.get(scope.key) ??
+            (scope.key === 'legacy' ? this.defaultActiveTargetId : undefined),
+          cancelled: false,
+        },
+        () => this.invokeOnce(operation, input),
       )
     })
     this.invocationQueue = run.then(
@@ -125,6 +214,73 @@ export class ElectronBrowserRuntime {
       () => undefined,
     )
     return run
+  }
+
+  private async observeFrame(scope: BrowserInvocationScope): Promise<BrowserObserverFrame> {
+    const id = this.scopedActiveTargets.get(scope.key)
+    const target = id ? this.targets.get(id) : undefined
+    if (!target || target.view.webContents.isDestroyed()) return { state: 'closed' }
+    assertBrowserTargetScope(target.scope.key, scope.key)
+    const contents = target.view.webContents
+    const metadata = () => ({
+      targetId: target.id,
+      title: contents.getTitle(),
+      url: contents.getURL(),
+    })
+    // Agent 的正式截图优先；旁观采集之间共享请求，避免多个观看端叠加负载。
+    if (target.pendingScreenshot) return { state: 'waiting', ...metadata() }
+    if (target.observerFrame && Date.now() - target.observerFrame.capturedAt! < 750)
+      return target.observerFrame
+    if (!target.pendingObserver) {
+      const generation = target.generation
+      const capture = (async (): Promise<BrowserObserverFrame> => {
+        if (!contents.debugger.isAttached() || !target.debuggerEventsBound)
+          await this.attachDebugger(target)
+        const result = (await contents.debugger.sendCommand('Page.captureScreenshot', {
+          format: 'jpeg',
+          quality: 60,
+          fromSurface: true,
+          captureBeyondViewport: false,
+        })) as { data?: string }
+        if (contents.isDestroyed() || this.targets.get(id!) !== target) return { state: 'closed' }
+        if (
+          target.generation !== generation ||
+          this.scopedActiveTargets.get(scope.key) !== target.id ||
+          !result.data
+        )
+          return { state: 'waiting' }
+        let image = nativeImage.createFromBuffer(Buffer.from(result.data, 'base64'))
+        if (image.isEmpty()) return { state: 'waiting' }
+        const size = image.getSize()
+        if (size.width > 960) image = image.resize({ width: 960 })
+        const bytes = image.toJPEG(60)
+        if (bytes.length > 384_000) return { state: 'paused' }
+        const frame: BrowserObserverFrame = {
+          state: 'live',
+          ...metadata(),
+          dataUri: `data:image/jpeg;base64,${bytes.toString('base64')}`,
+          ...image.getSize(),
+          capturedAt: Date.now(),
+        }
+        target.observerFrame = frame
+        return frame
+      })().catch((): BrowserObserverFrame => ({ state: 'paused' }))
+      target.pendingObserver = capture
+      void capture.then(() => {
+        if (target.pendingObserver === capture) target.pendingObserver = undefined
+      })
+    }
+    let timer: NodeJS.Timeout | undefined
+    try {
+      return await Promise.race([
+        target.pendingObserver,
+        new Promise<BrowserObserverFrame>((resolve) => {
+          timer = setTimeout(() => resolve({ state: 'paused' }), 3_000)
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
 
   private async invokeOnce(operation: string, input: Record<string, unknown>): Promise<unknown> {
@@ -162,6 +318,12 @@ export class ElectronBrowserRuntime {
   }
 
   private async dispatch(operation: string, input: Record<string, unknown>): Promise<unknown> {
+    // 坐标动作先验证自己的截图引用，其余页面变更在执行前作废旧图。
+    if (
+      !SCREENSHOT_READ_OPERATIONS.has(operation) &&
+      !['click', 'nativeClick', 'hover'].includes(operation)
+    )
+      this.clearScreenshots(this.scope().key)
     switch (operation) {
       case 'open':
         return this.open(String(input.url ?? 'about:blank'))
@@ -172,13 +334,17 @@ export class ElectronBrowserRuntime {
       case 'search':
         return this.search(input)
       case 'screenshot':
-        return this.screenshot()
+        return this.screenshot(input)
       case 'elementScreenshot':
         return this.elementScreenshot(input)
       case 'click':
       case 'nativeClick':
+        if (input.screenshotId !== undefined || input.x !== undefined || input.y !== undefined)
+          return this.pointAction(input, false)
         return this.click(String(input.handle ?? input.target ?? ''))
       case 'hover':
+        if (input.screenshotId !== undefined || input.x !== undefined || input.y !== undefined)
+          return this.pointAction(input, true)
         return this.hover(String(input.handle ?? input.target ?? ''))
       case 'type':
       case 'setValue':
@@ -238,8 +404,11 @@ export class ElectronBrowserRuntime {
   }
 
   private activateTarget(target: BrowserTarget): void {
+    if (this.invocationContext.getStore())
+      assertBrowserTargetScope(target.scope.key, this.scope().key)
     if (this.invocationContext.getStore()?.cancelled)
       throw new Error('WEB_OPERATION_CANCELLED: 浏览器操作已结束')
+    if (this.activeTargetId !== target.id) this.clearScreenshots(target.scope.key)
     this.activeTargetId = target.id
     // Agent 的操作目标与用户正在查看的标签分别维护。
     const context = this.invocationContext.getStore()
@@ -336,12 +505,18 @@ export class ElectronBrowserRuntime {
       if (!target.view.webContents.isDestroyed()) await desktopTabs.close(target.tabId, true)
     }
     this.targets.clear()
+    this.screenshots.clear()
+    this.scopedActiveTargets.clear()
     this.programmaticCloseTargetIds.clear()
     this.activeTargetId = undefined
-    await session
-      .fromPartition(PARTITION)
-      .clearAuthCache()
-      .catch(() => undefined)
+    await Promise.all(
+      [...this.configuredPartitions].map((partition) =>
+        session
+          .fromPartition(partition)
+          .clearAuthCache()
+          .catch(() => undefined),
+      ),
+    )
   }
 
   private async loadUrlWithTimeout(contents: WebContents, url: string): Promise<void> {
@@ -426,6 +601,7 @@ export class ElectronBrowserRuntime {
           : 'bing_global'
     const maxResults = Math.min(30, Math.max(1, Number(input.maxResults ?? 10)))
     const cacheKey = JSON.stringify({
+      partition: this.scope().partition,
       query,
       engine,
       maxResults,
@@ -663,6 +839,7 @@ export class ElectronBrowserRuntime {
   }
 
   private async elementScreenshot(input: Record<string, unknown>): Promise<unknown> {
+    if (input.maxWidth !== undefined) screenshotMaxWidth(input.maxWidth)
     const key = String(input.imageId ?? input.handle ?? input.target ?? '')
     if (!key) throw new Error('WEB_IMAGE_TARGET_REQUIRED: 缺少图片ID或元素句柄')
     this.assertHandleGeneration(key)
@@ -704,34 +881,222 @@ export class ElectronBrowserRuntime {
     )
       throw new Error('WEB_IMAGE_TARGET_HIDDEN: 目标元素没有可见的截图区域')
     this.assertScreenshotTarget(target, generation)
+    const viewport = await this.screenshotViewport(target)
     const image = await this.captureViewport(target)
-    const viewport = (await contents.executeJavaScript(
-      '({ width: innerWidth, height: innerHeight, scrollX, scrollY })',
-    )) as { width: number; height: number; scrollX: number; scrollY: number }
+    const after = await this.screenshotViewport(target)
     this.assertScreenshotTarget(target, generation)
     if (
       viewport.width !== bounds.viewportWidth ||
       viewport.height !== bounds.viewportHeight ||
       viewport.scrollX !== bounds.scrollX ||
-      viewport.scrollY !== bounds.scrollY
+      viewport.scrollY !== bounds.scrollY ||
+      JSON.stringify(viewport) !== JSON.stringify(after)
     )
       throw new Error('WEB_SCREENSHOT_STALE: 截图期间页面尺寸或位置已变化，请重新读取元素后截图')
-    // 先统一获取当前视口，再按实际图像比例裁剪，兼容缩放与高 DPI。
-    const size = image.getSize()
-    const scaleX = size.width / bounds.viewportWidth
-    const scaleY = size.height / bounds.viewportHeight
-    const x = Math.max(0, Math.floor(bounds.x * scaleX))
-    const y = Math.max(0, Math.floor(bounds.y * scaleY))
-    const right = Math.min(size.width, Math.ceil((bounds.x + bounds.width) * scaleX))
-    const bottom = Math.min(size.height, Math.ceil((bounds.y + bounds.height) * scaleY))
-    const cropped = image.crop({ x, y, width: right - x, height: bottom - y })
-    if (cropped.isEmpty()) throw new Error('WEB_SCREENSHOT_EMPTY: 未生成元素截图')
-    return { base64: cropped.toPNG().toString('base64'), mimeType: 'image/png', target: key }
+    return {
+      ...this.screenshotResult(target, image, viewport, bounds, input.maxWidth),
+      target: key,
+    }
   }
 
-  private async screenshot(): Promise<unknown> {
-    const image = await this.captureViewport(this.activeTarget())
-    return { base64: image.toPNG().toString('base64'), mimeType: 'image/png' }
+  private async screenshot(input: Record<string, unknown>): Promise<unknown> {
+    const target = this.activeTarget()
+    const generation = target.generation
+    const viewport = await this.screenshotViewport(target)
+    const reference =
+      input.region !== undefined
+        ? this.screenshotReference(input.screenshotId, target, viewport)
+        : undefined
+    const bounds = reference
+      ? mapScreenshotRegion(input.region, reference, reference.bounds)
+      : { x: 0, y: 0, width: viewport.width, height: viewport.height }
+    if (input.maxWidth !== undefined) screenshotMaxWidth(input.maxWidth)
+    const image = await this.captureViewport(target)
+    const after = await this.screenshotViewport(target)
+    this.assertScreenshotTarget(target, generation)
+    if (JSON.stringify(viewport) !== JSON.stringify(after)) throw this.staleScreenshot()
+    return {
+      ...this.screenshotResult(target, image, viewport, bounds, input.maxWidth),
+      ...(reference ? { referenceScreenshotId: input.screenshotId } : {}),
+    }
+  }
+
+  private staleScreenshot(): Error {
+    return new Error(
+      __t('errors.electron', 'WEB_SCREENSHOT_STALE: 参考截图已过期或页面视口已变化，请重新截图'),
+    )
+  }
+
+  private async screenshotViewport(target: BrowserTarget): Promise<BrowserViewport> {
+    const generation = target.generation
+    const viewport = (await target.view.webContents.executeJavaScriptInIsolatedWorld(
+      SCREENSHOT_WORLD_ID,
+      [
+        {
+          code: `(() => {
+        if (!globalThis.__infosScreenshotViewport) {
+          const state = { revision: 0 };
+          globalThis.__infosScreenshotViewport = state;
+          const changed = () => state.revision++;
+          addEventListener('scroll', changed, true);
+          addEventListener('resize', changed);
+          visualViewport?.addEventListener('resize', changed);
+          visualViewport?.addEventListener('scroll', changed);
+        }
+        return { width: innerWidth, height: innerHeight, scrollX, scrollY,
+          revision: globalThis.__infosScreenshotViewport.revision };
+      })()`,
+        },
+      ],
+    )) as Omit<BrowserViewport, 'zoomFactor'>
+    this.assertScreenshotTarget(target, generation)
+    return { ...viewport, zoomFactor: target.view.webContents.getZoomFactor() }
+  }
+
+  private screenshotReference(
+    id: unknown,
+    target: BrowserTarget,
+    viewport: BrowserViewport,
+  ): BrowserScreenshot {
+    const reference = this.screenshots.get(String(id ?? ''))
+    if (
+      !reference ||
+      reference.owner !== this.screenshotOwner() ||
+      reference.targetId !== target.id ||
+      reference.scopeKey !== this.scope().key ||
+      reference.generation !== target.generation ||
+      Date.now() - reference.createdAt > 120_000 ||
+      JSON.stringify(reference.viewport) !== JSON.stringify(viewport)
+    )
+      throw this.staleScreenshot()
+    return reference
+  }
+
+  private screenshotOwner(): string {
+    return JSON.stringify([
+      this.activeOperator,
+      this.invocationContext.getStore()?.screenshotCaller,
+    ])
+  }
+
+  private clearScreenshots(scopeKey: string): void {
+    for (const [id, reference] of this.screenshots)
+      if (reference.scopeKey === scopeKey) this.screenshots.delete(id)
+  }
+
+  private screenshotResult(
+    target: BrowserTarget,
+    image: NativeImage,
+    viewport: BrowserViewport,
+    area: ScreenshotRect,
+    maxWidth?: unknown,
+  ) {
+    const size = image.getSize()
+    const pixels = screenshotPixelRect(
+      {
+        x: (area.x * size.width) / viewport.width,
+        y: (area.y * size.height) / viewport.height,
+        width: (area.width * size.width) / viewport.width,
+        height: (area.height * size.height) / viewport.height,
+      },
+      size,
+    )
+    const bounds = {
+      x: (pixels.x * viewport.width) / size.width,
+      y: (pixels.y * viewport.height) / size.height,
+      width: (pixels.width * viewport.width) / size.width,
+      height: (pixels.height * viewport.height) / size.height,
+    }
+    let cropped = image.crop(pixels)
+    if (maxWidth !== undefined && cropped.getSize().width > screenshotMaxWidth(maxWidth))
+      cropped = cropped.resize({ width: screenshotMaxWidth(maxWidth), quality: 'best' })
+    if (cropped.isEmpty()) throw new Error('WEB_SCREENSHOT_EMPTY: 未生成元素截图')
+    const screenshotId = randomUUID()
+    const outputSize = cropped.getSize()
+    this.screenshots.set(screenshotId, {
+      owner: this.screenshotOwner(),
+      targetId: target.id,
+      scopeKey: this.scope().key,
+      generation: target.generation,
+      createdAt: Date.now(),
+      viewport,
+      bounds,
+      ...outputSize,
+    })
+    while (this.screenshots.size > 32)
+      this.screenshots.delete(this.screenshots.keys().next().value!)
+    return {
+      base64: cropped.toPNG().toString('base64'),
+      mimeType: 'image/png',
+      screenshotId,
+      coordinateContext: {
+        screenshotId,
+        targetId: target.id,
+        generation: target.generation,
+        coordinateSpace: 'screenshot',
+        screenshotWidth: outputSize.width,
+        screenshotHeight: outputSize.height,
+        sourceCoordinateSpace: 'viewport-css',
+        bounds,
+        viewport,
+      },
+    }
+  }
+
+  private async pointAction(input: Record<string, unknown>, hover: boolean): Promise<unknown> {
+    const target = this.activeTarget()
+    await this.attachDebugger(target)
+    const viewport = await this.screenshotViewport(target)
+    const reference = this.screenshotReference(input.screenshotId, target, viewport)
+    const x = input.x,
+      y = input.y
+    if (
+      typeof x !== 'number' ||
+      typeof y !== 'number' ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      x < 0 ||
+      y < 0 ||
+      x >= reference.width ||
+      y >= reference.height ||
+      input.target ||
+      input.handle
+    )
+      throw new Error(
+        __t('errors.electron', 'WEB_SCREENSHOT_POINT_INVALID: 点击坐标必须位于参考截图内'),
+      )
+    const point = {
+      x: reference.bounds.x + (x * reference.bounds.width) / reference.width,
+      y: reference.bounds.y + (y * reference.bounds.height) / reference.height,
+    }
+    this.clearScreenshots(reference.scopeKey)
+    await target.view.webContents.debugger.sendCommand('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      ...point,
+    })
+    this.assertScreenshotTarget(target, reference.generation)
+    if (!hover) {
+      if (JSON.stringify(await this.screenshotViewport(target)) !== JSON.stringify(viewport))
+        throw this.staleScreenshot()
+      try {
+        await target.view.webContents.debugger.sendCommand('Input.dispatchMouseEvent', {
+          type: 'mousePressed',
+          button: 'left',
+          buttons: 1,
+          clickCount: 1,
+          ...point,
+        })
+      } finally {
+        await target.view.webContents.debugger.sendCommand('Input.dispatchMouseEvent', {
+          type: 'mouseReleased',
+          button: 'left',
+          buttons: 0,
+          clickCount: 1,
+          ...point,
+        })
+      }
+    }
+    return { dispatched: true, screenshotId: input.screenshotId, viewportPoint: point }
   }
 
   private assertScreenshotTarget(target: BrowserTarget, generation: number): void {
@@ -807,6 +1172,7 @@ export class ElectronBrowserRuntime {
   }
 
   private async click(target: string): Promise<unknown> {
+    this.clearScreenshots(this.scope().key)
     this.assertHandleGeneration(target)
     await this.withElement(target, `(element) => element.click()`)
     await this.wait({ ms: 250 })
@@ -814,6 +1180,7 @@ export class ElectronBrowserRuntime {
   }
 
   private async hover(target: string): Promise<unknown> {
+    this.clearScreenshots(this.scope().key)
     await this.withElement(
       target,
       `(element) => element.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))`,
@@ -923,18 +1290,20 @@ export class ElectronBrowserRuntime {
   }
 
   private listTargets(): unknown[] {
-    return [...this.targets.values()].map((target) => ({
-      targetId: target.id,
-      title: target.view.webContents.getTitle(),
-      url: target.view.webContents.getURL(),
-      active: target.id === this.activeTargetId,
-      visible: desktopTabs.isVisible(target.tabId),
-      createdAt: target.createdAt,
-      lastUsedAt: target.lastUsedAt,
-      generation: target.generation,
-      retained: target.retained,
-      loading: target.view.webContents.isLoading(),
-    }))
+    return [...this.targets.values()]
+      .filter((target) => target.scope.key === this.scope().key)
+      .map((target) => ({
+        targetId: target.id,
+        title: target.view.webContents.getTitle(),
+        url: target.view.webContents.getURL(),
+        active: target.id === this.activeTargetId,
+        visible: desktopTabs.isVisible(target.tabId),
+        createdAt: target.createdAt,
+        lastUsedAt: target.lastUsedAt,
+        generation: target.generation,
+        retained: target.retained,
+        loading: target.view.webContents.isLoading(),
+      }))
   }
 
   /** 用户创建的页面不会被 Agent 的空闲回收器销毁。 */
@@ -997,14 +1366,19 @@ export class ElectronBrowserRuntime {
       throw new Error(`WEB_TARGET_LIMIT_REACHED: 浏览器标签数量已达上限 ${MAX_TARGETS}`)
     }
     const id = `browser-${this.nextTarget++}`
-    const browserSession = session.fromPartition(PARTITION)
-    if (!this.sessionConfigured) {
+    const scope = this.scope()
+    const browserSession = session.fromPartition(scope.partition)
+    if (!this.configuredPartitions.has(scope.partition)) {
       browserSession.setPermissionRequestHandler((_contents, _permission, callback) =>
         callback(false),
       )
+      browserSession.setPermissionCheckHandler(() => false)
       fs.mkdirSync(this.downloadDir, { recursive: true })
-      browserSession.on('will-download', (event, item) => {
-        if (!this.downloadsAllowed) {
+      browserSession.on('will-download', (event, item, contents) => {
+        const owner = [...this.targets.values()].find(
+          (target) => target.view.webContents === contents,
+        )
+        if (!owner || !this.downloadPermissions.get(owner.scope.key)) {
           event.preventDefault()
           return
         }
@@ -1012,6 +1386,7 @@ export class ElectronBrowserRuntime {
         const filename = path.basename(item.getFilename())
         const destination = path.join(this.downloadDir, `${id}-${filename}`)
         const download: BrowserDownload = {
+          scopeKey: owner.scope.key,
           id,
           filename,
           state: 'running',
@@ -1031,7 +1406,7 @@ export class ElectronBrowserRuntime {
             state === 'completed' ? 'completed' : state === 'cancelled' ? 'cancelled' : 'failed'
         })
       })
-      this.sessionConfigured = true
+      this.configuredPartitions.add(scope.partition)
     }
     const view = new WebContentsView({
       webPreferences: {
@@ -1046,6 +1421,7 @@ export class ElectronBrowserRuntime {
     })
     const now = new Date().toISOString()
     const target: BrowserTarget = {
+      scope,
       id,
       view,
       tabId: id,
@@ -1073,15 +1449,20 @@ export class ElectronBrowserRuntime {
       )
     } catch (error) {
       this.targets.delete(id)
+      for (const [screenshotId, reference] of this.screenshots)
+        if (reference.targetId === id) this.screenshots.delete(screenshotId)
       view.webContents.close({ waitForBeforeUnload: false })
       throw error
     }
     view.webContents.setWindowOpenHandler(({ url: requestedUrl }) => {
-      this.invocationContext.exit(() => {
-        void this.createTarget(requestedUrl, !retained, retained).catch((error) => {
-          this.lastError = String(error)
-        })
-      })
+      this.invocationContext.run(
+        { scope: target.scope, targetId: target.id, cancelled: false },
+        () => {
+          void this.createTarget(requestedUrl, !retained, retained).catch((error) => {
+            this.lastError = String(error)
+          })
+        },
+      )
       return { action: 'deny' }
     })
     view.webContents.on('will-navigate', (event, requestedUrl) => {
@@ -1098,7 +1479,16 @@ export class ElectronBrowserRuntime {
       }
       this.lastCloseReason = programmatic ? 'programmatic' : 'user-closed'
       this.targets.delete(id)
-      if (this.activeTargetId === id) this.activeTargetId = this.targets.keys().next().value
+      for (const [screenshotId, reference] of this.screenshots)
+        if (reference.targetId === id) this.screenshots.delete(screenshotId)
+      for (const [key, selected] of this.scopedActiveTargets)
+        if (selected === id) this.scopedActiveTargets.delete(key)
+      if (this.defaultActiveTargetId === id)
+        this.defaultActiveTargetId = [...this.targets.values()].find(
+          (target) => target.scope.key === 'legacy',
+        )?.id
+      if (this.invocationContext.getStore()?.targetId === id)
+        this.invocationContext.getStore()!.targetId = undefined
       if (!programmatic) {
         if (this.invocationTargetId === id) {
           this.failActiveInvocation('WEB_TARGET_CLOSED', '用户关闭了 Agent 正在操作的浏览器标签')
@@ -1143,7 +1533,11 @@ export class ElectronBrowserRuntime {
     view.webContents.on('did-navigate', sync)
     view.webContents.on('did-navigate-in-page', sync)
     view.webContents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
-      if (isMainFrame) target.generation += 1
+      if (isMainFrame) {
+        target.generation += 1
+        target.observerFrame = undefined
+        this.clearScreenshots(target.scope.key)
+      }
     })
     view.webContents.on('did-finish-load', () => {
       target.generation = Math.max(1, target.generation)
@@ -1184,6 +1578,7 @@ export class ElectronBrowserRuntime {
   private switchTarget(targetId: string): unknown {
     const target = this.targets.get(targetId)
     if (!target) throw new Error(`WEB_TARGET_NOT_FOUND: ${targetId}`)
+    assertBrowserTargetScope(target.scope.key, this.scope().key)
     this.activateTarget(target)
     return this.listTargets()
   }
@@ -1191,6 +1586,7 @@ export class ElectronBrowserRuntime {
   private async closeTarget(targetId: string): Promise<unknown> {
     const target = this.targets.get(targetId)
     if (!target) return this.listTargets()
+    assertBrowserTargetScope(target.scope.key, this.scope().key)
     this.programmaticCloseTargetIds.add(targetId)
     await desktopTabs.close(target.tabId, true)
     return this.listTargets()
@@ -1329,13 +1725,15 @@ export class ElectronBrowserRuntime {
     return {
       enabled: this.downloadsAllowed,
       directory: this.downloadDir,
-      downloads: [...this.downloads.values()].map((download) => ({
-        ...download,
-        digest:
-          download.state === 'completed' && download.path && fs.existsSync(download.path)
-            ? `sha256:${createHash('sha256').update(fs.readFileSync(download.path)).digest('hex')}`
-            : undefined,
-      })),
+      downloads: [...this.downloads.values()]
+        .filter((download) => download.scopeKey === this.scope().key)
+        .map((download) => ({
+          ...download,
+          digest:
+            download.state === 'completed' && download.path && fs.existsSync(download.path)
+              ? `sha256:${createHash('sha256').update(fs.readFileSync(download.path)).digest('hex')}`
+              : undefined,
+        })),
     }
   }
 
@@ -1380,7 +1778,7 @@ export class ElectronBrowserRuntime {
     const area = String(input.area ?? 'local')
     const action = String(input.action ?? 'get')
     if (area === 'cookies') {
-      const browserSession = session.fromPartition(PARTITION)
+      const browserSession = session.fromPartition(this.scope().partition)
       if (action === 'get')
         return browserSession.cookies.get(
           typeof input.origin === 'string' ? { url: input.origin } : {},
@@ -1434,10 +1832,14 @@ export class ElectronBrowserRuntime {
     const active = this.activeTargetId ? this.targets.get(this.activeTargetId) : undefined
     return {
       available: true,
-      partition: PARTITION,
-      profilePath: path.join(app.getPath('userData'), 'Partitions', 'infos-browser'),
+      partition: this.scope().partition,
+      profilePath: path.join(
+        app.getPath('userData'),
+        'Partitions',
+        this.scope().partition.replace('persist:', ''),
+      ),
       activeTargetId: this.activeTargetId,
-      targetCount: this.targets.size,
+      targetCount: this.listTargets().length,
       maxTargets: MAX_TARGETS,
       idleTimeoutMs: IDLE_TIMEOUT_MS,
       rendererPid: active?.view.webContents.getOSProcessId(),
@@ -1451,7 +1853,9 @@ export class ElectronBrowserRuntime {
       pendingDialog: this.activeTargetId
         ? this.targets.get(this.activeTargetId)?.pendingDialog
         : undefined,
-      downloads: [...this.downloads.values()],
+      downloads: [...this.downloads.values()].filter(
+        (download) => download.scopeKey === this.scope().key,
+      ),
     }
   }
 
@@ -1485,7 +1889,12 @@ export class ElectronBrowserRuntime {
     const id = context ? context.targetId : this.activeTargetId
     const target = id ? this.targets.get(id) : undefined
     if (!target || target.view.webContents.isDestroyed()) throw new Error('WEB_TARGET_UNAVAILABLE')
+    if (context) assertBrowserTargetScope(target.scope.key, context.scope.key)
     return target
+  }
+
+  private scope(): BrowserInvocationScope {
+    return this.invocationContext.getStore()?.scope ?? { key: 'legacy', partition: PARTITION }
   }
 
   private activeContents(): WebContents {

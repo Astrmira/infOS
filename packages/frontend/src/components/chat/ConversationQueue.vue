@@ -5,6 +5,7 @@ import { computed, ref, watch } from 'vue'
 import type { ConversationQueueItem, ConversationQueueSnapshot } from '@infos/shared'
 import PixelIcon from '../pixel/PixelIcon.vue'
 import { queueErrorMessage, queueNotice } from '../../composables/chat/queueFeedback'
+import ConversationQueueBody from './ConversationQueueBody.vue'
 
 const props = defineProps<{
   snapshot: ConversationQueueSnapshot
@@ -22,15 +23,22 @@ const running = computed(() => props.snapshot.items.find((item) => item.state ==
 const order = computed(() =>
   pending.value.filter((item) => item.state === 'queued' && !item.immediate),
 )
-const hasWaiting = computed(
-  () =>
-    pending.value.length > 0 &&
-    Boolean(
-      props.snapshot.active || running.value || props.snapshot.paused || pending.value.length > 1,
-    ),
+const isCompactPaused = computed(
+  () => props.snapshot.paused && pending.value.length === 0 && !running.value,
 )
 const notice = computed(() =>
-  queueNotice(props.snapshot.paused, props.unavailable, props.snapshot.reason),
+  queueNotice(
+    props.snapshot.paused,
+    props.unavailable,
+    props.snapshot.reason,
+    pending.value.length > 0,
+  ),
+)
+const hasWaiting = computed(
+  () =>
+    (props.snapshot.paused && Boolean(notice.value)) ||
+    (pending.value.length > 0 &&
+      Boolean(props.snapshot.active || running.value || pending.value.length > 1)),
 )
 const labels = {
   get queued() {
@@ -67,8 +75,29 @@ watch(
   <section
     v-if="hasWaiting"
     class="conversation-queue"
+    :class="{ 'conversation-queue--inline': isCompactPaused }"
     :aria-label="__t('ui.chat', '待发送消息队列')"
   >
+    <div v-if="isCompactPaused" class="queue-inline-strip" role="status">
+      <span class="queue-inline-text">
+        <PixelIcon
+          :name="notice?.icon ?? 'info'"
+          size="xs"
+          :animation="notice?.animation"
+        />
+        <span>{{ notice?.text ?? __t('ui.chat', '队列已暂停') }}</span>
+      </span>
+      <button
+        type="button"
+        class="queue-control"
+        :disabled="busy || unavailable"
+        @click="emit('control', false)"
+      >
+        <PixelIcon name="send" size="xs" />
+        {{ __t('ui.chat', '继续对话') }}
+      </button>
+    </div>
+    <template v-else>
     <header class="queue-heading">
       <button
         type="button"
@@ -92,24 +121,34 @@ watch(
         <span class="queue-chevron" :class="{ expanded }">⌄</span>
       </button>
       <button
-        v-if="pending.some((item) => item.state === 'queued')"
+        v-if="snapshot.paused || pending.some((item) => item.state === 'queued')"
         type="button"
         class="queue-control"
         :disabled="busy || unavailable"
         @click="emit('control', !snapshot.paused)"
       >
         <PixelIcon :name="snapshot.paused ? 'send' : 'pause'" size="xs" />
-        {{ snapshot.paused ? __t('ui.chat', '发送') : __t('ui.chat', '暂停') }}
+        {{
+          snapshot.paused
+            ? pending.length
+              ? __t('ui.chat', '发送')
+              : __t('ui.chat', '恢复队列')
+            : __t('ui.chat', '暂停')
+        }}
       </button>
     </header>
-    <div v-if="expanded" class="queue-body">
+    <ConversationQueueBody :open="expanded">
       <p v-if="notice" class="queue-notice" role="status">
         <PixelIcon :name="notice.icon" size="xs" :animation="notice.animation" />
         <span>{{ notice.text }}</span>
       </p>
       <p v-if="running" class="queue-running">
         <span class="queue-pulse" />
-        {{ __t('ui.chat', '正在执行：') }}{{ running.input.content }}
+        {{ __t('ui.chat', '正在执行：')
+        }}{{
+          running.input.regeneration ? __t('ui.chat', '重新生成消息') :
+            running.input.taskResultEvent ? __t('ui.chat', '处理后台任务结果') : running.input.content
+        }}
       </p>
       <TransitionGroup name="queue-item" tag="ol" class="queue-items">
         <li
@@ -126,13 +165,19 @@ watch(
                 {{ item.input.attachmentIds.length }} {{ __t('ui.chat', '个附件') }}
               </span>
             </div>
-            <p class="queue-content">{{ item.input.content }}</p>
+            <p class="queue-content">
+              {{
+                item.input.regeneration ? __t('ui.chat', '重新生成消息') : item.input.taskResultEvent
+                  ? __t('ui.chat', '后台任务结果已到达，等待当前对话结束后处理。')
+                  : item.input.content
+              }}
+            </p>
             <p v-if="item.error" class="queue-error">
               <PixelIcon name="alert" size="xs" />
               {{ queueErrorMessage(item.error) }}
             </p>
             <div v-if="!item.immediate" class="queue-actions">
-              <template v-if="item.state === 'queued'">
+              <template v-if="item.state === 'queued' && !item.input.taskResultEvent">
                 <button
                   type="button"
                   class="queue-immediate"
@@ -144,6 +189,7 @@ watch(
                   {{ __t('ui.chat', '立即提交') }}
                 </button>
                 <button
+                  v-if="!item.input.regeneration"
                   type="button"
                   class="queue-return"
                   :disabled="busy || unavailable"
@@ -175,8 +221,16 @@ watch(
               <button
                 type="button"
                 class="queue-remove"
-                :title="__t('ui.chat', '删除待发消息')"
-                :aria-label="__t('ui.chat', '删除待发消息')"
+                :title="
+                  item.input.taskResultEvent
+                    ? __t('ui.chat', '取消自动处理')
+                    : __t('ui.chat', '删除待发消息')
+                "
+                :aria-label="
+                  item.input.taskResultEvent
+                    ? __t('ui.chat', '取消自动处理')
+                    : __t('ui.chat', '删除待发消息')
+                "
                 :disabled="busy || unavailable"
                 @click="emit('change', item, 'cancel')"
               >
@@ -186,7 +240,8 @@ watch(
           </div>
         </li>
       </TransitionGroup>
-    </div>
+    </ConversationQueueBody>
+    </template>
   </section>
 </template>
 
@@ -196,11 +251,31 @@ watch(
   overflow: hidden;
   border: 1px solid var(--ui-border-default);
   border-left: 2px solid var(--ui-accent-purple);
-  border-radius: 10px;
+  border-radius: var(--ui-radius-md);
   background: var(--ui-bg-elevated);
   color: var(--ui-text-primary);
   font-size: 12px;
   box-shadow: var(--ui-shadow-xs);
+}
+.queue-inline-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 12px;
+}
+.queue-inline-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--ui-text-secondary);
+  font-size: 12px;
+}
+.queue-inline-text span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .queue-heading {
   display: flex;
@@ -222,7 +297,7 @@ button {
   color: inherit;
   cursor: pointer;
   font: inherit;
-  border-radius: 5px;
+  border-radius: var(--ui-radius-xs);
   transition:
     background 150ms,
     color 150ms;
@@ -241,7 +316,7 @@ button:disabled {
 }
 .queue-count {
   padding: 1px 6px;
-  border-radius: 4px;
+  border-radius: var(--ui-radius-xs);
   color: var(--ui-accent-purple);
   background: var(--ui-accent-purple-soft);
   font-variant-numeric: tabular-nums;
@@ -271,12 +346,6 @@ button:disabled {
   padding: 4px 7px;
   color: var(--ui-accent-purple);
   white-space: nowrap;
-}
-.queue-body {
-  padding: 0 12px 10px;
-  max-height: min(32vh, 300px);
-  overflow-y: auto;
-  overscroll-behavior: contain;
 }
 .queue-items {
   padding: 0;
@@ -391,9 +460,6 @@ button:disabled {
   }
   .queue-state {
     max-width: 100px;
-  }
-  .queue-body {
-    padding: 0 8px 8px;
   }
   .queue-actions button {
     min-height: 32px;

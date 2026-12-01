@@ -2,6 +2,7 @@ import type { KernelCapabilityDefinition } from '@infos/shared'
 import { WEB_PAGE_OPERATIONS } from '@infos/shared'
 
 const READ_OPERATIONS = new Set([
+  'observeFrame',
   'inspect',
   'extract',
   'screenshot',
@@ -96,6 +97,7 @@ export const DESKTOP_ENVIRONMENT_CAPABILITY: KernelCapabilityDefinition = {
   capabilityType: 'desktop.environment',
   contractVersion: '1.0',
   operations: {
+    runtimeDiagnostics: { risk: 'read', idempotency: 'safe' },
     control: { risk: 'interact', idempotency: 'unsafe' },
     statusCard: { risk: 'read', idempotency: 'safe' },
     screenCapture: { risk: 'elevated', idempotency: 'safe' },
@@ -108,5 +110,7 @@ export const DESKTOP_ENVIRONMENT_CAPABILITY: KernelCapabilityDefinition = {
     mousePosition: { risk: 'read', idempotency: 'safe' },
     mouseAction: { risk: 'elevated', idempotency: 'unsafe' },
     keyboardAction: { risk: 'elevated', idempotency: 'unsafe' },
+    desktopDirect: { risk: 'elevated', idempotency: 'unsafe' },
+    homeRecycle: { risk: 'elevated', idempotency: 'unsafe' },
   },
 }

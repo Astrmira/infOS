@@ -10,7 +10,16 @@ import type {
   PromptRelease,
   PromptWorkspaceView,
 } from '@infos/shared'
-import { promptFormat, ST_UTILITY_FIELDS, WHOLESOME_MODE_KEY } from '@infos/shared'
+import {
+  promptFormat,
+  ST_UTILITY_FIELDS,
+  WHOLESOME_MODE_KEY,
+  ASSISTANT_PREFILL_KEY,
+  DYNAMIC_CONTEXT_DEPTH_KEY,
+  parseAssistantPrefillConfig,
+  parseDynamicContextDepth,
+} from '@infos/shared'
+import { compilePromptPlan } from './requestCompiler'
 import type { ConfigRepository } from '../../repositories/config.repo'
 import { AppError } from '../../lib/appError'
 import { tokenCounter } from '../tokenizer/tokenCounter'
@@ -19,6 +28,15 @@ import type { ChatMessage, ChatOptions } from '../llm/types'
 import type { MdpEngine, RenderedMessage } from './mdpEngine'
 import { TASK_PROMPTS } from './taskPrompts'
 import { builtinBodyHash, synchronizeBuiltinDocument } from './builtinPromptMigration'
+import {
+  isExpressionBlock,
+  MY_FRAMEWORK_ID,
+  MY_VARIABLES,
+  myVariableValues,
+  withExpressionBlocks,
+  myDefaultFramework,
+  migrateExpressionLayout,
+} from './expressionFramework'
 import { createLogger } from '../../lib/logger'
 import { assembleSillyTavern, sillyTavernIssues } from './sillyTavernFramework'
 import { SillyTavernVariableStore } from './sillyTavernVariables'
@@ -39,6 +57,7 @@ const TEMPLATE_LABELS: Record<string, string> = {
   'components/rules/system_core': '基础规则',
   'components/rules/wholesome_mode': '健全模式',
   'components/output/output_constraint': '输出约定',
+  'components/expression/selfminding': 'SelfMind 引导',
   'components/abilities/interaction_mode': '交互模式',
   'components/abilities/private_flow_protocol': '私有心流',
   'components/abilities/task_plan': '行动计划',
@@ -48,8 +67,6 @@ const TEMPLATE_LABELS: Record<string, string> = {
   'apps/social/social_rules': '社交规则',
   'apps/social/abilities/sticker_expression': '收藏表情',
   'apps/social/tasks/social_segment_summarizer': '社交记忆',
-  'apps/social/social_instructions': '社交交互说明',
-  'apps/social/decisions/friend_request_decision': '好友请求判断',
   'group/butler/persona': '管家人设',
   'group/butler/narrate_and_maintain': '管家叙述',
   'group/environment_display': '据点环境',
@@ -118,6 +135,7 @@ export const promptBundleSchema = z.object({
         name: z.string().min(1).max(100),
         builtin: z.boolean().optional(),
         format: z.enum(['infos', 'sillytavern', 'custom']).optional(),
+        perceptionImage: z.boolean().optional(),
         overrides: overrides.optional(),
         sillyTavern: z
           .object({
@@ -143,10 +161,10 @@ export const promptBundleSchema = z.object({
                 .refine((value) => !['__proto__', 'constructor', 'prototype'].includes(value)),
               text,
             ),
-            sourcePreset: z.record(z.unknown()).optional(),
+            sourcePreset: z.record(z.string(), z.unknown()).optional(),
             orderProfile: z.number().int().min(0).max(99).optional(),
             utility: z
-              .record(
+              .partialRecord(
                 z.enum(
                   ST_UTILITY_FIELDS.map((item) => item.value) as [StUtilityKey, ...StUtilityKey[]],
                 ),
@@ -270,6 +288,9 @@ export const PROMPT_VARIABLES = [
   ['owner_appellation', '用户称呼'],
   ['current_time', '当前时间'],
   ['memory_context', '记忆'],
+  ['speech_handbook', '说话手册'],
+  ['knowledge_context', '文档知识召回'],
+  ['facts_context', '事实召回'],
   ['conversation_history', '历史文本'],
   ['tools_description', '工具说明'],
   ['skill_menu', '技能目录'],
@@ -284,6 +305,10 @@ export const PROMPT_VARIABLES = [
   ['mood', '心情'],
   ['vibe', '状态'],
   ['mind', '心声'],
+  ['character_state_revision', '角色状态版本'],
+  ['ongoing_goals', '持续目标'],
+  ['commitments', '持续承诺'],
+  ['relationships', '关系状态'],
   ['realm_execution', '据点执行'],
   ['wholesome_mode_enabled', '健全模式启用'],
   ['weather_location', '天气地点'],
@@ -298,7 +323,9 @@ export const PROMPT_VARIABLES = [
   ['current_message', '本次用户消息'],
   ['generation_type', '生成类型'],
   ['prompt_seed', '预览随机种子'],
-].map(([name, label]) => ({ name: name!, label: label! }))
+]
+  .map(([name, label]) => ({ name: name!, label: label! }))
+  .concat(MY_VARIABLES.map(({ name, label }) => ({ name, label })))
 
 function copy<T>(value: T): T {
   return structuredClone(value)
@@ -472,6 +499,8 @@ export class PromptWorkspace {
         },
       ],
     }
+    // 表达层区块插在输出格式两侧。
+    main.blocks = withExpressionBlocks(main.blocks)
     const social: PromptFramework = {
       id: 'builtin.social',
       name: '社交默认',
@@ -520,9 +549,10 @@ export class PromptWorkspace {
         },
       ],
     }
+    const mine = myDefaultFramework(main)
     return {
       documents,
-      frameworks: [main, social],
+      frameworks: [main, social, mine],
       assignments: [
         { agentId: '', channel: '', frameworkId: main.id, overrides: {} },
         { agentId: '', channel: 'social', frameworkId: social.id, overrides: {} },
@@ -610,10 +640,12 @@ export class PromptWorkspace {
         )
       // 只升级原样内置布局；自定义框架、正文和发布版本继续由用户管理。
       if (standard && (unchangedMain || unchangedSocial)) {
-        framework.blocks = copy(standard.blocks).map((block) => ({
-          ...block,
-          enabled: framework.blocks.find((old) => old.id === block.id)?.enabled ?? block.enabled,
-        }))
+        framework.blocks = copy(standard.blocks)
+          .filter((block) => !isExpressionBlock(block))
+          .map((block) => ({
+            ...block,
+            enabled: framework.blocks.find((old) => old.id === block.id)?.enabled ?? block.enabled,
+          }))
       }
     }
     // 只迁移旧的自动名称，保留用户改名、正文及历史发布记录。
@@ -640,6 +672,7 @@ export class PromptWorkspace {
     }
     const known = new Set(result.documents.map((d) => d.id))
     result.documents.push(...defaults.documents.filter((d) => !known.has(d.id)))
+    migrateExpressionLayout(result, defaults)
     return result
   }
 
@@ -799,12 +832,44 @@ export class PromptWorkspace {
     return this.renderDocument(snapshot, key, vars, stack, budget)
   }
 
-  /** 未使用 system_core 的社交或导入框架也遵守全局开关，且不改写发布原件。 */
-  private withWholesomeMode<T extends { messages: RenderedMessage[]; preview: PromptPreview }>(
+  /** 原生、社交与导入框架统一编译全局规则和请求策略，不改写发布原件。 */
+  private withGlobalPolicies<T extends { messages: RenderedMessage[]; preview: PromptPreview }>(
     result: T,
     snapshot: PromptSnapshot,
     vars: Record<string, unknown>,
   ): T {
+    const framework = snapshot.bundle.frameworks.find(
+      (item) => item.id === result.preview.frameworkId,
+    )
+    const dynamicSlots = new Set(
+      framework?.blocks.filter((block) => block.source === 'components/state/turn_context')
+        .map((block) => block.id),
+    )
+    for (const message of result.messages)
+      if (dynamicSlots.has(message.slotId)) message.dynamicContext = true
+    const plan = compilePromptPlan(
+      parseAssistantPrefillConfig(
+        typeof vars.assistant_prefill_config === 'string'
+          ? vars.assistant_prefill_config
+          : undefined,
+      ),
+      parseDynamicContextDepth(
+        typeof vars.dynamic_context_depth === 'string' ? vars.dynamic_context_depth : undefined,
+      ),
+    )
+    result.preview.requestPlan = plan
+    if (plan.assistantPrefill) {
+      const segment = plan.assistantPrefill
+      const tokens = tokenCounter.countTokens(segment.content)
+      result.preview.segments.push({
+        id: 'assistant_prefill',
+        source: segment.source,
+        role: 'assistant',
+        content: segment.content,
+        tokens,
+      })
+      result.preview.tokens += tokens
+    }
     const content = this.wholesomeContent(snapshot, vars)
     if (
       !content ||
@@ -870,6 +935,8 @@ export class PromptWorkspace {
       {
         ...input,
         wholesome_mode_enabled: (await this.repo.get(WHOLESOME_MODE_KEY)) !== 'false',
+        assistant_prefill_config: await this.repo.get(ASSISTANT_PREFILL_KEY),
+        dynamic_context_depth: await this.repo.get(DYNAMIC_CONTEXT_DEPTH_KEY),
       },
       undefined,
       state,
@@ -879,7 +946,7 @@ export class PromptWorkspace {
       ...result,
       variableCommit:
         sessionId && effects && [...effects.local, ...effects.global].some((item) => item.write)
-          ? { id: randomUUID(), scope: sessionId, epoch: state?.epoch, effects }
+          ? { id: randomUUID(), scope: sessionId, epoch: state?.epoch, scopeEpoch: state?.scopeEpoch, effects }
           : undefined,
     }
   }
@@ -919,13 +986,14 @@ export class PromptWorkspace {
     const vars: Record<string, unknown> = {
       owner_name: '用户',
       owner_appellation: '主人',
+      ...myVariableValues(),
       ...input,
       channel,
       agent_id: agentId,
       __framework_id: selected,
     }
     if (promptFormat(framework) === 'sillytavern')
-      return this.withWholesomeMode(
+      return this.withGlobalPolicies(
         {
           ...assembleSillyTavern(framework, snapshot.id, vars, variableState),
           format: 'sillytavern',
@@ -1007,7 +1075,7 @@ export class PromptWorkspace {
         const blockVars =
           vars.append_turn_context &&
           framework.builtin &&
-          ['builtin.main', 'builtin.social'].includes(framework.id) &&
+          ['builtin.main', MY_FRAMEWORK_ID, 'builtin.social'].includes(framework.id) &&
           block.role === 'system'
             ? { ...vars, flow_state: vars.flow_state ? {} : undefined, task_plan: null }
             : vars
@@ -1036,7 +1104,7 @@ export class PromptWorkspace {
     }
     if (segments.reduce((sum, segment) => sum + segment.content.length, 0) > 4_000_000)
       fail('提示词总内容过大，请缩小装配范围')
-    return this.withWholesomeMode(
+    return this.withGlobalPolicies(
       {
         messages: segments.map((s) => ({
           role: s.role,

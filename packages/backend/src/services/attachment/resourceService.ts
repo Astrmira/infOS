@@ -6,6 +6,10 @@ import { fileURLToPath } from 'node:url'
 import type { MessageResource, ResourceOrigin, SocialResourcePort } from '@infos/shared'
 import type { AttachmentService } from './attachmentService'
 import type { ThreadService } from '../thread/threadService'
+import { AppError } from '../../lib/appError'
+import { t } from '../../lib/i18n'
+import { resolveWorkspaceReference } from '../workspace/workspaceReference'
+import { referenceNotFound } from './referenceNotFound'
 import {
   getProductivityRuntime,
   resolveExecutionSession,
@@ -28,12 +32,39 @@ export interface ResourceContext {
   toolCallId?: string
   signal?: AbortSignal
   deviceReadScope?: boolean
+  /** 用户点击引用才允许有限补全；文件交付始终使用精确路径。 */
+  lookupWorkspace?: boolean
 }
 
 const MAX_IMAGE_READ_BYTES = 20 * 1024 * 1024
 
 export class ResourceService {
   private preparing = 0
+  /** 未绑定到当前角色会话时，版本查询与产物交付都在入口拒绝。 */
+  async authorizeAvatarOwner(context: ResourceContext) {
+    await this.scope(context)
+  }
+
+  async prepareAvatarOutput(
+    context: ResourceContext,
+    version: string,
+    name: string,
+    bytes: Buffer,
+    archive: boolean,
+  ) {
+    await this.scope(context)
+    context.signal?.throwIfAborted()
+    const extension = archive ? 'zip' : 'png'
+    const row = await this.attachments.saveOutgoing({
+      ...context,
+      callId: `avatar:${context.pairId ?? ''}:${context.toolCallId ?? randomUUID()}:${version}:${extension}`,
+      bytes,
+      name: resourceName(name.replace(/[\\/:*?"<>|]/g, '_') + '.' + extension),
+      kind: archive ? 'file' : 'image',
+      mimeType: archive ? 'application/zip' : 'image/png',
+    })
+    return this.describe(row)
+  }
   /** 仅由受信任应用集成层导入已完成资源，不开放任意本地路径。 */
   async importApplicationOutput(
     context: ResourceContext,
@@ -78,23 +109,21 @@ export class ResourceService {
 
   private async scope(context: ResourceContext) {
     if (context.taskId && !/^[\w-]{1,128}$/.test(context.taskId))
-      throw new Error('任务资源引用无效')
+      throw new AppError('BAD_REQUEST', { message: t('server.resources', '任务资源引用无效') })
     const thread = await this.threads.getThread(context.threadId)
-    if (!thread || thread.agentId !== context.agentId) throw new Error('资源会话与角色不匹配')
+    if (!thread || thread.agentId !== context.agentId)
+      throw new AppError('FORBIDDEN', { message: t('server.resources', '资源会话与角色不匹配') })
     return resolveExecutionSession({ ...context, channel: thread.channel })
   }
 
-  private async localFile(context: ResourceContext, input: string) {
+  private async localFile(context: ResourceContext, input: string, fallback = false) {
     const session = await this.scope(context)
-    const filePath = await getProductivityRuntime().virtualWorkspace.resolveReadablePath(
+    const { filePath, info, relative } = await resolveWorkspaceReference(
+      getProductivityRuntime().virtualWorkspace,
       session,
       input,
+      { fallback, signal: context.signal },
     )
-    const relative = path.relative(session.workspaceRoot, filePath)
-    if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
-      throw new Error('只能交付当前工作区内的文件')
-    const info = await stat(filePath)
-    if (!info.isFile()) throw new Error('目标不是文件')
     return {
       filePath,
       info,
@@ -241,14 +270,22 @@ export class ResourceService {
       }
     }
     const match = value.match(/#L(\d+)(?:-L?\d+)?$/i)
-    let target = (match ? value.slice(0, match.index) : value).replace(/^workspace:/i, '')
-    if (/^file:/i.test(target)) target = fileURLToPath(target)
+    let target = match ? value.slice(0, match.index) : value
     try {
-      target = decodeURIComponent(target)
-    } catch {
-      /* 普通文件名中的百分号保持原样。 */
+      if (/^file:/i.test(target)) target = fileURLToPath(target)
+      else if (/^workspace:/i.test(target)) target = decodeURIComponent(target.slice(10))
+    } catch (error) {
+      throw new AppError('BAD_REQUEST', {
+        message: t('server.resources', '请提供当前服务器上的有效文件路径'),
+        cause: error,
+      })
     }
-    const local = await this.localFile(context, target)
+    const lookup = context.lookupWorkspace === true
+    const local = await this.localFile(context, target, lookup).catch((error: unknown) => {
+      // 只有真正做过工作区补全查找时，才把“不存在”说明成查找范围并标记失效。
+      if (!lookup || path.isAbsolute(target) || target.split(/[\\/]/).includes('..')) throw error
+      throw referenceNotFound(target, error)
+    })
     const name = resourceName(local.filePath)
     const mimeType = resourceMime(name)
     return {

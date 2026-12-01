@@ -24,7 +24,13 @@ import {
   webContents,
 } from 'electron'
 import AdmZip from 'adm-zip'
-import { getLocale, setLocale } from './utils/i18n'
+import {
+  restoreDesktopLanguage,
+  initializeDesktopLanguage,
+  applyDesktopLanguage,
+  t,
+} from './utils/i18n'
+import { systemFileOpenAction } from '../../packages/shared/src/resources'
 import { normalizeLocale } from '../../packages/shared/src/i18n'
 import os from 'node:os'
 import fs from 'node:fs'
@@ -36,6 +42,15 @@ import { toggleWindowMaximized } from './windows/windowState'
 import { isApplicationFocused } from './services/notificationVisibility'
 import { desktopTabs } from './windows/desktopTabs'
 import { desktopToasts } from './windows/desktopToasts'
+import { detachedPanels } from './windows/detachedPanels'
+import { backendLauncher } from './services/desktopStartup'
+import {
+  registerAgentCardSaveHandler,
+  registerDesktopExtensionHandlers,
+  registerDesktopHomeHandlers,
+  resumeDesktopControl,
+  updateDesktopControlConfirmed,
+} from './ipcDesktopExtensions'
 import type {
   DesktopTabBounds,
   PetConversationTarget,
@@ -45,21 +60,45 @@ import type {
 } from '@infos/shared'
 import { petControls } from './services/petControls'
 import { desktopControl } from './services/desktopControl'
+import {
+  captureScreen,
+  readClipboard,
+  writeClipboard,
+  readClipboardImage,
+  writeClipboardImage,
+  getActiveWindow,
+} from './services/desktopAwareness'
+import { getSteamUser, getSubscribedItems, getWorkshopInstallations } from './services/steam'
+import { steamCloudAutoSave } from './services/cloudAutoSave'
+import { restartForResources } from './services/resourceRecovery'
+import {
+  ensurePortableDaemon,
+  getPortableDaemonStatus,
+  probeBusinessHealth,
+} from './services/portableDaemon'
 import { completionAlerts } from './services/completionAlerts'
+import { steamAchievements } from './services/steamAchievements'
 import { registerPictoriaSurface } from './services/pictoriaSurface'
 import { startDesktopArca } from './services/arcaLifetime'
 import { registerArcaSurface } from './services/arcaSurface'
 import { paths, isDev, isPackaged, isPortable } from './utils/env'
 import { logger } from './utils/logger'
 import { getClientCredential } from './utils/clientCredential'
+import {
+  getBackendOrigin,
+  fetchBackend,
+  ensureSelectedBackend,
+  isRemoteConnection,
+} from './services/clientConnection'
+import { showConnectionSetup, focusConnectionSetup } from './services/clientConnectionSetup'
+import { requestClientRestart } from './services/clientRestart'
 
-// ─── 延迟导入的服务 (避免循环引用) ─────────────────────
-// 使用函数包装，在调用时才 import
-// 第七阶段：backendProcess 已移除（Daemon 独立运行）
+// ─── 按功能边界延迟导入的服务 ─────────────────────────
+// 窗口、桌面感知与 Steam 状态已有启动期静态依赖，直接复用；
+// 可选服务保留动态入口，模块求值与服务启动分别由各自的调用时序控制。
 const getNapCatService = () => import('./services/napcat')
 const getNapCatDashboard = () => import('./services/napcatDashboard')
 const getAssetService = () => import('./services/assets')
-const getDesktopAwareness = () => import('./services/desktopAwareness')
 const getSystemService = () => import('./services/system')
 const getUpdaterService = () => import('./services/updater')
 const execFileAsync = promisify(execFile)
@@ -111,7 +150,7 @@ async function getDevelopmentInfo(): Promise<Record<string, unknown>> {
 function registerPetControlHandlers(): void {
   const assertTrusted = (sender: Electron.WebContents, petOnly = false) => {
     if (sender === windowManager.petWin?.webContents) return
-    if (!petOnly && desktopTabs.isHost(sender)) return
+    if (!petOnly && (desktopTabs.isHost(sender) || detachedPanels.isPanel(sender))) return
     throw new Error('仅桌宠与主应用可以管理桌宠输入')
   }
   ipcMain.handle('pet-controls:get', (event) => {
@@ -128,13 +167,14 @@ function registerPetControlHandlers(): void {
   })
   ipcMain.handle('desktop-control:resume', (event) => {
     assertTrusted(event.sender)
-    return desktopControl.resume()
+    return resumeDesktopControl()
   })
   ipcMain.handle('desktop-control:update', (event, patch: unknown) => {
     assertTrusted(event.sender)
     if (!patch || typeof patch !== 'object') throw new Error('桌面设置格式不正确')
-    return desktopControl.update(patch)
+    return updateDesktopControlConfirmed(patch)
   })
+  registerDesktopHomeHandlers(assertTrusted)
   ipcMain.handle('desktop-control:capture', (event, active: unknown) => {
     assertTrusted(event.sender)
     desktopControl.setShortcutCapturing(event.sender, active === true)
@@ -167,7 +207,7 @@ function registerPetControlHandlers(): void {
   })
   ipcMain.handle('pet-controls:open-section', (event, section: unknown) => {
     assertTrusted(event.sender)
-    if (!['tasks', 'voice_config', 'agent_config'].includes(String(section)))
+    if (!['tasks', 'voice_config', 'agent_config', 'cards'].includes(String(section)))
       throw new Error('不支持的页面')
     windowManager.createDashboardWindow()
     desktopTabs.openHome(String(section))
@@ -232,36 +272,16 @@ function registerPetControlHandlers(): void {
   })
 }
 
-/** 注册所有 IPC 通道。 */
-export function registerIpcHandlers(): void {
-  const languageFile = path.join(paths.data, 'client-language.txt')
-  try {
-    setLocale(fs.readFileSync(languageFile, 'utf8').trim())
-  } catch {
-    /* 首次启动使用默认语言 */
-  }
-  ipcMain.handle('i18n:get-language', () => getLocale())
-  ipcMain.handle('i18n:set-language', (event, value: unknown) => {
-    if (!trustedWindow(event.sender) || !trustedClient(event.sender.getURL()))
-      throw new Error('仅主应用可以修改界面语言')
-    const language = normalizeLocale(value)
-    fs.mkdirSync(path.dirname(languageFile), { recursive: true })
-    fs.writeFileSync(languageFile, language, 'utf8')
-    setLocale(language)
-    for (const contents of webContents.getAllWebContents())
-      if (!contents.isDestroyed()) contents.send('i18n:changed', language)
-    return language
-  })
-  const backendOrigin = `http://localhost:${Number(process.env.PERO_PORT ?? 9120)}`
-  const trustedClient = (url: string) => {
-    const development =
-      process.env.ELECTRON_RENDERER_URL ||
-      process.env.VITE_DEV_SERVER_URL ||
-      'http://localhost:7359'
-    return url.startsWith('file://') || url.startsWith(`${new URL(development).origin}/`)
-  }
-  const trustedWindow = (sender: Electron.WebContents) =>
+function trustedClient(url: string): boolean {
+  const development =
+    process.env.ELECTRON_RENDERER_URL || process.env.VITE_DEV_SERVER_URL || 'http://localhost:7359'
+  return url.startsWith('file://') || url.startsWith(`${new URL(development).origin}/`)
+}
+
+function trustedWindow(sender: Electron.WebContents): boolean {
+  return (
     desktopTabs.isHost(sender) ||
+    detachedPanels.isPanel(sender) ||
     [
       windowManager.launcherWin,
       windowManager.petWin,
@@ -270,14 +290,60 @@ export function registerIpcHandlers(): void {
       windowManager.strongholdWin,
       windowManager.ideWin,
     ].some((win) => win?.webContents === sender)
+  )
+}
+
+/** 注册所有 IPC 通道。 */
+export function registerIpcHandlers(): void {
+  const languageFile = path.join(paths.data, 'client-language.txt')
+  try {
+    restoreDesktopLanguage(fs.readFileSync(languageFile, 'utf8').trim())
+  } catch {
+    /* 首次启动由原生系统语言决定。 */
+  }
+  ipcMain.handle('i18n:get-language', () => initializeDesktopLanguage())
+  ipcMain.handle('i18n:set-language', async (event, value: unknown) => {
+    if (!trustedWindow(event.sender) || !trustedClient(event.sender.getURL()))
+      throw new Error('仅主应用可以修改界面语言')
+    await initializeDesktopLanguage()
+    if (value == null) fs.rmSync(languageFile, { force: true })
+    else {
+      fs.mkdirSync(path.dirname(languageFile), { recursive: true })
+      fs.writeFileSync(languageFile, normalizeLocale(value), 'utf8')
+    }
+    const language = applyDesktopLanguage(value)
+    for (const contents of webContents.getAllWebContents())
+      if (!contents.isDestroyed()) contents.send('i18n:changed', language)
+    return language
+  })
   let credentialHooksInstalled = false
+  ipcMain.handle('client-connection:configure', async (event) => {
+    if (
+      !trustedWindow(event.sender) ||
+      !trustedClient(event.sender.getURL()) ||
+      event.senderFrame !== event.sender.mainFrame
+    )
+      throw new Error('CONNECTION_HOST_REQUIRED')
+    if (focusConnectionSetup()) return
+    try {
+      await showConnectionSetup(false)
+    } catch {
+      return
+    }
+    setImmediate(() => {
+      void requestClientRestart()
+    })
+  })
   ipcMain.on('client-access:credential', (event, kind?: string) => {
     const url = event.sender.getURL()
-    const trusted = trustedWindow(event.sender) && trustedClient(url)
+    const trusted =
+      trustedWindow(event.sender) &&
+      trustedClient(url) &&
+      event.senderFrame === event.sender.mainFrame
     if (trusted && !credentialHooksInstalled) {
       // 原生 img/audio/video 等不能自设 Header，只给可信主应用帧的本机请求附加凭据。
       event.sender.session.webRequest.onBeforeSendHeaders(
-        { urls: [`${backendOrigin}/*`] },
+        { urls: ['http://*/*', 'https://*/*'] },
         (details, callback) => {
           const source =
             typeof details.webContentsId === 'number'
@@ -285,24 +351,43 @@ export function registerIpcHandlers(): void {
               : undefined
           const frame = (details as { frame?: { url: string } | null }).frame
           const allowed =
+            new URL(details.url).origin === getBackendOrigin() &&
             source &&
             trustedWindow(source) &&
             trustedClient(source.getURL()) &&
             (!frame || frame.url.split('#')[0] === source.getURL().split('#')[0])
+          const headers = details.requestHeaders
+          const hasAuthorization = Object.entries(headers).some(
+            ([name, value]) => name.toLowerCase() === 'authorization' && String(value).trim(),
+          )
+          const credential = allowed && !hasAuthorization ? getClientCredential() : ''
+          // 媒体请求只补齐缺失的凭据，不覆盖 fetch 的显式身份，也不注入空 Bearer。
           callback({
-            requestHeaders: allowed
-              ? { ...details.requestHeaders, Authorization: `Bearer ${getClientCredential()}` }
-              : details.requestHeaders,
+            requestHeaders: credential
+              ? { ...headers, Authorization: `Bearer ${credential}` }
+              : headers,
           })
         },
       )
       credentialHooksInstalled = true
     }
-    event.returnValue = trusted ? (kind === 'origin' ? backendOrigin : getClientCredential()) : ''
+    event.returnValue = trusted
+      ? kind === 'origin'
+        ? getBackendOrigin()
+        : kind === 'mode'
+          ? isRemoteConnection()
+            ? 'remote'
+            : 'local'
+          : getClientCredential(kind === 'refresh')
+      : ''
   })
   logger.info('IPC', __t('electron.logs.ipcBridge.ts', '正在注册 IPC 通道...'))
   const assertCompletionSettingsSender = (sender: Electron.WebContents) => {
-    if (sender !== windowManager.petWin?.webContents && !desktopTabs.isHost(sender)) {
+    if (
+      sender !== windowManager.petWin?.webContents &&
+      !desktopTabs.isHost(sender) &&
+      !detachedPanels.isPanel(sender)
+    ) {
       throw new Error('仅主应用与桌宠可以管理完成提醒')
     }
   }
@@ -324,6 +409,7 @@ export function registerIpcHandlers(): void {
   })
 
   registerWindowHandlers()
+  registerDesktopExtensionHandlers()
   registerPetControlHandlers()
   registerDesktopTabHandlers()
   registerNavigationHandlers()
@@ -460,9 +546,9 @@ function registerDesktopTabHandlers(): void {
       throw new Error('不支持此 Arca 控制操作')
     }
     if (action === 'start') return startDesktopArca()
-    const origin = `http://127.0.0.1:${Number(process.env.PERO_PORT ?? 9120)}`
+    const origin = getBackendOrigin()
     const token = getClientCredential()
-    const response = await fetch(`${origin}/api/applications/arca/${action}`, {
+    const response = await fetchBackend(`${origin}/api/applications/arca/${action}`, {
       method: action === 'status' ? 'GET' : 'POST',
       headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       signal: AbortSignal.timeout(30_000),
@@ -621,7 +707,7 @@ function registerNavigationHandlers(): void {
       typeof input === 'object' && input !== null
         ? String((input as { url?: unknown }).url ?? '')
         : String(input ?? '')
-    const backendOrigin = `http://127.0.0.1:${Number(process.env.PERO_PORT ?? 9120)}`
+    const backendOrigin = getBackendOrigin()
     const url = new URL(requestedUrl, backendOrigin).toString()
     windowManager.createArcaWindow(url)
     return windowManager.getArcaWindowState()
@@ -656,20 +742,32 @@ function registerNavigationHandlers(): void {
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// 后端进程管理（第七阶段：已废弃，Daemon 独立运行）
+// 内置后端启动与诊断
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// Electron 不再 spawn 后端进程，这些 IPC 通道保留仅为兼容旧前端调用。
-// 调用时返回提示信息，前端应迁移为通过 HTTP API 与 Daemon 交互。
+// 仅管理本应用的内置 Daemon；业务操作继续通过 HTTP API 完成。
 function registerBackendHandlers(): void {
+  ipcMain.handle('resource-recovery:restart', async (event) => {
+    if (event.senderFrame !== event.sender.mainFrame) throw new Error('RESOURCE_HOST_REQUIRED')
+    const result = await dialog.showMessageBox({
+      type: 'question',
+      message: __t('electron.ui.resource-recovery', '重启应用以切换资源？'),
+      buttons: [
+        __t('electron.ui.resource-recovery', '重启'),
+        __t('electron.ui.resource-recovery', '取消'),
+      ],
+      cancelId: 1,
+      defaultId: 1,
+    })
+    if (result.response === 0) await restartForResources()
+  })
   ipcMain.handle('start-backend', async () => {
-    logger.info(
-      'IPC',
-      __t(
-        'electron.logs.ipcBridge.ts',
-        'start-backend 已废弃：Daemon 独立运行，无需 Electron 启动',
-      ),
+    // 本进程已打开过用户的后端启动程序时只探测，不再启动便携 Daemon（避免两个后端抢端口）。
+    const ready = await ensureSelectedBackend(
+      backendLauncher.wasStarted ? probeBusinessHealth : ensurePortableDaemon,
     )
-    return null
+    return isRemoteConnection()
+      ? { ready, running: false, mode: 'remote' }
+      : getPortableDaemonStatus()
   })
 
   ipcMain.handle('stop-backend', async () => {
@@ -681,7 +779,6 @@ function registerBackendHandlers(): void {
   })
 
   ipcMain.handle('get-backend-logs', async () => {
-    const { getPortableDaemonStatus } = await import('./services/portableDaemon')
     return getPortableDaemonStatus()
   })
 }
@@ -711,6 +808,7 @@ function registerSkillHandlers(): void {
 }
 
 function registerExportHandlers(): void {
+  registerAgentCardSaveHandler()
   ipcMain.handle('export-agent-package', async (event, input: unknown) => {
     const payload = input as {
       format?: unknown
@@ -875,7 +973,11 @@ function registerSystemHandlers(): void {
   })
 
   ipcMain.handle('open-client-path', async (_event, key: unknown) => {
-    const target = key === 'logs' ? paths.logs : key === 'app' ? paths.app : paths.data
+    let target = key === 'logs' ? paths.logs : key === 'app' ? paths.app : paths.data
+    if (key === 'models') {
+      target = paths.models
+      await fs.promises.mkdir(target, { recursive: true })
+    }
     const errorMessage = await shell.openPath(target)
     if (errorMessage) throw new Error(errorMessage)
     return true
@@ -885,12 +987,35 @@ function registerSystemHandlers(): void {
     return shell.openPath(process.cwd())
   })
 
-  /** 在 Electron 所属桌面会话中打开由 Daemon 安全解析出的绝对目录。 */
-  ipcMain.handle('open-local-path', async (_event, targetPath: unknown) => {
-    if (typeof targetPath !== 'string' || !targetPath.trim()) {
-      throw new Error('缺少要打开的目录路径')
+  /** 仅可信本机主界面可打开后端文件，远程路径不能解释成客户端路径。 */
+  ipcMain.handle('open-local-path', async (event, targetPath: unknown) => {
+    const tr = (source: string) => t('electron.ui.ipcBridge.ts', source)
+    if (
+      !trustedWindow(event.sender) ||
+      !trustedClient(event.sender.getURL()) ||
+      event.senderFrame !== event.sender.mainFrame
+    )
+      throw new Error(tr('只能从主应用打开本地文件'))
+    if (isRemoteConnection()) throw new Error(tr('远程文件请使用应用内预览或下载'))
+    if (typeof targetPath !== 'string' || !path.isAbsolute(targetPath) || targetPath.includes('\0'))
+      throw new Error(tr('请提供有效的绝对文件路径'))
+    let actual: string
+    let info: fs.Stats
+    try {
+      actual = await fs.promises.realpath(targetPath)
+      info = await fs.promises.stat(actual)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      throw new Error(
+        tr(code === 'ENOENT' || code === 'ENOTDIR' ? '文件不存在或已移动' : '文件暂不可访问'),
+      )
     }
-    const errorMessage = await shell.openPath(targetPath)
+    if (!info.isDirectory() && !info.isFile()) throw new Error(tr('目标不是普通文件或目录'))
+    if (info.isFile() && systemFileOpenAction(actual) === 'reveal') {
+      shell.showItemInFolder(actual)
+      return true
+    }
+    const errorMessage = await shell.openPath(actual)
     if (errorMessage) throw new Error(errorMessage)
     return true
   })
@@ -930,9 +1055,10 @@ function registerSystemHandlers(): void {
 // 3D模型资源
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 function registerAssetHandlers(): void {
-  ipcMain.handle('scan-3d-models', async () => {
+  ipcMain.handle('scan-3d-models', async (_event, options?: { includeIssues?: boolean }) => {
     const { scan3DModels } = await getAssetService()
-    return scan3DModels()
+    const report = await scan3DModels()
+    return options?.includeIssues === true ? report : report.models
   })
 }
 
@@ -940,22 +1066,26 @@ function registerAssetHandlers(): void {
 // NapCat QQ 机器人
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 function registerNapCatHandlers(): void {
+  // 社交配置页摘成桌面面板后同样可以管理 NapCat。
+  const assertNapCatSender = (sender: Electron.WebContents) => {
+    if (!detachedPanels.isPanel(sender)) desktopTabs.assertHost(sender)
+  }
   void getNapCatDashboard()
     .then(({ initializeNapCatDashboard }) => initializeNapCatDashboard())
     .catch(() => logger.warn('NapCat', __t('electron.logs.ipcBridge.ts', '管理页入口初始化失败')))
   ipcMain.handle('start-napcat', async (event) => {
-    desktopTabs.assertHost(event.sender)
+    assertNapCatSender(event.sender)
     const { startNapCatWithDashboard } = await getNapCatDashboard()
     return startNapCatWithDashboard()
   })
   ipcMain.handle('open-napcat-dashboard', async (event) => {
-    desktopTabs.assertHost(event.sender)
+    assertNapCatSender(event.sender)
     const { openNapCatDashboard } = await getNapCatDashboard()
     return openNapCatDashboard()
   })
 
   ipcMain.handle('stop-napcat', async (event) => {
-    desktopTabs.assertHost(event.sender)
+    assertNapCatSender(event.sender)
     const { stopNapCat } = await getNapCatService()
     await stopNapCat()
   })
@@ -1001,12 +1131,12 @@ function registerNapCatHandlers(): void {
 // Steam 集成 (IS_STEAM 门控)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 function registerSteamHandlers(): void {
+  ipcMain.handle('steam-achievements-sync', () => steamAchievements.sync())
   // Steam 通道在运行时检查 IS_STEAM 标记
   // 非 Steam 版调用这些通道会安全返回 null
 
   ipcMain.handle('steam-get-user', async () => {
     try {
-      const { getSteamUser } = await import('./services/steam')
       return getSteamUser()
     } catch {
       return null
@@ -1015,7 +1145,6 @@ function registerSteamHandlers(): void {
 
   ipcMain.handle('steam-workshop-get-subscribed', async () => {
     try {
-      const { getSubscribedItems } = await import('./services/steam')
       return getSubscribedItems()
     } catch {
       return []
@@ -1024,7 +1153,6 @@ function registerSteamHandlers(): void {
 
   ipcMain.handle('steam-workshop-get-installations', async () => {
     try {
-      const { getWorkshopInstallations } = await import('./services/steam')
       return getWorkshopInstallations()
     } catch {
       return []
@@ -1034,8 +1162,7 @@ function registerSteamHandlers(): void {
   // 云存档系列
   ipcMain.handle('steam-cloud-get-status', async () => {
     try {
-      const { getCloudStatus } = await import('./services/steam')
-      return getCloudStatus()
+      return steamCloudAutoSave.getStatus()
     } catch {
       return { enabled: false }
     }
@@ -1043,8 +1170,7 @@ function registerSteamHandlers(): void {
 
   ipcMain.handle('steam-cloud-upload', async () => {
     try {
-      const { cloudSyncService } = await import('./services/cloudSync')
-      return cloudSyncService.uploadFullSnapshot()
+      return steamCloudAutoSave.saveNow('requested', 60_000, true)
     } catch {
       return { success: false, errors: ['Steam 不可用'] }
     }
@@ -1052,8 +1178,7 @@ function registerSteamHandlers(): void {
 
   ipcMain.handle('steam-cloud-download', async () => {
     try {
-      const { cloudSyncService } = await import('./services/cloudSync')
-      return cloudSyncService.downloadFullSnapshot()
+      return steamCloudAutoSave.restoreFromCloud()
     } catch {
       return { success: false, errors: ['Steam 不可用'] }
     }
@@ -1061,8 +1186,7 @@ function registerSteamHandlers(): void {
 
   ipcMain.handle('steam-cloud-sync', async () => {
     try {
-      const { cloudSyncService } = await import('./services/cloudSync')
-      return cloudSyncService.sync()
+      return steamCloudAutoSave.restoreFromCloud()
     } catch {
       return { success: false, uploaded: [], downloaded: [], failed: [], errors: ['Steam 不可用'] }
     }
@@ -1130,32 +1254,26 @@ function registerDragHandlers(): void {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 function registerDesktopAwarenessHandlers(): void {
   ipcMain.handle('capture-screen', async (_event, maxWidth?: number) => {
-    const { captureScreen } = await getDesktopAwareness()
     return captureScreen(maxWidth)
   })
 
   ipcMain.handle('read-clipboard', async () => {
-    const { readClipboard } = await getDesktopAwareness()
     return readClipboard()
   })
 
   ipcMain.handle('write-clipboard', async (_event, text: string) => {
-    const { writeClipboard } = await getDesktopAwareness()
-    writeClipboard(text)
+    await writeClipboard(text)
   })
 
   ipcMain.handle('read-clipboard-image', async () => {
-    const { readClipboardImage } = await getDesktopAwareness()
     return readClipboardImage()
   })
 
   ipcMain.handle('write-clipboard-image', async (_event, dataUrl: string) => {
-    const { writeClipboardImage } = await getDesktopAwareness()
-    writeClipboardImage(dataUrl)
+    await writeClipboardImage(dataUrl)
   })
 
   ipcMain.handle('get-active-window', async () => {
-    const { getActiveWindow } = await getDesktopAwareness()
     return getActiveWindow()
   })
 }

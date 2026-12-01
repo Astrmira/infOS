@@ -1,5 +1,6 @@
 import {
   normalizeReasoningEffort,
+  nativeAudioEnabled,
   type ReasoningEffort,
   type ThreadModelSettings,
 } from '@infos/shared'
@@ -44,6 +45,7 @@ export class ThreadModelService {
           normalizeReasoningEffort(modelId, thread.reasoningEffort ?? inheritedEffort) ?? null,
         enableVision: row?.enableVision ?? config?.enableVision ?? false,
         enableAudioInput: row?.enableAudioInput ?? config?.enableAudioInput ?? false,
+        nativeAudioAvailable: nativeAudioEnabled(config),
       },
       models: models.map((item) => ({
         id: item.id,
@@ -85,6 +87,7 @@ export class ThreadModelService {
   ): Promise<ModelConfig | null> {
     if (explicitModelId !== undefined) return this.roles.resolveById(explicitModelId)
     const thread = await this.thread(threadId)
+    if (thread.purpose === 'background_task') return this.roles.resolveBackgroundTask(agentId)
     if (thread.channel !== 'desktop' || (thread.purpose ?? 'conversation') !== 'conversation')
       return this.roles.resolveAgent(agentId)
     const config =

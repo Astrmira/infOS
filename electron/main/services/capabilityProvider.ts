@@ -2,8 +2,10 @@ import { t as __t } from '../utils/i18n'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { app } from 'electron'
+import { app, screen } from 'electron'
+import { runtimeDiagnostics } from './runtimeDiagnostics'
 import WebSocket from 'ws'
+import https from 'node:https'
 import type {
   DaemonToNodeMessage,
   KernelCapabilityOffer,
@@ -14,16 +16,39 @@ import type {
   WebPageOperation,
 } from '@infos/shared'
 import { logger } from '../utils/logger'
-import { launchApplication } from './applicationLauncher'
+import { windowManager } from '../windows/manager'
 import { listWindows, mousePosition } from './desktopAutomation'
 import { browserRuntime } from './browserRuntime'
 import { renderStatusCard } from './statusCard'
 import { captureScreen, getActiveWindow, readClipboard, writeClipboard } from './desktopAwareness'
+import { desktopVisionSettings } from './desktopVisionSettings'
 import { desktopControl, type DesktopCaller } from './desktopControl'
+import { mapScreenshotRegion, screenshotMaxWidth, type ScreenshotRect } from './screenshotGeometry'
 import { windowsDesktop } from './windowsDesktop'
 import { completionAlerts } from './completionAlerts'
 import { isApplicationFocused } from './notificationVisibility'
 import { renderDocumentPdf } from './documentPdf'
+import { getCapabilityEndpoint, isRemoteConnection, clientConnection } from './clientConnection'
+import { shellCapability } from './shellHost'
+import { DESKTOP_SHELL_OPERATIONS } from '../../../packages/shared/src/desktopShell'
+import { desktopOperationNeedsSwitch } from '../../../packages/shared/src/desktopSafety'
+import { desktopActionGuard } from './desktopGuard'
+import {
+  activateDesktopWindow,
+  filterDesktopEnvironmentOutput,
+  handleDesktopGuardControl,
+  launchDesktopApplication,
+  listWindowsWithInfosIds,
+  observeWindowsScreen,
+} from './capabilityDesktopOps'
+import { buildObservationResult } from './desktopObservationResult'
+import { finishHandsResult, prepareHandsInput } from './desktopHands'
+import { waitForDesktop } from './desktopWaitFor'
+import { handleDesktopDirect } from './desktopDirect'
+import { directDeps } from './desktopDirectDeps'
+import { recycleForBackend } from '../home/homeNativeTrash'
+import { pinnedTlsOptions, trustedCertificateFor } from './remoteCertificates'
+import { localizedConnectionError } from './remoteCertificateUi'
 
 const CAPABILITY_PORT = Number(process.env.PERO_CAPABILITY_PORT ?? 9121)
 const DAEMON_HOST = process.env.PERO_DAEMON_HOST ?? '127.0.0.1'
@@ -70,8 +95,10 @@ const WEB_OPERATIONS: readonly WebPageOperation[] = [
   'emulate',
   'evaluate',
   'runtimeStatus',
+  'observeFrame',
 ]
 const DESKTOP_OPERATIONS = [
+  'runtimeDiagnostics',
   'control',
   'statusCard',
   'screenCapture',
@@ -84,6 +111,9 @@ const DESKTOP_OPERATIONS = [
   'mousePosition',
   'mouseAction',
   'keyboardAction',
+  'desktopDirect',
+  // 她删除用户文件时放进 Windows 回收站（不受「桌面操作」总开关约束，见 homeNativeTrash）。
+  'homeRecycle',
 ] as const
 const AUDIO_OUTPUT_OPERATIONS = ['play', 'stop', 'status'] as const
 
@@ -94,6 +124,18 @@ class ElectronCapabilityProvider {
   private heartbeatTimer: NodeJS.Timeout | null = null
   private reconnectTimer: NodeJS.Timeout | null = null
   private readonly invocations = new Map<string, AbortController>()
+  private readonly screenObservations = new Map<
+    string,
+    {
+      owner: string
+      createdAt: number
+      geometry: string
+      displayId: string
+      bounds: ScreenshotRect
+      width: number
+      height: number
+    }
+  >()
   private readonly playbackStates = new Map<
     string,
     { state: 'playing' | 'completed' | 'cancelled'; startedAt: string }
@@ -112,12 +154,15 @@ class ElectronCapabilityProvider {
   async start(): Promise<void> {
     this.stopped = false
     desktopControl.initialize()
+    // 阶段 2：执行类桌面动作前按目标程序分区与审批。
+    desktopControl.setGuard(desktopActionGuard())
     this.nodeId = this.getNodeId()
-    this.connect()
+    void this.connect()
   }
 
   async stop(): Promise<void> {
     this.stopped = true
+    this.screenObservations.clear()
     for (const controller of this.invocations.values()) controller.abort('客户端退出')
     await desktopControl.stop()
     await browserRuntime.close()
@@ -130,30 +175,51 @@ class ElectronCapabilityProvider {
     logger.info('CapabilityProvider', __t('electron.logs.capabilityProvider', '已停止'))
   }
 
-  private connect(): void {
+  private async connect(): Promise<void> {
     if (this.stopped) return
-    const url = `ws://${DAEMON_HOST}:${CAPABILITY_PORT}`
+    const url = getCapabilityEndpoint()
+    let token = this.loadDeviceToken(url)
+    try {
+      if (!token && isRemoteConnection()) {
+        token = await clientConnection().capabilityPairingCode()
+      } else if (isRemoteConnection()) {
+        await clientConnection().verify()
+      }
+    } catch (error) {
+      logger.error('CapabilityProvider', localizedConnectionError(error))
+      if (!this.stopped) this.scheduleReconnect()
+      return
+    }
+    if (this.stopped) return
     logger.info(
       'CapabilityProvider',
       __t('electron.logs.capabilityProvider', '正在连接 Daemon: {0}', [url]),
     )
-    const socket = new WebSocket(url)
+    const certificate = isRemoteConnection()
+      ? trustedCertificateFor(url, clientConnection().current?.certificates)
+      : undefined
+    const agent = certificate
+      ? new https.Agent({ ...pinnedTlsOptions(certificate), maxCachedSessions: 0 })
+      : undefined
+    const socket = new WebSocket(url, {
+      agent,
+      followRedirects: false,
+    })
     this.socket = socket
     socket.on('open', () => {
       const message: OutboundCapabilityMessage = {
         type: 'authenticate',
         token:
-          this.loadDeviceToken(DAEMON_HOST, CAPABILITY_PORT) ||
-          process.env.INFOS_CAPABILITY_PAIRING_CODE ||
-          process.env.INFOS_API_TOKEN ||
-          '',
+          token || process.env.INFOS_CAPABILITY_PAIRING_CODE || process.env.INFOS_API_TOKEN || '',
       }
       this.send(message)
     })
     socket.on('message', (data) => void this.handleMessage(data.toString()))
     socket.on('close', () => {
+      agent?.destroy()
       for (const controller of this.invocations.values()) controller.abort('能力连接断开')
       desktopControl.disconnect()
+      this.screenObservations.clear()
       if (this.socket === socket) this.socket = null
       this.sessionId = undefined
       this.stopHeartbeat()
@@ -180,7 +246,7 @@ class ElectronCapabilityProvider {
     }
     if (message.type === 'authenticated') {
       if (message.deviceToken) {
-        this.saveDeviceToken(DAEMON_HOST, CAPABILITY_PORT, message.deviceToken)
+        this.saveDeviceToken(getCapabilityEndpoint(), message.deviceToken)
       }
       this.sendHello()
       return
@@ -203,11 +269,21 @@ class ElectronCapabilityProvider {
       this.invocations.delete(message.invocationId)
       return
     }
-    if (message.type === 'error')
+    if (message.type === 'error') {
+      if (isRemoteConnection() && /CAPABILITY_AUTH_(FAILED|REQUIRED)/.test(message.message)) {
+        // 设备凭据撤销后重新申请一次性配对，不将业务访问令牌发给能力通道。
+        try {
+          fs.rmSync(this.credentialFile(), { force: true })
+        } catch {
+          /* 下次连接仍按服务端鉴权结果处理。 */
+        }
+        this.socket?.close()
+      }
       logger.error(
         'CapabilityProvider',
         __t('electron.logs.capabilityProvider', 'Daemon错误: {0}', [message.message]),
       )
+    }
   }
 
   private sendHello(): void {
@@ -243,6 +319,11 @@ class ElectronCapabilityProvider {
         'screen',
         'clipboard',
         'active-window',
+      ]),
+      // 阶段 3：infOS 自身窗口与主题，不占用键盘鼠标（requiresInputSeat 为 false）。
+      this.offer('electron.desktop-shell', 'desktop.shell', DESKTOP_SHELL_OPERATIONS, [
+        'infos-window',
+        'infos-theme',
       ]),
       this.offer('electron.audio-output', 'audio.output', AUDIO_OUTPUT_OPERATIONS, [
         'speaker',
@@ -321,17 +402,24 @@ class ElectronCapabilityProvider {
           envelope.principalId,
         )
       } else if (envelope.operation.startsWith('desktop.environment/')) {
-        output =
-          operation === 'statusCard'
-            ? await renderStatusCard(
-                envelope.payload.input as Record<string, unknown>,
-                controller.signal,
-              )
-            : await this.invokeDesktop(
-                operation,
-                envelope.payload.input as Record<string, unknown>,
-                controller.signal,
-              )
+        if (operation === 'runtimeDiagnostics') {
+          output = await runtimeDiagnostics(controller.signal)
+        } else {
+          output =
+            operation === 'statusCard'
+              ? await renderStatusCard(
+                  envelope.payload.input as Record<string, unknown>,
+                  controller.signal,
+                )
+              : await this.invokeDesktop(
+                  operation,
+                  envelope.payload.input as Record<string, unknown>,
+                  controller.signal,
+                )
+        }
+      } else if (envelope.operation.startsWith('desktop.shell/')) {
+        controller.signal.throwIfAborted()
+        output = await shellCapability.invoke(operation, envelope.payload.input)
       } else if (envelope.operation.startsWith('audio.output/')) {
         output = await this.invokeAudioOutput(
           operation,
@@ -346,6 +434,8 @@ class ElectronCapabilityProvider {
       } else {
         throw new Error(`CAPABILITY_TYPE_UNSUPPORTED: ${envelope.operation}`)
       }
+      if (envelope.operation.startsWith('desktop.environment/'))
+        output = await filterDesktopEnvironmentOutput(output)
       this.send({ type: 'capability_result', invocationId, success: true, output })
       logger.info(
         'CapabilityProvider',
@@ -384,8 +474,11 @@ class ElectronCapabilityProvider {
       return { playbackId, ...(this.playbackStates.get(playbackId) ?? { state: 'cancelled' }) }
     }
     if (operation === 'stop') {
-      const windows = (await import('../windows/manager')).windowManager
-      for (const win of [windows.petWin, windows.dashboardWin, windows.launcherWin]) {
+      for (const win of [
+        windowManager.petWin,
+        windowManager.dashboardWin,
+        windowManager.launcherWin,
+      ]) {
         if (win && !win.isDestroyed()) win.webContents.send('audio-output:stop', { playbackId })
       }
       this.completePlayback(playbackId, 'cancelled')
@@ -398,9 +491,12 @@ class ElectronCapabilityProvider {
     }
     this.playbackStates.set(playbackId, { state: 'playing', startedAt: new Date().toISOString() })
     if (signal.aborted) throw new Error('CAPABILITY_CANCELLED: 播放已取消')
-    const windows = (await import('../windows/manager')).windowManager
     const targetWindow =
-      windows.petWin ?? windows.chatWin ?? windows.dashboardWin ?? windows.launcherWin
+      windowManager.petWin ??
+      windowManager.chatWin ??
+      windowManager.dashboardWin ??
+      windowManager.launcherWin
+    const playbackReceipt=this.waitForPlaybackReceipt(playbackId, signal)
     targetWindow?.webContents.send('audio-output:play', {
       playbackId,
       assetUrl,
@@ -412,7 +508,7 @@ class ElectronCapabilityProvider {
           ? input.caption
           : undefined,
     })
-    const state = await this.waitForPlaybackReceipt(playbackId, signal)
+    const state = await playbackReceipt
     return { playbackId, state }
   }
 
@@ -436,13 +532,22 @@ class ElectronCapabilityProvider {
         resolve(state)
       }
       const onAbort = () => {
-        const windowsPromise = import('../windows/manager')
-        void windowsPromise.then(({ windowManager: windows }) => {
-          const targetWindow =
-            windows.petWin ?? windows.chatWin ?? windows.dashboardWin ?? windows.launcherWin
-          targetWindow?.webContents.send('audio-output:stop', { playbackId })
-        })
-        this.completePlayback(playbackId, 'cancelled')
+        const targetWindow =
+          windowManager.petWin ??
+          windowManager.chatWin ??
+          windowManager.dashboardWin ??
+          windowManager.launcherWin
+        try {
+          if (
+            targetWindow &&
+            !targetWindow.isDestroyed() &&
+            !targetWindow.webContents.isDestroyed()
+          )
+            targetWindow.webContents.send('audio-output:stop', { playbackId })
+        } finally {
+          // 窗口失效时也要结束回执等待，避免取消操作遗留计时器。
+          this.completePlayback(playbackId, 'cancelled')
+        }
       }
       const timer = setTimeout(() => this.completePlayback(playbackId, 'cancelled'), 5 * 60_000)
       timer.unref?.()
@@ -462,31 +567,98 @@ class ElectronCapabilityProvider {
       agentId: identity?.agentId,
       threadId: identity?.threadId,
       taskId: identity?.taskId,
+      homeTaskId: identity?.homeTaskId,
+      // 执行模式只认后端附带的身份（__desktopCaller 由后端在模型参数之后覆盖）。
+      executionMode:
+        typeof identity?.executionMode === 'string' ? identity.executionMode : undefined,
       signal,
     }
     signal.throwIfAborted()
+    // 阶段 2：「桌面操作」总开关关闭时，截图、剪贴板、窗口与键鼠操作一律拒绝（外壳、主题、卡片是另一类能力）。
+    if (
+      desktopOperationNeedsSwitch('desktop.environment', operation) &&
+      !desktopControl.configuration().enabled
+    )
+      throw new Error('DESKTOP_DISABLED: 桌面操作未开启')
     if (operation === 'control') {
-      if (input.action === 'status') return desktopControl.snapshot()
+      // 附带总开关状态：后端据此决定操作工具是否常驻工具清单。
+      if (input.action === 'status')
+        return { ...desktopControl.snapshot(), enabled: desktopControl.configuration().enabled }
       if (input.action === 'resume')
         return desktopControl.snapshot().phase === 'idle'
           ? desktopControl.snapshot()
           : desktopControl.resume()
-      throw new Error('DESKTOP_CONTROL_DENIED: 不支持的桌面控制操作')
+      return handleDesktopGuardControl(input, caller)
     }
     if (operation === 'screenCapture' && process.platform === 'win32')
-      return desktopControl.observe(input, caller)
+      return observeWindowsScreen(input, caller)
     if (operation === 'screenCapture') {
-      const raw = await captureScreen(Number(input.maxWidth ?? 1280))
+      const maxWidth = screenshotMaxWidth(input.maxWidth)
+      const owner = JSON.stringify([caller.agentId, caller.taskId ?? caller.threadId])
+      const geometry = () =>
+        JSON.stringify(
+          screen
+            .getAllDisplays()
+            .map((display) => [display.id, display.bounds, display.scaleFactor]),
+        )
+      const layout = geometry()
+      const reference =
+        input.region !== undefined
+          ? this.screenObservations.get(String(input.observationId ?? ''))
+          : undefined
+      if (
+        input.region !== undefined &&
+        (!reference ||
+          reference.owner !== owner ||
+          Date.now() - reference.createdAt > desktopVisionSettings.get().observationTtlSec * 1000 ||
+          reference.geometry !== layout ||
+          (input.displayId !== undefined && String(input.displayId) !== reference.displayId))
+      )
+        throw new Error(
+          __t('errors.electron', 'SCREENSHOT_REFERENCE_REQUIRED: 区域截图需要有效的参考截图编号'),
+        )
+      const raw = await captureScreen(maxWidth, {
+        displayId:
+          reference?.displayId ??
+          (input.displayId !== undefined ? String(input.displayId) : undefined),
+        bounds: reference
+          ? mapScreenshotRegion(input.region, reference, reference.bounds)
+          : undefined,
+      })
       if (!raw) throw new Error('SCREEN_CAPTURE_UNAVAILABLE: 无法获取屏幕内容')
+      signal.throwIfAborted()
+      // 只读截图期间显示器布局变化时照常返回画面并标注 stale，不登记为可引用的观察。
+      if (geometry() !== layout)
+        return buildObservationResult({
+          drift: 'geometry',
+          raw,
+          referenceObservationId: reference ? String(input.observationId) : undefined,
+        })
+      const observationId = randomUUID()
+      this.screenObservations.set(observationId, {
+        owner,
+        createdAt: Date.now(),
+        geometry: layout,
+        displayId: raw.displayId,
+        bounds: raw.bounds,
+        width: raw.width,
+        height: raw.height,
+      })
+      while (this.screenObservations.size > 16)
+        this.screenObservations.delete(this.screenObservations.keys().next().value!)
       return {
         success: true,
+        observationId,
         screenshots: [
           {
             index: 0,
             dataUri: raw.dataUrl,
             coordinateContext: {
+              observationId,
+              ...(reference ? { referenceObservationId: String(input.observationId) } : {}),
               displayId: raw.displayId,
               coordinateSpace: 'screenshot',
+              sourceCoordinateSpace: 'desktop-dip',
               screenshotWidth: raw.width,
               screenshotHeight: raw.height,
               bounds: raw.bounds,
@@ -507,46 +679,25 @@ class ElectronCapabilityProvider {
     }
     if (operation === 'clipboardRead') return readClipboard()
     if (operation === 'clipboardWrite') {
-      writeClipboard(String(input.text ?? ''))
+      await writeClipboard(String(input.text ?? ''))
       return { success: true }
     }
     if (operation === 'activeWindow')
       return process.platform === 'win32' ? windowsDesktop.active() : getActiveWindow()
-    if (operation === 'listWindows') return listWindows()
-    if (operation === 'activateWindow')
-      return desktopControl.mutate(caller, async (actionSignal) => {
-        const target = String(input.target ?? '')
-        const windows = await windowsDesktop.windows()
-        const exact = windows.filter(
-          (window) => window.windowId === target || window.title === target,
-        )
-        const matches = exact.length
-          ? exact
-          : windows.filter((window) => window.title.toLowerCase().includes(target.toLowerCase()))
-        if (!target || matches.length !== 1)
-          throw new Error('WINDOW_AMBIGUOUS: 请使用窗口列表中的 windowId 指定唯一窗口')
-        const result = await windowsDesktop.request<{ title: string }>(
-          'activate',
-          { windowId: matches[0]!.windowId },
-          actionSignal,
-        )
-        return result.title
-      })
+    if (operation === 'listWindows') return listWindowsWithInfosIds(listWindows)
+    if (operation === 'activateWindow') return activateDesktopWindow(input, caller)
     if (operation === 'applicationLaunch') {
-      return desktopControl.mutate(caller, async (actionSignal) => {
-        actionSignal.throwIfAborted()
-        const result = await launchApplication(
-          String(input.appName ?? input.app_name ?? ''),
-          undefined,
-          actionSignal,
-        )
-        actionSignal.throwIfAborted()
-        return result
-      })
+      return launchDesktopApplication(input, caller, signal)
     }
     if (operation === 'mousePosition') return mousePosition()
+    // 「手」的直通通道：剪贴板、媒体键、默认浏览器打开网址（desktopDirect.ts），同样过护栏。
+    if (operation === 'desktopDirect') return handleDesktopDirect(input, caller, directDeps())
+    if (operation === 'homeRecycle') {
+      const { homeNativeTrash } = await import('../home/homeNativeTrashRuntime')
+      return recycleForBackend(homeNativeTrash, input)
+    }
     if (operation === 'mouseAction' || operation === 'keyboardAction') {
-      const action = String(input.action ?? '')
+      let action = String(input.action ?? '')
       if (action === 'notification') {
         if (isApplicationFocused()) return { success: true, suppressed: true }
         const { Notification } = await import('electron')
@@ -556,12 +707,19 @@ class ElectronCapabilityProvider {
         }).show()
         return { success: true }
       }
+      // 「手」：带 until 的等待——等窗口或文字出现（desktopWaitFor.ts），不占动作队列、不发出输入。
+      if (action === 'wait' && input.until !== undefined)
+        return waitForDesktop(input, caller, (signal) => desktopControl.assertAvailable(signal))
+      // 「手」：元素编号换成控件或坐标，并核对点击点下方的窗口（desktopHands.ts）。
+      const hands = await prepareHandsInput(input, caller)
+      input = hands.input
       const elements = ['invoke', 'set_value', 'toggle', 'select', 'expand', 'collapse']
       const mouse = [
         'wait',
         'move',
         'click',
         'double_click',
+        'triple_click',
         'right_click',
         'drag',
         'scroll',
@@ -569,6 +727,7 @@ class ElectronCapabilityProvider {
         'mouse_up',
       ]
       const keyboard = ['type', 'hotkey', 'key_down', 'key_up']
+      action = String(input.action ?? '')
       if (![...elements, ...mouse, ...keyboard].includes(action))
         throw new Error('DESKTOP_ACTION_UNSUPPORTED: 不支持的桌面操作')
       if (elements.includes(action) && !input.elementId)
@@ -577,15 +736,19 @@ class ElectronCapabilityProvider {
         throw new Error('DESKTOP_ACTION_UNSUPPORTED: 该动作不能通过控件执行')
       if (typeof input.text === 'string' && input.text.length > 10_000)
         throw new Error('DESKTOP_TEXT_TOO_LONG: 单次输入最多一万字符，请分段处理')
-      return desktopControl.execute(
-        action === 'wait'
-          ? 'wait'
-          : input.elementId
-            ? 'element'
-            : keyboard.includes(action)
-              ? 'keyboard'
-              : 'mouse',
-        input,
+      return finishHandsResult(
+        hands,
+        await desktopControl.execute(
+          action === 'wait'
+            ? 'wait'
+            : input.elementId
+              ? 'element'
+              : keyboard.includes(action)
+                ? 'keyboard'
+                : 'mouse',
+          input,
+          caller,
+        ),
         caller,
       )
     }
@@ -609,7 +772,7 @@ class ElectronCapabilityProvider {
     if (this.stopped || this.reconnectTimer) return
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
-      this.connect()
+      void this.connect()
     }, RECONNECT_INTERVAL_MS)
   }
 
@@ -623,25 +786,45 @@ class ElectronCapabilityProvider {
     return path.join(app.getPath('userData'), DEVICE_CREDENTIAL_FILE)
   }
 
-  private loadDeviceToken(host: string, port: number): string {
+  private loadDeviceToken(endpoint: string): string {
     try {
       const file = this.credentialFile()
       if (!fs.existsSync(file)) return ''
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as {
         endpoint?: string
         token?: string
+        serverId?: string
+        secret?: string
       }
-      return parsed.endpoint === `${host}:${port}` ? (parsed.token ?? '') : ''
+      const legacy =
+        !isRemoteConnection() && parsed.endpoint === `${DAEMON_HOST}:${CAPABILITY_PORT}`
+      const sameServer =
+        !isRemoteConnection() || parsed.serverId === clientConnection().current?.serverId
+      if (!sameServer || (parsed.endpoint !== endpoint && !legacy)) return ''
+      return parsed.secret
+        ? clientConnection().revealSecret(parsed.secret)
+        : !isRemoteConnection()
+          ? (parsed.token ?? '')
+          : ''
     } catch {
       return ''
     }
   }
 
-  private saveDeviceToken(host: string, port: number, token: string): void {
+  private saveDeviceToken(endpoint: string, token: string): void {
     try {
       fs.writeFileSync(
         this.credentialFile(),
-        JSON.stringify({ version: 1, endpoint: `${host}:${port}`, token }, null, 2),
+        JSON.stringify(
+          {
+            version: 3,
+            endpoint,
+            serverId: isRemoteConnection() ? clientConnection().current?.serverId : 'local',
+            secret: clientConnection().protectSecret(token),
+          },
+          null,
+          2,
+        ),
         { encoding: 'utf8', mode: 0o600 },
       )
       logger.info(

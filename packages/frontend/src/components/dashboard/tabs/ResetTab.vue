@@ -17,13 +17,17 @@ import { t as __t } from '../../../i18n/index'
  */
 import { onMounted, ref, watch } from 'vue'
 import { PixelIcon } from '../../pixel'
-import { configApi } from '../../../api/modules/configApi'
+import { useMainNav } from '../../../composables/main/useMainNav'
 import { resetApi, RESET_CONFIRM_PHRASES, type ResetOperation } from '../../../api/modules/resetApi'
 import { agentApi } from '../../../api/modules/agentApi'
 import { useDashboardContext } from '../../../composables/dashboard'
 import { logger } from '../../../lib/logger'
 import { useNotificationStore } from '../../../stores'
 import PrivacyCleanupPanel from '../PrivacyCleanupPanel.vue'
+
+const props = withDefaults(defineProps<{ embedded?: boolean }>(), {
+  embedded: false,
+})
 
 const ctx = useDashboardContext()
 const notif = useNotificationStore()
@@ -202,47 +206,18 @@ async function confirmReset() {
 }
 
 // ── 数据导出（安全操作） ──
-const isExporting = ref(false)
-async function exportData() {
-  if (isExporting.value) return
-  isExporting.value = true
-  try {
-    const res = await configApi.exportAll()
-    // 下载为 JSON 文件
-    const blob = new Blob([JSON.stringify(res.data, null, 2)], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `infos-config-export-${new Date().toISOString().slice(0, 10)}.json`
-    a.click()
-    URL.revokeObjectURL(url)
-    notif.toast(__t('ui.settings', '数据已导出'), {
-      type: 'success',
-      get title() {
-        return __t('ui.settings', '数据导出')
-      },
-    })
-  } catch (err) {
-    logger.error('ResetTab', __t('logs.frontend.settings', '导出失败'), err)
-    notif.toast(__t('ui.settings', '导出失败，请稍后重试'), {
-      type: 'error',
-      get title() {
-        return __t('ui.settings', '数据导出')
-      },
-    })
-  } finally {
-    isExporting.value = false
-  }
-}
+const { setTab } = useMainNav()
 </script>
 
 <template>
-  <div class="reset-tab-root p-8 h-full overflow-y-auto overflow-x-hidden">
+  <div
+    class="reset-tab-root overflow-x-hidden"
+    :class="props.embedded ? 'pt-3' : 'p-8 h-full overflow-y-auto'"
+  >
     <div class="reset-tab-content">
       <PrivacyCleanupPanel />
-      <!-- 顶部标题（红色像素风） -->
-      <div class="mb-6 relative group/header">
-        <!-- 背景氛围光晕 (红色警告感) -->
+      <!-- 顶部标题（独立面板模式下显示） -->
+      <div v-if="!props.embedded" class="mb-6 relative group/header">
         <div
           class="absolute -right-20 -top-10 w-40 h-40 bg-rose-400/10 blur-[60px] rounded-full pointer-events-none group-hover/header:bg-rose-400/20 transition-all duration-1000"
         />
@@ -254,32 +229,26 @@ async function exportData() {
           </span>
           <span>{{ __t('ui.settings', '危险区域') }}</span>
         </h2>
-        <p
-          class="text-[10px] font-bold uppercase tracking-[0.15em] text-[var(--rz-sub)] mt-1 ml-9 font-pixel"
-        >
-          DANGER ZONE
-        </p>
       </div>
 
-      <!-- 数据导出 (安全操作)：使用本页像素卡片，避免 PCard 内层 body 干扰横向布局 -->
-      <div class="rz-export-card mb-6">
+      <!-- 数据导出跳转（仅在独立面板模式下显示） -->
+      <div v-if="!props.embedded" class="rz-export-card mb-6">
         <div class="rz-export-info">
           <div class="rz-export-icon">
             <PixelIcon name="download" size="sm" />
           </div>
           <div class="min-w-0">
             <h3 class="text-sm font-black text-[var(--rz-text)] font-pixel">
-              {{ __t('ui.settings', '数据导出') }}
+              {{ __t('ui.backup', '数据与备份') }}
             </h3>
             <p class="text-[11px] text-[var(--rz-sub)] mt-0.5">
-              {{ __t('ui.settings', '导出配置、记忆与对话记录') }}
+              {{ __t('ui.backup', '按范围导出数据，管理备份与恢复') }}
             </p>
           </div>
         </div>
-        <button class="rz-btn rz-btn-sky" :disabled="isExporting" @click="exportData">
-          <PixelIcon v-if="isExporting" name="refresh" size="xs" animation="spin" />
-          <PixelIcon v-else name="download" size="xs" />
-          {{ isExporting ? __t('ui.settings', '导出中…') : __t('ui.settings', '导出全部数据') }}
+        <button class="rz-btn rz-btn-sky" @click="setTab('backups')">
+          <PixelIcon name="database" size="xs" />
+          {{ __t('ui.backup', '打开数据与备份') }}
         </button>
       </div>
 
@@ -582,7 +551,7 @@ async function exportData() {
   gap: 6px;
   padding: 9px 18px;
   cursor: pointer;
-  font-family: var(--font-pixel), monospace;
+  font-family: var(--ui-font-pixel);
   font-size: 13px;
   font-weight: 900;
   transition:
@@ -761,7 +730,7 @@ async function exportData() {
   margin-top: 16px;
   margin-bottom: 14px;
   padding: 9px 12px;
-  font-family: var(--font-pixel), monospace;
+  font-family: var(--ui-font-pixel);
   font-size: 13px;
   font-weight: 700;
   color: var(--rz-text);
@@ -799,22 +768,22 @@ async function exportData() {
 }
 
 /* ── 暗色细节：主体保持冷灰黑，仅强调色保留暖色 ── */
-:global([data-theme='dark']) .rz-card {
+[data-theme='dark'] .rz-card {
   background: #171b24;
   border-color: #343b48;
   box-shadow: 4px 4px 0 rgba(0, 0, 0, 0.46);
 }
-:global([data-theme='dark']) .rz-card:hover {
+[data-theme='dark'] .rz-card:hover {
   background: #1d222d;
   border-color: color-mix(in srgb, var(--rz-card-accent) 58%, #343b48);
 }
-:global([data-theme='dark']) .rz-card-icon {
+[data-theme='dark'] .rz-card-icon {
   background: color-mix(in srgb, var(--rz-card-accent) 9%, #171b24);
 }
-:global([data-theme='dark']) .rz-btn-ghost {
+[data-theme='dark'] .rz-btn-ghost {
   background: #20252f;
 }
-:global([data-theme='dark']) .rz-btn-ghost:hover:not(:disabled) {
+[data-theme='dark'] .rz-btn-ghost:hover:not(:disabled) {
   background: #292f3b;
 }
 

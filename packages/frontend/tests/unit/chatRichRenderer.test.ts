@@ -1,4 +1,4 @@
-// @vitest-environment happy-dom
+// @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
 import { renderChatRichText } from '../../src/lib/chatRichRenderer'
 

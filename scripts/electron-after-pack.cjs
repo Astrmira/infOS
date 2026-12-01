@@ -3,9 +3,10 @@ const fsSync = require('node:fs')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
 const http = require('node:http')
-const { createHash } = require('node:crypto')
+const { createHash, randomBytes } = require('node:crypto')
 const { createRequire } = require('node:module')
 const { electronProcessEnvironment } = require('./electron-environment.cjs')
+const { prepareKoffiRuntime, validateKoffiRuntime } = require('./electron-native-runtime.cjs')
 
 async function removePath(targetPath) {
   await fs.rm(targetPath, { recursive: true, force: true, maxRetries: 12, retryDelay: 250 })
@@ -185,10 +186,10 @@ async function validateArcaBoot(appOutDir, resourcesDir, executableName) {
 }
 
 /** 在真实发行进程中模拟 OneBot 握手，避免主服务正常却丢失社交传输注册。 */
-async function validateSocialTransport(port, bundle) {
+async function validateSocialTransport(port, bundle, token) {
   const { WebSocket } = createRequire(bundle)('ws')
   const ws = new WebSocket(`ws://127.0.0.1:${port}/api/social/ws`, {
-    headers: { 'X-Self-ID': '10000001' },
+    headers: { 'X-Self-ID': '10000001', Authorization: `Bearer ${token}` },
   })
   try {
     ws.on('message', (raw) => {
@@ -214,21 +215,25 @@ async function validateSocialTransport(port, bundle) {
       })
     })
     const status = await new Promise((resolve, reject) => {
-      const request = http.get(`http://127.0.0.1:${port}/api/social/status`, (response) => {
-        let body = ''
-        response.on('data', (chunk) => {
-          body += chunk
-        })
-        response.on('end', () => {
-          try {
-            if (response.statusCode !== 200)
-              throw new Error(`社交状态接口返回 ${response.statusCode}`)
-            resolve(JSON.parse(body))
-          } catch (error) {
-            reject(error)
-          }
-        })
-      })
+      const request = http.get(
+        `http://127.0.0.1:${port}/api/social/status`,
+        { headers: { Authorization: `Bearer ${token}` } },
+        (response) => {
+          let body = ''
+          response.on('data', (chunk) => {
+            body += chunk
+          })
+          response.on('end', () => {
+            try {
+              if (response.statusCode !== 200)
+                throw new Error(`社交状态接口返回 ${response.statusCode}`)
+              resolve(JSON.parse(body))
+            } catch (error) {
+              reject(error)
+            }
+          })
+        },
+      )
       request.setTimeout(5000, () => request.destroy(new Error('社交状态接口超时')))
       request.on('error', reject)
     })
@@ -260,6 +265,8 @@ async function validateDaemonBoot(appOutDir, resourcesDir, executableName) {
 
   const dataDir = path.join(appOutDir, '.daemon-smoke-data')
   const logPath = path.join(appOutDir, '.daemon-smoke.log')
+  // 仅此烟测进程使用，管理接口仍通过正式鉴权，不读取或改写用户凭据。
+  const token = randomBytes(32).toString('hex')
   await fs.mkdir(dataDir, { recursive: true })
   const logFd = fsSync.openSync(logPath, 'a')
   let child
@@ -270,6 +277,7 @@ async function validateDaemonBoot(appOutDir, resourcesDir, executableName) {
         {
           ...process.env,
           PERO_PORT: '19120',
+          INFOS_API_TOKEN: token,
           PERO_DATA_DIR: dataDir,
           PERO_APP_ROOT: path.join(resourcesDir, 'backend'),
           INFOS_RESOURCES_ROOT: resourcesDir,
@@ -296,7 +304,7 @@ async function validateDaemonBoot(appOutDir, resourcesDir, executableName) {
     const deadline = Date.now() + 30_000
     while (Date.now() < deadline) {
       if (await probeHealth(19120)) {
-        await validateSocialTransport(19120, bundle)
+        await validateSocialTransport(19120, bundle, token)
         return
       }
       if (child.exitCode !== null) {
@@ -307,13 +315,34 @@ async function validateDaemonBoot(appOutDir, resourcesDir, executableName) {
     throw new Error(`Daemon 启动验证超时\n${await readOutput()}`)
   } finally {
     await stopChild(child)
-    await Promise.all([removePath(dataDir), removePath(logPath)])
+    await Promise.all([
+      removePath(dataDir),
+      removePath(logPath),
+      removePath(path.join(appOutDir, '.infos-runtime-locks')),
+    ])
   }
 }
+
+// 可独立验证真实网络鉴权契约，无需执行 Electron 打包。
+exports.validateSocialTransport = validateSocialTransport
 
 exports.default = async function afterPack(context) {
   const appOutDir = context.appOutDir
   const resourcesDir = path.join(appOutDir, 'resources')
+
+  // 壳层开屏独立于业务服务，发行包必须携带完整本地资源。
+  for (const name of [
+    'index.html',
+    'splash.css',
+    'splash.js',
+    'artwork.png',
+    'penora-artwork.png',
+    'penora-logo-patch.png',
+    'penora-happy.woff2',
+    'penora.css',
+  ]) {
+    await assertFile(path.join(resourcesDir, 'splash', name), `splash/${name}`)
+  }
 
   // 所有桌面发行版都携带内置 Daemon；仅便携版在 exe 同级生成便携标记。
   if (process.env.INFOS_EDITION === 'portable') {
@@ -326,6 +355,7 @@ exports.default = async function afterPack(context) {
   await validatePortableRuntime(resourcesDir)
   await validateOfficialApplications(resourcesDir)
   if (process.platform === 'win32') {
+    const koffiRuntime = await prepareKoffiRuntime(context)
     const productFilename = context.packager.appInfo.productFilename
     const executable = path.join(
       appOutDir,
@@ -335,6 +365,9 @@ exports.default = async function afterPack(context) {
     const smokeExecutable = path.join(appOutDir, '.infos-runtime-smoke.exe')
     await fs.copyFile(executable, smokeExecutable)
     try {
+      // 检查最终二进制的副本，避免探测产生的短暂映像锁影响后续签名与资源写入。
+      await require('./electron-security-after-pack.cjs')(context, smokeExecutable)
+      await validateKoffiRuntime(koffiRuntime, smokeExecutable)
       await validateArcaBoot(appOutDir, resourcesDir, path.basename(smokeExecutable))
       await validateDaemonBoot(appOutDir, resourcesDir, path.basename(smokeExecutable))
     } finally {

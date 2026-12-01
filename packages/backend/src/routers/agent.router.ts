@@ -18,12 +18,13 @@ import { t as __t } from '../lib/i18n'
 
 import { Hono } from 'hono'
 import { DEFAULT_CHARACTER_STATE } from '@infos/shared'
+import { registerAgentCardRoutes } from './agentCard.routes'
 import { validate as zValidator } from '../lib/validation'
 import { z } from 'zod'
 import { AppError } from '../lib/appError'
 import { disposeExecutionOwner } from '../tools/productivityRuntimeHolder'
 import type { AppContext } from '../container'
-import { resolveToolUserDescription, resolveToolUserLabel } from '../tools/toolUserLabels'
+import { toolListPresentation } from '../tools/toolUserLabels'
 import { isAdvancedTool } from '../tools/advancedTools'
 import { isSystemProtocolTool } from '../tools/systemProtocolTools'
 
@@ -61,8 +62,8 @@ const updateAgentSchema = z.object({
   publicProfile: publicProfileSchema.optional(),
   ownerAppellation: z.string().max(20).optional(),
   systemPrompt: z.string().optional(),
-  channelPatches: z.record(z.string()).optional(),
-  waifuTexts: z.record(z.unknown()).optional(),
+  channelPatches: z.record(z.string(), z.string()).optional(),
+  waifuTexts: z.record(z.string(), z.unknown()).optional(),
 })
 
 /** 能力矩阵更新（各 channel 的工具/技能/提示词片段） */
@@ -81,6 +82,7 @@ const updateChannelsSchema = z.record(
 
 export function createAgentRouter(ctx: AppContext) {
   const router = new Hono()
+  registerAgentCardRoutes(router, ctx)
 
   // GET /api/agents — 列出所有 Agent (含 avatarUrl)
   router.get('/', (c) => {
@@ -124,15 +126,25 @@ export function createAgentRouter(ctx: AppContext) {
       .getDefinitions()
       .filter((definition) => !ctx.applicationRealms.isPrivateTool(definition.name))
       .filter((definition) => includeAdvanced || !isAdvancedTool(definition.name))
-      .map((d) => ({
-        name: d.name,
-        description: resolveToolUserDescription(d.name, d.display?.description, d.description),
-        channels: channelNames.filter((channel) =>
-          ctx.toolRegistry.getDefinitions(channel).some((item) => item.name === d.name),
-        ),
-        locked: isSystemProtocolTool(d.name),
-        display: { ...d.display, label: resolveToolUserLabel(d.name, d.display?.label) },
-      }))
+      .map((d) => {
+        // 子应用工具只在子应用启动后动态注册，这里只会出现在线的那些；附带来源供界面分组。
+        const application = ctx.applicationTools.get(d.name)
+        return {
+          name: d.name,
+          ...toolListPresentation(d, c.req.header('Accept-Language')),
+          channels: channelNames.filter((channel) =>
+            ctx.toolRegistry.getDefinitions(channel).some((item) => item.name === d.name),
+          ),
+          locked: isSystemProtocolTool(d.name),
+          ...(application && {
+            source: {
+              kind: 'application' as const,
+              appId: application.appId,
+              appName: application.appName,
+            },
+          }),
+        }
+      })
     return c.json({ code: 'OK', message: __t('server.routers', '获取成功'), data: tools })
   })
 
@@ -296,6 +308,7 @@ export function createAgentRouter(ctx: AppContext) {
       })
       // 新角色的 capabilities.yaml 需要让 CapabilityGate 重新扫描加载
       ctx.capabilityGate.reloadAll()
+      await ctx.threadService.getMainThread(profile.id)
       await ctx.strongholdService.ensureAgentLocation(profile.id)
       return c.json(
         {
@@ -337,11 +350,15 @@ export function createAgentRouter(ctx: AppContext) {
 
   // DELETE /api/agents/:id — 删除自定义 Agent (B6-3)
   router.delete('/:id', async (c) => {
-    const id = c.req.param('id')
+    const id = c.req.param('id').toLowerCase()
 
     try {
       ctx.agentManager.deleteAgent(id)
-      await disposeExecutionOwner({ agentId: id }, false, true)
+      // 记忆取消不依赖终端回收成功，避免角色已删但后台工作仍在提交。
+      await Promise.all([
+        ctx.cleanupDeletedAgent(id),
+        disposeExecutionOwner({ agentId: id }, false, true),
+      ])
       return c.json({ code: 'OK', message: __t('server.routers', 'Agent "{0}" 已删除', [id]) })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -496,6 +513,9 @@ export function createAgentRouter(ctx: AppContext) {
         mood: state?.mood ?? DEFAULT_CHARACTER_STATE.mood,
         vibe: state?.vibe ?? DEFAULT_CHARACTER_STATE.vibe,
         mind: state?.mind ?? DEFAULT_CHARACTER_STATE.mind,
+        ongoingGoals: state?.ongoingGoals ?? '',
+        commitments: state?.commitments ?? '',
+        relationships: state?.relationships ?? '',
         clickMessages: hasActiveTexts
           ? parse<Record<string, string[]>>(state?.clickMessagesJson, {})
           : {},

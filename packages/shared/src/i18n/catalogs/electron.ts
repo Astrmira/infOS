@@ -1,5 +1,35 @@
 // 按模块、语言分别维护词库；此入口只装配当前运行端需要的资源。
 import { registerCatalog } from '../index'
+import homeCardsCn from '../locales/zh-CN/electron/ui/home-cards.json'
+import homeCardsTw from '../locales/zh-TW/electron/ui/home-cards.json'
+import homeCardsEn from '../locales/en-US/electron/ui/home-cards.json'
+registerCatalog('home.cards', 'zh-CN', homeCardsCn)
+registerCatalog('home.cards', 'zh-TW', homeCardsTw)
+registerCatalog('home.cards', 'en-US', homeCardsEn)
+import cloudUiCn from '../locales/zh-CN/electron/ui/cloudSync.json'
+import cloudUiTw from '../locales/zh-TW/electron/ui/cloudSync.json'
+import cloudUiEn from '../locales/en-US/electron/ui/cloudSync.json'
+registerCatalog('electron.ui.cloudSync', 'zh-CN', cloudUiCn)
+registerCatalog('electron.ui.cloudSync', 'zh-TW', cloudUiTw)
+registerCatalog('electron.ui.cloudSync', 'en-US', cloudUiEn)
+import pictoriaUiZh from '../locales/zh-CN/electron/ui/pictoria.json'
+import pictoriaUiTw from '../locales/zh-TW/electron/ui/pictoria.json'
+import pictoriaUiEn from '../locales/en-US/electron/ui/pictoria.json'
+registerCatalog('electron.ui.pictoria', 'zh-CN', pictoriaUiZh)
+registerCatalog('electron.ui.pictoria', 'zh-TW', pictoriaUiTw)
+registerCatalog('electron.ui.pictoria', 'en-US', pictoriaUiEn)
+import connectionUiZh from '../locales/zh-CN/electron/ui/connection.json'
+import connectionUiTw from '../locales/zh-TW/electron/ui/connection.json'
+import connectionUiEn from '../locales/en-US/electron/ui/connection.json'
+registerCatalog('electron.ui.connection', 'zh-CN', connectionUiZh)
+registerCatalog('electron.ui.connection', 'zh-TW', connectionUiTw)
+registerCatalog('electron.ui.connection', 'en-US', connectionUiEn)
+import achievementsCn from '../locales/zh-CN/electron/logs/achievements.json'
+import achievementsTw from '../locales/zh-TW/electron/logs/achievements.json'
+import achievementsEn from '../locales/en-US/electron/logs/achievements.json'
+registerCatalog('electron.logs.achievements', 'zh-CN', achievementsCn)
+registerCatalog('electron.logs.achievements', 'zh-TW', achievementsTw)
+registerCatalog('electron.logs.achievements', 'en-US', achievementsEn)
 import messages0 from '../locales/zh-CN/common/tools.json'
 import messages1 from '../locales/zh-TW/common/tools.json'
 import messages2 from '../locales/en-US/common/tools.json'
@@ -102,6 +132,12 @@ import messages98 from '../locales/en-US/errors/electron.json'
 import messages99 from '../locales/zh-CN/electron/ui/completionAlerts.json'
 import messages100 from '../locales/zh-TW/electron/ui/completionAlerts.json'
 import messages101 from '../locales/en-US/electron/ui/completionAlerts.json'
+import splashUiZh from '../locales/zh-CN/electron/ui/startupSplash.json'
+import splashUiTw from '../locales/zh-TW/electron/ui/startupSplash.json'
+import splashUiEn from '../locales/en-US/electron/ui/startupSplash.json'
+import splashLogsZh from '../locales/zh-CN/electron/logs/startupSplash.json'
+import splashLogsTw from '../locales/zh-TW/electron/logs/startupSplash.json'
+import splashLogsEn from '../locales/en-US/electron/logs/startupSplash.json'
 registerCatalog('common.tools', 'zh-CN', messages0)
 registerCatalog('common.tools', 'zh-TW', messages1)
 registerCatalog('common.tools', 'en-US', messages2)
@@ -204,3 +240,57 @@ registerCatalog('errors.electron', 'en-US', messages98)
 registerCatalog('electron.ui.completionAlerts', 'zh-CN', messages99)
 registerCatalog('electron.ui.completionAlerts', 'zh-TW', messages100)
 registerCatalog('electron.ui.completionAlerts', 'en-US', messages101)
+registerCatalog('electron.ui.startupSplash', 'zh-CN', splashUiZh)
+registerCatalog('electron.ui.startupSplash', 'zh-TW', splashUiTw)
+registerCatalog('electron.ui.startupSplash', 'en-US', splashUiEn)
+registerCatalog('electron.logs.startupSplash', 'zh-CN', splashLogsZh)
+registerCatalog('electron.logs.startupSplash', 'zh-TW', splashLogsTw)
+registerCatalog('electron.logs.startupSplash', 'en-US', splashLogsEn)
+import resourceVersionsZh from '../locales/zh-CN/electron/ui/resource-recovery.json'
+import resourceVersionsTw from '../locales/zh-TW/electron/ui/resource-recovery.json'
+import resourceVersionsEn from '../locales/en-US/electron/ui/resource-recovery.json'
+registerCatalog('electron.ui.resource-recovery', 'zh-CN', resourceVersionsZh)
+registerCatalog('electron.ui.resource-recovery', 'zh-TW', resourceVersionsTw)
+registerCatalog('electron.ui.resource-recovery', 'en-US', resourceVersionsEn)
+import desktopShellUiZh from '../locales/zh-CN/electron/ui/desktopShell.json'
+import desktopShellUiTw from '../locales/zh-TW/electron/ui/desktopShell.json'
+import desktopShellUiEn from '../locales/en-US/electron/ui/desktopShell.json'
+registerCatalog('electron.ui.desktopShell', 'zh-CN', desktopShellUiZh)
+registerCatalog('electron.ui.desktopShell', 'zh-TW', desktopShellUiTw)
+registerCatalog('electron.ui.desktopShell', 'en-US', desktopShellUiEn)
+import desktopStartupUiZh from '../locales/zh-CN/electron/ui/desktopStartup.json'
+import desktopStartupUiTw from '../locales/zh-TW/electron/ui/desktopStartup.json'
+import desktopStartupUiEn from '../locales/en-US/electron/ui/desktopStartup.json'
+registerCatalog('electron.ui.desktopStartup', 'zh-CN', desktopStartupUiZh)
+registerCatalog('electron.ui.desktopStartup', 'zh-TW', desktopStartupUiTw)
+registerCatalog('electron.ui.desktopStartup', 'en-US', desktopStartupUiEn)
+import desktopStartupLogsZh from '../locales/zh-CN/electron/logs/desktopStartup.json'
+import desktopStartupLogsTw from '../locales/zh-TW/electron/logs/desktopStartup.json'
+import desktopStartupLogsEn from '../locales/en-US/electron/logs/desktopStartup.json'
+registerCatalog('electron.logs.desktopStartup', 'zh-CN', desktopStartupLogsZh)
+registerCatalog('electron.logs.desktopStartup', 'zh-TW', desktopStartupLogsTw)
+registerCatalog('electron.logs.desktopStartup', 'en-US', desktopStartupLogsEn)
+import desktopGuardUiZh from '../locales/zh-CN/electron/ui/desktopGuard.json'
+import desktopGuardUiTw from '../locales/zh-TW/electron/ui/desktopGuard.json'
+import desktopGuardUiEn from '../locales/en-US/electron/ui/desktopGuard.json'
+registerCatalog('electron.ui.desktopGuard', 'zh-CN', desktopGuardUiZh)
+registerCatalog('electron.ui.desktopGuard', 'zh-TW', desktopGuardUiTw)
+registerCatalog('electron.ui.desktopGuard', 'en-US', desktopGuardUiEn)
+import desktopGuardLogsZh from '../locales/zh-CN/electron/logs/desktopGuard.json'
+import desktopGuardLogsTw from '../locales/zh-TW/electron/logs/desktopGuard.json'
+import desktopGuardLogsEn from '../locales/en-US/electron/logs/desktopGuard.json'
+registerCatalog('electron.logs.desktopGuard', 'zh-CN', desktopGuardLogsZh)
+registerCatalog('electron.logs.desktopGuard', 'zh-TW', desktopGuardLogsTw)
+registerCatalog('electron.logs.desktopGuard', 'en-US', desktopGuardLogsEn)
+import homeUiZh from '../locales/zh-CN/electron/ui/home.json'
+import homeUiTw from '../locales/zh-TW/electron/ui/home.json'
+import homeUiEn from '../locales/en-US/electron/ui/home.json'
+registerCatalog('electron.ui.home', 'zh-CN', homeUiZh)
+registerCatalog('electron.ui.home', 'zh-TW', homeUiTw)
+registerCatalog('electron.ui.home', 'en-US', homeUiEn)
+import homeLogsZh from '../locales/zh-CN/electron/logs/home.json'
+import homeLogsTw from '../locales/zh-TW/electron/logs/home.json'
+import homeLogsEn from '../locales/en-US/electron/logs/home.json'
+registerCatalog('electron.logs.home', 'zh-CN', homeLogsZh)
+registerCatalog('electron.logs.home', 'zh-TW', homeLogsTw)
+registerCatalog('electron.logs.home', 'en-US', homeLogsEn)

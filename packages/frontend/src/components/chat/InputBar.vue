@@ -13,15 +13,20 @@ import {
   EXECUTION_MODE_OPTIONS,
   resolveExecutionMode,
   type ExecutionMode,
-  DOCUMENT_OFFICE_EXTENSIONS,
-  DOCUMENT_MAX_INPUT_BYTES,
-  isOfficeDocumentName,
+  MAX_ATTACHMENT_UPLOAD_BYTES,
+  classifyAttachmentUpload,
+  MAX_NATIVE_AUDIO_BYTES,
+  MAX_AUDIO_RECORDING_MS,
 } from '@infos/shared'
 import PixelIcon from '../pixel/PixelIcon.vue'
+import { useWatchAlongInput } from '../../composables/chat/useWatchAlongInput'
+import { cacheThreadUsableModel } from '../../composables/chat/sendModelGuard'
 import { attachmentsApi, type AttachmentInfo } from '../../api/modules/attachmentsApi'
 import { ApiError } from '../../api/errors'
 import { configApi } from '../../api/modules/configApi'
-import ThreadModelControls from './ThreadModelControls.vue'
+import ThreadSkillControls from './ThreadSkillControls.vue'
+import ThreadExperiences from './ThreadExperiences.vue'
+import SessionSettingsPanel from './SessionSettingsPanel.vue'
 import { voiceApi } from '../../api/modules/voiceApi'
 import { useAgentStore, useNotificationStore, useThreadStore } from '../../stores'
 import {
@@ -31,10 +36,20 @@ import {
   type ThreadToolsData,
   type TokenBudgetPreview,
 } from '../../api/modules/threadsApi'
-import { toolDisplayColor, toolDisplayIcon } from '../../composables/tools/useToolDisplay'
+import {
+  toolDisplayColor,
+  toolDisplayIcon,
+  toolListDescription,
+  toolListLabel,
+} from '../../composables/tools/useToolDisplay'
 import { logger } from '../../lib/logger'
 import { sortThreadTools } from '../../lib/threadToolOrder'
 import { useMobileLayout } from '../../composables/ui/useMobileLayout'
+import { useFileDrop } from '../../composables/chat/useFileDrop'
+import { useAudioCapture, type VoiceClip } from '../../composables/audio/useAudioCapture'
+import { recordingWave } from '../../lib/recordingAudio'
+import AudioRecordingHud from './AudioRecordingHud.vue'
+import ResourceAudioPlayer from '../resources/ResourceAudioPlayer.vue'
 
 /** 可被 @ 的成员候选（group 模式 @ 弹窗数据源）。 */
 export interface MentionCandidate {
@@ -46,6 +61,7 @@ export interface MentionCandidate {
 interface Props {
   queueEnabled?: boolean
   queuePending?: boolean
+  supplementBlocked?: boolean
   submissionBusy?: boolean
   draftRequest?: { text: string; revision: number }
   isSending?: boolean
@@ -63,6 +79,10 @@ interface Props {
   mentionCandidates?: MentionCandidate[]
   /** @ 弹窗中「全体成员」选项的展示名。 */
   mentionAllLabel?: string
+  /** 当前对话角色信息（供主会话「生活经历」抽屉使用）。 */
+  agentId?: string
+  agentName?: string
+  agentAvatarUrl?: string
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -79,6 +99,9 @@ const props = withDefaults(defineProps<Props>(), {
   participantLabel: '群聊成员',
   mentionCandidates: () => [],
   mentionAllLabel: '全体成员',
+  agentId: '',
+  agentName: '',
+  agentAvatarUrl: '',
 })
 
 const emit = defineEmits<{
@@ -90,6 +113,7 @@ const emit = defineEmits<{
     attachments: AttachmentInfo[],
     imageMode: 'auto' | 'native' | 'relay',
     complete: (success: boolean) => void,
+    nextTurn?: boolean,
   ]
   stop: []
   newThread: []
@@ -99,6 +123,7 @@ interface PendingAttachment extends AttachmentInfo {
   uploadState: 'uploading' | 'checking' | 'processing' | 'success' | 'failed'
   localKey: string
   previewUrl?: string
+  sourceFile?: File
   error?: string
 }
 
@@ -107,11 +132,17 @@ const displayPlaceholder = computed(
   () => props.placeholder ?? __t('ui.chat', '向角色下达指令或输入 / 打开命令面板…'),
 )
 const agentStore = useAgentStore()
+const resolvedAgentId = computed(() => props.agentId || agentStore.activeAgentId || '')
+const resolvedAgentName = computed(
+  () => props.agentName || agentStore.currentAgent?.name || 'Pero',
+)
 const notify = useNotificationStore()
 const { isMobile } = useMobileLayout()
 const inputText = ref('')
 const submitting = ref(false)
 const queueAction = computed(() => props.queueEnabled && (props.isSending || props.queuePending))
+const canSupplement = computed(() => props.queueEnabled && props.isSending && !props.supplementBlocked && props.channel === 'desktop' &&
+  threadStore.threadKind === 'main')
 const executionModeOptions = computed(() =>
   EXECUTION_MODE_OPTIONS.map((option) => ({
     ...option,
@@ -122,7 +153,7 @@ const executionModeOptions = computed(() =>
 const sendActionLabel = computed(() =>
   submitting.value || props.submissionBusy
     ? __t('ui.chat', '提交中…')
-    : queueAction.value
+    : canSupplement.value ? __t('ui.chat', '补充本轮') : queueAction.value
       ? __t('ui.chat', '加入队列')
       : __t('ui.chat', '发送'),
 )
@@ -148,25 +179,47 @@ const submittedAttachments = new Set<PendingAttachment>()
 let attachmentDraftVersion = 0
 const pdfAvailable = ref(false)
 const maxPdfBytes = ref(0)
-const fileAccept = computed(
-  () =>
-    `image/png,image/jpeg,image/webp,image/gif,text/*,application/json,application/xml,application/yaml,application/x-yaml,application/javascript,application/sql,.txt,.md,.csv,.json,.xml,.yaml,.yml,.js,.ts,.py,.css,.c,.cpp,.java,.sql,${DOCUMENT_OFFICE_EXTENSIONS.map((extension) => `.${extension}`).join(',')}${pdfAvailable.value ? ',.pdf,application/pdf' : ''}`,
-)
-async function loadPdfCapabilities(): Promise<void> {
-  try {
-    const response = await attachmentsApi.capabilities()
-    pdfAvailable.value = response.data?.pdf ?? false
-    maxPdfBytes.value = response.data?.maxPdfBytes ?? 0
-  } catch {
-    pdfAvailable.value = false
-    maxPdfBytes.value = 0
-  }
+let pdfCapabilitiesLoaded = false
+let pdfCapabilitiesPromise: Promise<void> | null = null
+async function loadPdfCapabilities(force = false): Promise<void> {
+  if (pdfCapabilitiesLoaded && !force) return
+  if (pdfCapabilitiesPromise && !force) return pdfCapabilitiesPromise
+  const task = (async () => {
+    try {
+      const response = await attachmentsApi.capabilities()
+      pdfAvailable.value = response.data?.pdf ?? false
+      maxPdfBytes.value = response.data?.maxPdfBytes ?? 0
+      pdfCapabilitiesLoaded = true
+    } catch {
+      pdfAvailable.value = false
+      maxPdfBytes.value = 0
+    }
+  })().finally(() => {
+    if (pdfCapabilitiesPromise === task) pdfCapabilitiesPromise = null
+  })
+  pdfCapabilitiesPromise = task
+  return task
 }
+let lastFocusSyncAt = 0
 function onIntegrationsChanged(): void {
-  void loadPdfCapabilities()
+  pdfCapabilitiesLoaded = false
+  capabilitiesLoadedKey = ''
+  void loadPdfCapabilities(true)
+  void loadCapabilities(true)
+  if (!toolsSaving.value) void loadThreadTools()
+}
+function onWindowFocus(): void {
+  const now = Date.now()
+  if (now - lastFocusSyncAt < 30_000) return
+  lastFocusSyncAt = now
   if (!toolsSaving.value) void loadThreadTools()
 }
 const textareaRef = ref<HTMLTextAreaElement | null>(null)
+useWatchAlongInput(textareaRef, () => ({
+  agentId: agentStore.activeAgentId,
+  threadId: threadStore.threadId ?? '',
+  channel: props.channel,
+}))
 /** @ 内联 chip 的叠加渲染层（group 模式与 textarea 同尺寸叠放）。 */
 const overlayRef = ref<HTMLElement | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
@@ -184,57 +237,13 @@ const toolsLoading = ref(false)
 const toolsSaving = ref(false)
 const modeSaving = ref(false)
 const pendingInteractionMode = ref<InteractionMode | null>(null)
-const interactionModeOptions: Array<{
-  value: InteractionMode
-  label: string
-  icon: string
-  title: string
-}> = [
-  {
-    value: 'minimal',
-    get label() {
-      return __t('ui.chat', '极简')
-    },
-    icon: 'leaf',
-    get title() {
-      return __t('ui.chat', '极简模式：仅保留日常工具')
-    },
-  },
-  {
-    value: 'chat',
-    get label() {
-      return __t('ui.chat', '聊天')
-    },
-    icon: 'chat',
-    get title() {
-      return __t('ui.chat', '聊天模式')
-    },
-  },
-  {
-    value: 'work',
-    get label() {
-      return __t('ui.chat', '工作')
-    },
-    icon: 'tool',
-    get title() {
-      return __t('ui.chat', '工作模式')
-    },
-  },
-]
-const modeIndicatorIndex = computed(() =>
-  interactionModeOptions.findIndex(
-    (option) => option.value === (pendingInteractionMode.value ?? threadStore.interactionMode),
-  ),
+const debugStatus = ref({ enabled: false, busy: false })
+const skillControls = ref<InstanceType<typeof ThreadSkillControls> | null>(null)
+const skillSettingsBusy = ref(false)
+const sessionPanel = ref<InstanceType<typeof SessionSettingsPanel> | null>(null)
+const inputScope = computed(
+  () => `${agentStore.activeAgentId}:${threadStore.threadId}:${props.channel}`,
 )
-const modeStatusLabel = computed(() => {
-  const option = interactionModeOptions.find(
-    (item) => item.value === (pendingInteractionMode.value ?? threadStore.interactionMode),
-  )
-  return __t('ui.chat', '{0}{1}模式', [
-    modeSaving.value ? __t('ui.chat', '正在切换为') : __t('ui.chat', '当前为'),
-    option?.label ?? __t('ui.chat', '聊天'),
-  ])
-})
 const disabledToolNames = ref<string[]>([])
 let toolsRequest = 0
 const executionMode = computed<ExecutionMode>({
@@ -243,120 +252,46 @@ const executionMode = computed<ExecutionMode>({
     threadStore.executionMode = value
   },
 })
-const executionModeIcons: Record<ExecutionMode, string> = {
-  manual: 'shield',
-  auto: 'flash',
-  auto_approve: 'check',
-  full: 'sparkle',
-}
 const toolQuery = ref('')
-const imageModeOpen = ref(false)
 const imageMode = ref<'auto' | 'native' | 'relay'>('auto')
 const relayAvailable = ref(false)
-/** 识图方式弹层的触发按钮引用，用于 fixed 定位计算真实坐标（避免被 .deck-tools 的 overflow 裁剪）。 */
-const imageModeToggleRef = ref<HTMLElement | null>(null)
-/** 识图方式弹层的 fixed 定位样式（相对视口计算）。 */
-const imageModePopoverStyle = ref({ left: '0px', bottom: '0px' })
-const audioInputOpen = ref(false)
-const audioInputToggleRef = ref<HTMLElement | null>(null)
-const audioInputPopoverStyle = ref({ left: '0px', bottom: '0px' })
-
-/** 弹层挂到 body，按真实按钮定位并保留视口边距，窄工作区也不会被裁剪。 */
-function inputPopoverStyle(element: HTMLElement | null) {
-  if (!element) return { left: '8px', bottom: '8px' }
-  const rect = element.getBoundingClientRect()
-  return {
-    left: `${Math.max(8, Math.min(rect.left, window.innerWidth - 258))}px`,
-    bottom: `${Math.max(8, window.innerHeight - rect.top + 6)}px`,
-    maxHeight: `${Math.max(48, rect.top - 14)}px`,
-  }
-}
 
 function closeInputPopovers() {
-  imageModeOpen.value = false
-  audioInputOpen.value = false
+  sessionPanel.value?.close()
+  skillControls.value?.close()
+  onFoldoutOpened()
 }
 
-function onInputPopoverScroll(event: Event) {
-  if (
-    event.target instanceof Element &&
-    event.target.closest('.image-mode-popover, .audio-input-popover')
-  )
-    return
-  closeInputPopovers()
+function onFoldoutOpened(): void {
+  commandOpen.value = false
+  toolOpen.value = false
+  flowOpen.value = false
 }
 
-async function toggleAudioInputPopover() {
-  const opening = !audioInputOpen.value
-  closeInputPopovers()
-  audioInputOpen.value = opening
-  if (opening) {
-    await nextTick()
-    audioInputPopoverStyle.value = inputPopoverStyle(audioInputToggleRef.value)
-  }
-}
-
-async function selectAudioInput(mode: 'asr' | 'native') {
-  audioInputOpen.value = false
-  if (mode === 'asr') await startAsr()
-  else nativeAudioNotice()
-}
-
-function onInputPopoverKeydown(event: KeyboardEvent) {
-  if (event.key !== 'Escape' || (!imageModeOpen.value && !audioInputOpen.value)) return
-  const trigger = audioInputOpen.value ? audioInputToggleRef.value : imageModeToggleRef.value
-  closeInputPopovers()
-  trigger?.focus()
-}
-
-/** 识图方式按钮文案：跟随当前选择实时切换。 */
-const imageModeLabel = computed(() => {
-  if (imageMode.value === 'native') return __t('ui.chat', '原生多模态')
-  if (imageMode.value === 'relay') return __t('ui.chat', '多模态转述')
-  return __t('ui.chat', '自动识图')
-})
-
-/** 切换识图方式弹层：打开时按触发按钮的真实位置计算 fixed 坐标。 */
-function toggleImageModePopover() {
-  audioInputOpen.value = false
-  imageModeOpen.value = !imageModeOpen.value
-  if (imageModeOpen.value) {
-    nextTick(() => {
-      imageModePopoverStyle.value = inputPopoverStyle(imageModeToggleRef.value)
-    })
-  }
-}
-
-/** 选择某个识图方式后：更新模式并收起弹层。 */
-function selectImageMode(mode: 'auto' | 'native' | 'relay') {
-  imageMode.value = mode
-  imageModeOpen.value = false
-}
-
-/** 点击弹层与触发按钮以外的区域时收起弹层。 */
-function onDocumentClick(event: MouseEvent) {
-  const target = event.target
-  if (!(target instanceof Node)) return
-  const element = target instanceof Element ? target : target.parentElement
-  if (!imageModeToggleRef.value?.contains(target) && !element?.closest('.image-mode-popover'))
-    imageModeOpen.value = false
-  if (!audioInputToggleRef.value?.contains(target) && !element?.closest('.audio-input-popover'))
-    audioInputOpen.value = false
+/** 会话设置面板的“恢复默认”：模式、执行权限与识图/语音回到初始值。 */
+async function resetSessionSettings(): Promise<void> {
+  imageMode.value = 'auto'
+  recordingMode.value = 'native'
+  // 两项保存共用工具配置锁，需依次执行；降低权限不需要确认。
+  if (executionMode.value !== 'manual') await changeExecutionMode('manual')
+  if (threadStore.interactionMode !== 'chat') await switchInteractionMode('chat')
 }
 
 const commandQuery = ref('')
 const enableVision = ref(false)
 const enableAudioInput = ref(false)
+const nativeAudioAvailable = ref(false)
 const modelSettingsBusy = ref(false)
 let capabilitiesRequest = 0
 
 function onThreadModelChanged(settings: ThreadModelSettings): void {
   if (settings.threadId !== threadStore.threadId) return
+  cacheThreadUsableModel(settings.threadId, Boolean(settings.effective.modelId))
   enableVision.value = settings.effective.enableVision
   enableAudioInput.value = settings.effective.enableAudioInput
+  nativeAudioAvailable.value = settings.effective.nativeAudioAvailable === true
   tokenBudget.value = null
   scheduleTokenBudgetRefresh()
-  void loadCapabilities()
 }
 const asrAvailable = ref(false)
 
@@ -368,15 +303,46 @@ watch(
     if (imageMode.value === 'relay' && !relayAvailable.value) imageMode.value = 'auto'
   },
 )
-const isRecording = ref(false)
-const isTranscribing = ref(false)
-const recordingSeconds = ref(0)
-let recorder: MediaRecorder | null = null
-let mediaStream: MediaStream | null = null
-let recordingTimer: ReturnType<typeof setInterval> | null = null
-let audioChunks: Blob[] = []
+const recordingMode = ref<'asr' | 'native'>('native')
+const preferredRecordingMode = computed(() =>
+  asrAvailable.value && (recordingMode.value === 'asr' || !nativeAudioAvailable.value)
+    ? 'asr'
+    : 'native',
+)
+const capture = useAudioCapture(handleVoiceClip, undefined, {
+  maxDurationMs: MAX_AUDIO_RECORDING_MS,
+  discardSilence: false,
+  releaseAfterCapture: true,
+})
+const {
+  isRecording,
+  recognizing: isTranscribing,
+  preparing: preparingRecording,
+  audioLevel,
+  error: recordingError,
+} = capture
+let recordTarget: {
+  agentId: string
+  threadId: string
+  version: number
+  mode: 'asr' | 'native'
+} | null = null
+const voiceBusy = computed(
+  () => isRecording.value || isTranscribing.value || preparingRecording.value,
+)
+const recordingSeconds = computed(() => Math.floor(capture.elapsedMs.value / 1000))
+const recordState = computed(() =>
+  recordingError.value
+    ? 'error'
+    : preparingRecording.value
+      ? 'preparing'
+      : isRecording.value
+        ? 'recording'
+        : isTranscribing.value
+          ? 'processing'
+          : 'idle',
+)
 
-const activeAgent = computed(() => agentStore.currentAgent)
 const isGroupChannel = computed(() => props.channel === 'group')
 const channelLabel = computed(
   () =>
@@ -412,8 +378,7 @@ const availableToolCount = computed(
 )
 const modeSwitchDisabled = computed(
   () =>
-    toolsLoading.value ||
-    toolsSaving.value ||
+    (toolsLoading.value && !threadTools.value.length) ||
     props.isSending ||
     threadStore.isGenerating ||
     threadStore.isLoadingHistory ||
@@ -451,7 +416,44 @@ const tokenBudgetRatio = computed(() => {
   if (!budget?.maxInputTokens) return 0
   return Math.min(1, Math.max(0, budget.usedTokens / budget.maxInputTokens))
 })
-const tokenBudgetDegrees = computed(() => `${tokenBudgetRatio.value * 360}deg`)
+const hasTokenBudget = computed(() => Boolean(displayedTokenBudget.value?.maxInputTokens))
+const tokenBudgetPercent = computed(() => Math.round(tokenBudgetRatio.value * 100))
+const tokenBudgetPercentText = computed(() =>
+  hasTokenBudget.value ? `${tokenBudgetPercent.value}%` : '--%',
+)
+const tokenBudgetSweepDeg = computed(() => {
+  if (!hasTokenBudget.value || tokenBudgetRatio.value <= 0) return '0deg'
+  const deg = Math.min(360, Math.max(18, Math.round(tokenBudgetRatio.value * 360)))
+  return `${deg}deg`
+})
+const tokenBudgetTone = computed<'idle' | 'normal' | 'warn' | 'danger'>(() => {
+  if (!hasTokenBudget.value) return 'idle'
+  if (tokenBudgetPercent.value >= 90) return 'danger'
+  if (tokenBudgetPercent.value >= 75) return 'warn'
+  return 'normal'
+})
+const tokenBudgetUsedText = computed(() => {
+  const budget = displayedTokenBudget.value
+  return budget?.maxInputTokens ? formatTokenCount(budget.usedTokens) : '—'
+})
+const tokenBudgetMaxText = computed(() => {
+  const budget = displayedTokenBudget.value
+  return budget?.maxInputTokens ? formatTokenCount(budget.maxInputTokens) : '—'
+})
+const tokenBudgetStatusNote = computed(() => {
+  const budget = currentLiveContextBudget.value
+  if (budget) {
+    return __t('ui.chat', '第 {0} 轮输入{1}', [
+      budget.turn,
+      budget.estimated ? __t('ui.chat', '（估算）') : '',
+    ])
+  }
+  if (budgetIsRunning.value) return __t('ui.chat', '等待输入统计')
+  const note = tokenBudget.value?.memoryRetrievalDeferred
+    ? __t('ui.chat', '（不含待检索记忆）')
+    : ''
+  return __t('ui.chat', '预计输入{0}', [note])
+})
 const tokenBudgetLabel = computed(() => {
   const budget = displayedTokenBudget.value
   if (!budget?.maxInputTokens) return '— / — Token'
@@ -462,7 +464,7 @@ const visibleThreadTools = computed(() => {
   const query = toolQuery.value.trim().toLowerCase()
   return sortedThreadTools.value.filter(
     (tool) =>
-      !query || `${tool.name} ${tool.label} ${tool.description}`.toLowerCase().includes(query),
+      !query || `${tool.name} ${toolListLabel(tool)} ${toolListDescription(tool)}`.toLowerCase().includes(query),
   )
 })
 const filteredCommands = computed(() => {
@@ -552,28 +554,36 @@ async function loadThreadTools(): Promise<void> {
 }
 
 async function switchInteractionMode(mode: InteractionMode): Promise<void> {
+  if (skillSettingsBusy.value) return
   if (modeSwitchDisabled.value || threadStore.interactionMode === mode) return
+  const previousMode = threadStore.interactionMode
+  threadStore.interactionMode = mode
   toolsSaving.value = true
   modeSaving.value = true
   pendingInteractionMode.value = mode
   let request = 0
+  let targetThreadId = threadStore.threadId
   try {
-    const threadId = await ensureThread()
+    targetThreadId = await ensureThread()
     request = ++toolsRequest
-    const response = await threadsApi.updateInteractionMode(threadId, mode)
-    if (threadId !== threadStore.threadId) return
-    request = ++toolsRequest
+    const response = await threadsApi.updateInteractionMode(targetThreadId, mode)
+    if (request !== toolsRequest || targetThreadId !== threadStore.threadId) return
     if (response.data) applyThreadTools(response.data)
     scheduleTokenBudgetRefresh()
   } catch (error) {
+    if (request === toolsRequest && targetThreadId === threadStore.threadId) {
+      threadStore.interactionMode = previousMode
+    }
     notify.toast(error instanceof Error ? error.message : __t('ui.chat', '切换会话模式失败'), {
       type: 'error',
     })
   } finally {
-    modeSaving.value = false
-    pendingInteractionMode.value = null
-    toolsSaving.value = false
-    if (request === toolsRequest) toolsLoading.value = false
+    if (request === toolsRequest || request === 0) {
+      modeSaving.value = false
+      pendingInteractionMode.value = null
+      toolsSaving.value = false
+      toolsLoading.value = false
+    }
   }
 }
 
@@ -582,13 +592,12 @@ async function changeExecutionMode(nextMode: ExecutionMode): Promise<void> {
   const threadId = threadStore.threadId
   if (!threadId) return
   const previous = executionMode.value
-  ++toolsRequest
+  const request = ++toolsRequest
   executionMode.value = nextMode
   toolsSaving.value = true
   try {
     const response = await threadsApi.updateExecutionMode(threadId, nextMode)
-    if (threadId !== threadStore.threadId) return
-    ++toolsRequest
+    if (request !== toolsRequest || threadId !== threadStore.threadId) return
     toolsLoading.value = false
     executionMode.value = resolveExecutionMode(
       response.data?.executionMode,
@@ -601,19 +610,21 @@ async function changeExecutionMode(nextMode: ExecutionMode): Promise<void> {
       { type: 'success' },
     )
   } catch (error) {
-    if (threadId === threadStore.threadId) executionMode.value = previous
+    if (request === toolsRequest && threadId === threadStore.threadId) {
+      executionMode.value = previous
+    }
     notify.toast(error instanceof Error ? error.message : __t('ui.chat', '保存执行模式失败'), {
       type: 'error',
     })
   } finally {
-    toolsSaving.value = false
+    if (request === toolsRequest) toolsSaving.value = false
   }
 }
 
 async function toggleThreadTool(tool: ThreadToolSetting): Promise<void> {
   if (!tool.modeAllowed) return
   if (tool.locked) {
-    notify.toast(__t('ui.chat', '{0}属于系统协议，始终启用', [tool.label]), { type: 'info' })
+    notify.toast(__t('ui.chat', '{0}属于系统协议，始终启用', [toolListLabel(tool)]), { type: 'info' })
     return
   }
   if (toolsSaving.value || props.isSending || !threadStore.threadId) return
@@ -634,7 +645,7 @@ async function toggleThreadTool(tool: ThreadToolSetting): Promise<void> {
     scheduleTokenBudgetRefresh()
     notify.toast(
       __t('ui.chat', '{0}已{1}，仅影响本会话', [
-        tool.label,
+        toolListLabel(tool),
         tool.enabled ? __t('ui.chat', '启用') : __t('ui.chat', '禁用'),
       ]),
       {
@@ -792,36 +803,65 @@ const commands = computed(() => [
   })),
 ])
 
-async function loadCapabilities(): Promise<void> {
+let capabilitiesLoadedKey = ''
+let capabilitiesPromise: Promise<void> | null = null
+
+async function loadCapabilities(force = false): Promise<void> {
   // 据点群聊当前仅支持文本，不读取 desktop 模型和语音能力。
   if (isGroupChannel.value) return
   const threadId = threadStore.threadId
-  const request = ++capabilitiesRequest
-  try {
-    const [modelRes, voiceRes, relayRes] = await Promise.all([
-      threadId ? threadsApi.getModelSettings(threadId) : Promise.resolve(null),
-      voiceApi.getStatus(),
-      configApi.batch(['multimodalRelay.enabled', 'multimodalRelay.modelConfigId']),
-    ])
-    if (request !== capabilitiesRequest || threadId !== threadStore.threadId) return
-    const relayConfig = relayRes.data ?? {}
-    relayAvailable.value =
-      relayConfig['multimodalRelay.enabled'] === 'true' &&
-      Boolean(relayConfig['multimodalRelay.modelConfigId'])
-    asrAvailable.value = voiceRes.data?.asr?.available === true
-    enableVision.value = modelRes?.data?.effective.enableVision === true
-    enableAudioInput.value = modelRes?.data?.effective.enableAudioInput === true
-  } catch (error) {
-    logger.error('InputBar', __t('logs.frontend.chat', '读取输入能力状态失败'), error)
+  const scopeKey = `${agentStore.activeAgentId}:${threadId}`
+  if (!force && capabilitiesLoadedKey === scopeKey) return
+  if (!force && capabilitiesPromise && capabilitiesLoadedKey === `pending:${scopeKey}`) {
+    return capabilitiesPromise
   }
+  const request = ++capabilitiesRequest
+  capabilitiesLoadedKey = `pending:${scopeKey}`
+  const task = (async () => {
+    try {
+      const [modelResult, voiceResult, relayResult] = await Promise.allSettled([
+        threadId ? threadsApi.getModelSettings(threadId) : Promise.resolve(null),
+        voiceApi.getStatus(),
+        configApi.batch(['multimodalRelay.enabled', 'multimodalRelay.modelConfigId']),
+      ])
+      if (request !== capabilitiesRequest || threadId !== threadStore.threadId) return
+      const modelRes = modelResult.status === 'fulfilled' ? modelResult.value : null
+      const voiceRes = voiceResult.status === 'fulfilled' ? voiceResult.value : null
+      const relayRes = relayResult.status === 'fulfilled' ? relayResult.value : null
+      const relayConfig = relayRes?.data ?? {}
+      if (threadId && modelRes?.data) {
+        cacheThreadUsableModel(threadId, Boolean(modelRes.data.effective.modelId))
+      }
+      relayAvailable.value =
+        relayConfig['multimodalRelay.enabled'] === 'true' &&
+        Boolean(relayConfig['multimodalRelay.modelConfigId'])
+      asrAvailable.value = voiceRes?.data?.asr?.available === true
+      enableVision.value = modelRes?.data?.effective.enableVision === true
+      enableAudioInput.value = modelRes?.data?.effective.enableAudioInput === true
+      nativeAudioAvailable.value = modelRes?.data?.effective.nativeAudioAvailable === true
+      capabilitiesLoadedKey = scopeKey
+    } catch (error) {
+      if (request === capabilitiesRequest) capabilitiesLoadedKey = ''
+      logger.error('InputBar', __t('logs.frontend.chat', '读取输入能力状态失败'), error)
+    }
+  })().finally(() => {
+    if (capabilitiesPromise === task) capabilitiesPromise = null
+  })
+  capabilitiesPromise = task
+  return task
 }
 
-watch([() => agentStore.activeAgentId, () => threadStore.threadId], loadCapabilities, {
-  immediate: true,
-})
+watch(
+  [() => agentStore.activeAgentId, () => threadStore.threadId],
+  () => {
+    void loadCapabilities()
+  },
+  { immediate: true },
+)
 
 function onModelCapabilitiesChanged(): void {
-  void loadCapabilities()
+  capabilitiesLoadedKey = ''
+  void loadCapabilities(true)
 }
 
 watch(
@@ -936,109 +976,47 @@ function onKeydown(event: KeyboardEvent) {
     (!isMobile.value || event.ctrlKey || event.metaKey)
   ) {
     event.preventDefault()
-    send()
+    send(event.altKey && canSupplement.value)
   } else if (event.key === 'Escape') {
     commandOpen.value = false
     toolOpen.value = false
   }
 }
 
+let creatingThreadPromise: Promise<string> | null = null
 async function ensureThread(): Promise<string> {
-  if (!threadStore.threadId) await threadStore.createNewThread(agentStore.activeAgentId, 'desktop')
+  if (threadStore.threadId) return threadStore.threadId
+  if (!creatingThreadPromise) {
+    const task = threadStore
+      .createNewThread(agentStore.activeAgentId, 'desktop')
+      .finally(() => {
+        if (creatingThreadPromise === task) creatingThreadPromise = null
+      })
+    creatingThreadPromise = task
+  }
+  await creatingThreadPromise
   return threadStore.threadId
 }
 
-function validateFile(file: File): 'image' | 'text' | 'pdf' | 'file' | null {
-  if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
-    if (!pdfAvailable.value) {
-      notify.toast(__t('ui.chat', '请先在工具与扩展 → 拓展功能 → PDF 解析中启用解析来源'), {
-        type: 'warning',
-      })
-      return null
-    }
-    if (file.size > maxPdfBytes.value) {
-      notify.toast(
-        __t('ui.chat', '当前 PDF 来源最多支持 {0}MB', [maxPdfBytes.value / 1024 / 1024]),
-        {
-          type: 'warning',
-        },
-      )
-      return null
-    }
-    return 'pdf'
+function validateFile(file: File): 'image' | 'text' | 'pdf' | 'audio' | 'file' | null {
+  if (file.size > MAX_ATTACHMENT_UPLOAD_BYTES) {
+    notify.toast(__t('ui.attachments', '附件不能超过 100MB'), { type: 'warning' })
+    return null
   }
-  if (isOfficeDocumentName(file.name)) {
-    if (file.size > DOCUMENT_MAX_INPUT_BYTES) {
-      notify.toast(__t('ui.chat', '文档不能超过 20MB'), { type: 'warning' })
-      return null
-    }
-    return 'file'
-  }
-  const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
-  const textTypes = new Set([
-    'text/plain',
-    'text/markdown',
-    'text/csv',
-    'text/xml',
-    'application/json',
-    'application/xml',
-    'application/yaml',
-    'application/x-yaml',
-    'text/yaml',
-    'text/x-python',
-    'text/javascript',
-    'application/javascript',
-    'text/typescript',
-    'text/css',
-    'text/x-c',
-    'text/x-c++',
-    'text/x-java-source',
-    'application/sql',
-  ])
-  if (imageTypes.has(file.type)) {
-    if (file.size > 20 * 1024 * 1024) {
-      notify.toast(__t('ui.chat', '图片不能超过 20MB'), { type: 'warning' })
-      return null
-    }
-    return 'image'
-  }
-  if (textTypes.has(file.type)) {
-    if (file.size > 2 * 1024 * 1024) {
-      notify.toast(__t('ui.chat', '文本附件不能超过 2MB'), { type: 'warning' })
-      return null
-    }
-    return 'text'
-  }
-  notify.toast(__t('ui.chat', '请选择图片、文本、PDF 或 Office 文档'), {
-    type: 'warning',
-  })
-  return null
+  return classifyAttachmentUpload(file.name, file.type, file.size)
 }
 
-async function uploadFile(file: File) {
-  if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) await loadPdfCapabilities()
+/** 0ms 同步构建待发送缩略图占位，消除粘贴/拖入文件后的无反馈空白期。 */
+function stagePendingAttachment(file: File): PendingAttachment | null {
+  if (props.disabled || isGroupChannel.value) return null
   const kind = validateFile(file)
-  if (!kind) return
-  // 模型配置可能由设置页或其他窗口刚刚更新；上传前复核权威能力，避免使用陈旧快照。
-  if (kind === 'image') await loadCapabilities()
-  if (kind === 'image' && !enableVision.value && !relayAvailable.value) {
-    notify.toast(__t('ui.chat', '主模型不支持视觉，且尚未配置多模态转述模型'), { type: 'warning' })
-    return
-  }
-  if (kind === 'image' && imageMode.value === 'native' && !enableVision.value) {
-    notify.toast(__t('ui.chat', '当前主模型不支持原生识图，请改用多模态转述'), { type: 'warning' })
-    return
-  }
-  if (kind === 'image' && imageMode.value === 'relay' && !relayAvailable.value) {
-    notify.toast(__t('ui.chat', '多模态转述模型尚未配置'), { type: 'warning' })
-    return
-  }
+  if (!kind) return null
   if (pendingAttachments.value.length >= 5) {
     notify.toast(__t('ui.chat', '每轮最多添加 5 个附件'), { type: 'warning' })
-    return
+    return null
   }
   const localKey = `${Date.now()}-${Math.random()}`
-  const previewUrl = kind === 'image' ? URL.createObjectURL(file) : undefined
+  const previewUrl = kind === 'image' || kind === 'audio' ? URL.createObjectURL(file) : undefined
   const pending: PendingAttachment = {
     id: '',
     threadId: '',
@@ -1052,13 +1030,57 @@ async function uploadFile(file: File) {
     uploadState: 'uploading',
     localKey,
     previewUrl,
+    sourceFile: file,
   }
-  pendingAttachments.value.push(pending)
+  pendingAttachments.value = [...pendingAttachments.value, pending]
+  return pending
+}
+
+async function uploadStagedAttachment(
+  pending: PendingAttachment,
+  file: File,
+  version: number,
+  agentId: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const { localKey, kind } = pending
+  const validDraft = () =>
+    !signal?.aborted &&
+    version === attachmentDraftVersion &&
+    agentId === agentStore.activeAgentId &&
+    !props.disabled &&
+    pendingAttachments.value.some((item) => item.localKey === localKey)
   try {
+    if (kind === 'pdf' || file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
+      await loadPdfCapabilities()
+    } else if (kind === 'image') {
+      await loadCapabilities()
+    }
+    if (!validDraft()) {
+      if (signal?.aborted || version !== attachmentDraftVersion || agentId !== agentStore.activeAgentId) {
+        detachAttachment(pending)
+      }
+      return
+    }
+    const referenceOnly =
+      kind === 'file' ||
+      (kind === 'pdf' && (!pdfAvailable.value || file.size > maxPdfBytes.value)) ||
+      (kind === 'image' &&
+        ((!enableVision.value && !relayAvailable.value) ||
+          (imageMode.value === 'native' && !enableVision.value) ||
+          (imageMode.value === 'relay' && !relayAvailable.value)))
     const threadId = await ensureThread()
-    const response = await attachmentsApi.upload(file, threadId)
+    if (!validDraft() || threadStore.threadId !== threadId) {
+      detachAttachment(pending)
+      return
+    }
+    const response = await attachmentsApi.upload(file, threadId, {
+      referenceOnly,
+      ...(signal ? { signal } : {}),
+    })
     if (!response.data) throw new Error('服务端未返回附件信息')
-    if (!pendingAttachments.value.some((item) => item.localKey === localKey)) {
+    if (!validDraft() || threadStore.threadId !== threadId) {
+      detachAttachment(pending)
       await cleanupPendingAttachment(response.data)
       return
     }
@@ -1070,8 +1092,21 @@ async function uploadFile(file: File) {
     }
     pendingAttachments.value = [...pendingAttachments.value]
   } catch (error) {
+    if (signal?.aborted) {
+      detachAttachment(pending)
+      return
+    }
     failPendingAttachment(pending, error)
   }
+}
+
+async function uploadFile(file: File, signal?: AbortSignal) {
+  if (signal?.aborted) return
+  const version = attachmentDraftVersion
+  const agentId = agentStore.activeAgentId
+  const pending = stagePendingAttachment(file)
+  if (!pending) return
+  await uploadStagedAttachment(pending, file, version, agentId, signal)
 }
 
 function failPendingAttachment(item: PendingAttachment, cause: unknown): void {
@@ -1084,9 +1119,47 @@ function failPendingAttachment(item: PendingAttachment, cause: unknown): void {
 
 async function handleFiles(event: Event) {
   const input = event.target as HTMLInputElement
-  for (const file of Array.from(input.files ?? [])) await uploadFile(file)
+  await uploadFiles(Array.from(input.files ?? []))
   input.value = ''
 }
+
+const UPLOAD_CONCURRENCY = 3
+async function uploadFiles(files: File[]): Promise<void> {
+  if (props.disabled || isGroupChannel.value || !files.length) return
+  const version = attachmentDraftVersion
+  const agentId = agentStore.activeAgentId
+  // 先在首帧同步推入所有缩略图占位，再按有界并发上传到服务端
+  const staged: Array<{ pending: PendingAttachment; file: File }> = []
+  for (const file of files) {
+    const pending = stagePendingAttachment(file)
+    if (!pending) {
+      if (pendingAttachments.value.length >= 5) break
+      continue
+    }
+    staged.push({ pending, file })
+  }
+  if (!staged.length) return
+  let cursor = 0
+  const workers = Array.from(
+    { length: Math.min(UPLOAD_CONCURRENCY, staged.length) },
+    async () => {
+      while (cursor < staged.length) {
+        const entry = staged[cursor++]
+        if (!entry) break
+        await uploadStagedAttachment(entry.pending, entry.file, version, agentId)
+      }
+    },
+  )
+  await Promise.all(workers)
+}
+const fileDrop = useFileDrop({
+  enabled: () => !props.disabled && !isGroupChannel.value,
+  files: uploadFiles,
+  unavailable: () =>
+    notify.toast(__t('ui.attachments', '当前会话暂不支持上传附件'), { type: 'warning' }),
+  directory: () =>
+    notify.toast(__t('ui.attachments', '请拖入文件，文件夹请先压缩'), { type: 'warning' }),
+})
 
 async function onPaste(event: ClipboardEvent) {
   // group 通道目前只接收文本，禁止粘贴文件时隐式创建 desktop Thread。
@@ -1094,7 +1167,7 @@ async function onPaste(event: ClipboardEvent) {
   const files = Array.from(event.clipboardData?.files ?? [])
   if (!files.length) return
   event.preventDefault()
-  for (const file of files) await uploadFile(file)
+  await uploadFiles(files)
 }
 
 function releaseAttachmentPreview(item: PendingAttachment): void {
@@ -1363,10 +1436,11 @@ const mentionOverlayHtml = computed(() => {
   )
 })
 
-function send() {
+function send(nextTurn = false) {
   if (
-    modelSettingsBusy.value ||
-    modeSaving.value ||
+    voiceBusy.value ||
+    startingVoice.value ||
+    skillSettingsBusy.value ||
     submitting.value ||
     props.submissionBusy ||
     (props.isSending && !props.queueEnabled) ||
@@ -1375,6 +1449,18 @@ function send() {
     return
   const text = inputText.value.trim()
   if ((!text && !successfulAttachments.value.length) || hasUploading.value) return
+  const audioBytes = successfulAttachments.value
+    .filter(
+      (item) =>
+        item.kind === 'audio' &&
+        item.sizeBytes <= MAX_NATIVE_AUDIO_BYTES &&
+        item.contextMode !== 'reference',
+    )
+    .reduce((sum, item) => sum + item.sizeBytes, 0)
+  if (nativeAudioAvailable.value && audioBytes > MAX_NATIVE_AUDIO_BYTES) {
+    notify.toast(__t('ui.audio-input', '单轮原生音频不能超过 12MB'), { type: 'warning' })
+    return
+  }
   const mentions = isGroupChannel.value ? resolveMentions(inputText.value) : []
   const ids = successfulAttachments.value.map((item) => item.id)
   const sentAttachments = [...successfulAttachments.value]
@@ -1403,6 +1489,7 @@ function send() {
         uploadState: _uploadState,
         localKey: _localKey,
         previewUrl: _previewUrl,
+        sourceFile: _sourceFile,
         error: _error,
         ...item
       }) => item,
@@ -1434,6 +1521,7 @@ function send() {
       })
       nextTick(autoResize)
     },
+    nextTurn,
   )
 }
 
@@ -1450,83 +1538,111 @@ async function executeCommand(id: string) {
   }
 }
 
-async function startAsr() {
-  if (!asrAvailable.value) {
-    notify.toast(__t('ui.chat', 'ASR 当前不可用，请先在语音配置中启用并配置服务'), {
-      type: 'warning',
-    })
-    return
-  }
-  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
-    notify.toast(
-      __t('ui.chat', '手机麦克风需要通过 HTTPS 访问 infOS；当前可继续使用文字与文件输入'),
-      {
-        type: 'warning',
-      },
-    )
-    return
-  }
-  try {
-    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true })
-    recorder = new MediaRecorder(mediaStream)
-    audioChunks = []
-    recorder.ondataavailable = (event) => {
-      if (event.data.size) audioChunks.push(event.data)
-    }
-    recorder.start()
-    isRecording.value = true
-    recordingSeconds.value = 0
-    recordingTimer = setInterval(() => recordingSeconds.value++, 1000)
-  } catch (error) {
-    notify.toast(__t('ui.chat', '无法使用麦克风：{0}', [(error as Error).message]), {
-      type: 'error',
-    })
-    cleanupRecorder()
-  }
-}
+const startingVoice = ref(false)
+let recordingRequest = 0
 
-function stopAsr(cancel = false) {
-  if (!recorder || recorder.state === 'inactive') return
-  const current = recorder
-  current.onstop = async () => {
-    const blob = new Blob(audioChunks, { type: current.mimeType || 'audio/webm' })
-    cleanupRecorder()
-    if (cancel) return
-    isTranscribing.value = true
-    try {
-      const result = await voiceApi.recognize(await blob.arrayBuffer(), blob.type)
-      const transcript = result.text?.trim()
-      if (transcript)
-        inputText.value = [inputText.value.trim(), transcript].filter(Boolean).join('\n')
-      else notify.toast(__t('ui.chat', '未识别到有效语音内容'), { type: 'warning' })
-      await nextTick(autoResize)
-    } catch (error) {
-      notify.toast(__t('ui.chat', '语音转写失败：{0}', [(error as Error).message]), {
-        type: 'error',
-      })
-    } finally {
-      isTranscribing.value = false
-    }
-  }
-  current.stop()
-}
-
-function cleanupRecorder() {
-  if (recordingTimer) clearInterval(recordingTimer)
-  recordingTimer = null
-  mediaStream?.getTracks().forEach((track) => track.stop())
-  mediaStream = null
-  recorder = null
-  isRecording.value = false
-}
-
-function nativeAudioNotice() {
-  notify.toast(
-    enableAudioInput.value
-      ? __t('ui.chat', '原生音频输入暂未接入，当前为预留入口，暂不能发送音频')
-      : __t('ui.chat', '原生音频输入暂未接入，且当前主模型未声明音频输入能力'),
-    { type: 'warning' },
+function currentRecordingTarget(target: NonNullable<typeof recordTarget>): boolean {
+  return (
+    target.agentId === agentStore.activeAgentId &&
+    target.threadId === threadStore.threadId &&
+    target.version === attachmentDraftVersion &&
+    !props.disabled &&
+    !isGroupChannel.value
   )
+}
+
+async function startRecording(mode: 'asr' | 'native' | 'auto'): Promise<void> {
+  if (voiceBusy.value || startingVoice.value || props.disabled || isGroupChannel.value) return
+  const request = ++recordingRequest
+  const agentId = agentStore.activeAgentId
+  startingVoice.value = true
+  recordingError.value = ''
+  try {
+    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia)
+      throw new Error(__t('ui.audio-input', '麦克风需要 HTTPS 或本地客户端环境'))
+    const threadId = await ensureThread()
+    await loadCapabilities()
+    if (
+      request !== recordingRequest ||
+      agentId !== agentStore.activeAgentId ||
+      threadId !== threadStore.threadId
+    )
+      return
+    const resolvedMode = mode === 'auto' ? preferredRecordingMode.value : mode
+    if (resolvedMode === 'native' && !nativeAudioAvailable.value)
+      throw new Error(__t('ui.audio-input', '请使用 Gemini 协议并手动开启模型卡片的原生音频输入'))
+    if (resolvedMode === 'asr' && !asrAvailable.value)
+      throw new Error(__t('ui.audio-input', '语音转文字服务尚未启用'))
+    recordTarget = { agentId, threadId, version: attachmentDraftVersion, mode: resolvedMode }
+    recordingMode.value = resolvedMode
+    await capture.setMode('ptt')
+    if (request === recordingRequest && recordTarget && currentRecordingTarget(recordTarget))
+      capture.pttDown()
+  } catch (cause) {
+    if (request === recordingRequest)
+      recordingError.value =
+        cause instanceof Error ? cause.message : __t('ui.audio-input', '无法开启麦克风')
+  } finally {
+    if (request === recordingRequest) startingVoice.value = false
+  }
+}
+
+async function handleVoiceClip(clip: VoiceClip, signal: AbortSignal): Promise<void> {
+  const target = recordTarget
+  if (!target || signal.aborted || !currentRecordingTarget(target)) return
+  if (target.mode === 'native') {
+    const audio = await recordingWave(clip.audio, signal)
+    if (signal.aborted || !currentRecordingTarget(target)) return
+    const file = new File(
+      [audio],
+      __t('ui.audio-input', '录音 {0}.wav', [new Date().toISOString().replace(/[:.]/g, '-')]),
+      { type: 'audio/wav' },
+    )
+    await uploadFile(file, signal)
+  } else {
+    const result = await voiceApi.recognize(clip.audio, clip.mimeType, signal)
+    if (signal.aborted || !currentRecordingTarget(target)) return
+    const text = result.text?.trim()
+    if (!text) throw new Error(__t('ui.audio-input', '未识别到有效语音内容'))
+    inputText.value = [inputText.value.trim(), text].filter(Boolean).join('\n')
+    await nextTick(autoResize)
+  }
+  if (recordTarget === target) recordTarget = null
+}
+
+function cancelRecording(): void {
+  recordingRequest++
+  recordTarget = null
+  startingVoice.value = false
+  void capture.setMode('off')
+}
+
+watch(inputScope, () => {
+  if (recordTarget && !currentRecordingTarget(recordTarget)) cancelRecording()
+})
+watch(
+  () => props.disabled || isGroupChannel.value,
+  (disabled) => {
+    if (disabled) cancelRecording()
+  },
+)
+
+function audioAttachmentLabel(item: PendingAttachment): string {
+  if (item.sizeBytes > MAX_NATIVE_AUDIO_BYTES)
+    return __t('ui.audio-input', '超过 12MB，仅保存原件引用')
+  if (item.contextMode === 'reference') return __t('ui.audio-input', '仅保存原件引用')
+  if (!enableAudioInput.value) return __t('ui.audio-input', '原生音频输入未开启，本轮仅发送引用')
+  if (!nativeAudioAvailable.value)
+    return __t('ui.audio-input', '当前连接不是 Gemini 协议，本轮仅发送引用')
+  return __t('ui.audio-input', 'Gemini 将直接听取原音')
+}
+
+async function retryUpload(item: PendingAttachment): Promise<void> {
+  const file = item.sourceFile
+  if (!file) return
+  detachAttachment(item)
+  await cleanupPendingAttachment(item)
+  await uploadFile(file)
 }
 
 function formatSize(bytes: number) {
@@ -1538,26 +1654,19 @@ function formatSize(bytes: number) {
 onMounted(() => {
   void loadPdfCapabilities()
   window.addEventListener('infos:integrations-changed', onIntegrationsChanged)
-  window.addEventListener('focus', onIntegrationsChanged)
-  // 识图与语音菜单共享关闭规则，卸载时释放全部监听。
-  document.addEventListener('click', onDocumentClick)
-  document.addEventListener('keydown', onInputPopoverKeydown)
-  document.addEventListener('scroll', onInputPopoverScroll, true)
-  window.addEventListener('resize', closeInputPopovers)
+  window.addEventListener('focus', onWindowFocus)
   window.addEventListener('infos:model-capabilities-changed', onModelCapabilitiesChanged)
+  window.addEventListener('infos:input-foldout-open', onFoldoutOpened)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('infos:integrations-changed', onIntegrationsChanged)
-  window.removeEventListener('focus', onIntegrationsChanged)
-  document.removeEventListener('click', onDocumentClick)
-  document.removeEventListener('keydown', onInputPopoverKeydown)
-  document.removeEventListener('scroll', onInputPopoverScroll, true)
-  window.removeEventListener('resize', closeInputPopovers)
+  window.removeEventListener('focus', onWindowFocus)
   window.removeEventListener('infos:model-capabilities-changed', onModelCapabilitiesChanged)
+  window.removeEventListener('infos:input-foldout-open', onFoldoutOpened)
   if (tokenBudgetTimer) clearTimeout(tokenBudgetTimer)
   tokenBudgetRequest++
-  cleanupRecorder()
+  cancelRecording()
   void clearPendingAttachments()
 })
 
@@ -1629,60 +1738,35 @@ defineExpose({
   focus: () => textareaRef.value?.focus(),
   clearPendingAttachments,
   restoreQueuedDraft,
+  uploadFiles,
 })
 </script>
 
 <template>
-  <div class="deck" :class="{ 'deck--sending': isSending, 'deck--compact': compact }">
-    <div class="deck-status">
-      <span class="deck-brand">CHAR OPS</span>
-      <template v-if="isGroupChannel">
-        <span class="deck-chip">
-          <PixelIcon name="home" size="xs" />
-          {{ contextLabel }}
-        </span>
-        <span class="deck-chip">GROUP</span>
-        <span class="deck-chip">
-          <PixelIcon name="user" size="xs" />
-          {{ participantLabel }}
-        </span>
-        <span class="deck-chip" :class="{ active: isSending }">
-          {{ isSending ? __t('ui.chat', '等待角色回复') : __t('ui.chat', '群聊就绪') }}
-        </span>
-      </template>
-      <template v-else>
-        <span class="deck-chip">
-          <PixelIcon name="user" size="xs" />
-          {{ activeAgent?.name ?? __t('ui.chat', '角色') }}
-        </span>
-        <span class="deck-chip">DESKTOP</span>
-        <span class="deck-chip" :class="{ off: !enableVision }">
-          {{ __t('ui.chat', '视觉') }} {{ enableVision ? 'ON' : 'OFF' }}
-        </span>
-        <span class="deck-chip" :class="{ off: !asrAvailable }">
-          ASR {{ asrAvailable ? 'READY' : 'OFF' }}
-        </span>
-        <span class="deck-chip" :class="{ active: isSending }">
-          {{ __t('ui.chat', '工具') }} {{ isSending ? 'BUSY' : 'STANDBY' }}
-        </span>
-        <button
-          class="deck-flow-chip"
-          :class="{ active: flowOpen }"
-          :title="__t('ui.chat', '查看当前会话心流')"
-          @click="toggleFlowPanel"
-        >
-          <PixelIcon name="thought" size="xs" />
-          {{ __t('ui.chat', '心流') }}
-        </button>
-      </template>
-      <span v-if="!isGroupChannel" class="token-capacitor" :title="tokenBudgetTitle">
-        <span
-          class="token-capacitor-ring"
-          :style="{ '--token-capacitor-angle': tokenBudgetDegrees }"
-        >
-          <span class="token-capacitor-core" />
-        </span>
-        <span class="token-capacitor-value">{{ tokenBudgetLabel }}</span>
+  <div
+    class="deck"
+    :class="{
+      'deck--sending': isSending,
+      'deck--compact': compact,
+      'deck--file-dragging': fileDrop.dragging.value,
+    }"
+    @keydown.esc="(voiceBusy || startingVoice || recordingError) && cancelRecording()"
+    @dragenter="fileDrop.enter"
+    @dragover="fileDrop.over"
+    @dragleave="fileDrop.leave"
+    @drop="fileDrop.drop"
+  >
+    <div v-if="isGroupChannel" class="deck-status">
+      <span class="deck-chip">
+        <PixelIcon name="home" size="xs" />
+        {{ contextLabel }}
+      </span>
+      <span class="deck-chip">
+        <PixelIcon name="user" size="xs" />
+        {{ participantLabel }}
+      </span>
+      <span class="deck-chip" :class="{ active: isSending }">
+        {{ isSending ? __t('ui.chat', '等待角色回复') : __t('ui.chat', '群聊就绪') }}
       </span>
     </div>
 
@@ -1691,9 +1775,12 @@ defineExpose({
         v-for="item in pendingAttachments"
         :key="item.localKey"
         class="attachment-card"
-        :class="{ 'attachment-card--image': item.previewUrl }"
+        :class="{
+          'attachment-card--image': item.kind === 'image' && item.previewUrl,
+          'attachment-card--audio': item.kind === 'audio',
+        }"
       >
-        <template v-if="item.previewUrl">
+        <template v-if="item.kind === 'image' && item.previewUrl">
           <img :src="item.previewUrl" :alt="__t('ui.chat', '待发送图片')" />
           <span
             class="attachment-image-state"
@@ -1710,6 +1797,22 @@ defineExpose({
             "
           />
         </template>
+        <div v-else-if="item.kind === 'audio'" class="attachment-audio">
+          <ResourceAudioPlayer
+            v-if="item.previewUrl || item.id"
+            :src="item.previewUrl || attachmentsApi.contentUrl(item.id)"
+            :name="item.originalName"
+            compact
+          />
+          <span class="attachment-audio__mode">
+            {{
+              item.uploadState === 'uploading'
+                ? __t('ui.audio-input', '正在上传音频…')
+                : audioAttachmentLabel(item)
+            }}
+          </span>
+          <span v-if="item.error" class="attachment-error">{{ item.error }}</span>
+        </div>
         <template v-else>
           <PixelIcon name="file" size="md" />
           <div class="attachment-info">
@@ -1731,8 +1834,23 @@ defineExpose({
               }}
             </span>
             <span v-if="item.error" class="attachment-error">{{ item.error }}</span>
+            <span
+              v-else-if="item.uploadState === 'success' && item.contextMode === 'reference'"
+              class="attachment-reference"
+            >
+              {{ __t('ui.attachments', '已保存原件，可按需读取') }}
+            </span>
           </div>
         </template>
+        <button
+          v-if="item.uploadState === 'failed' && item.sourceFile"
+          type="button"
+          :aria-label="__t('ui.audio-input', '重新上传')"
+          :title="__t('ui.audio-input', '重新上传')"
+          @click="retryUpload(item)"
+        >
+          <PixelIcon name="refresh" size="xs" />
+        </button>
         <button
           v-if="item.kind === 'pdf' && item.uploadState === 'failed' && item.id"
           :title="__t('ui.chat', '重试解析')"
@@ -1773,204 +1891,133 @@ defineExpose({
       />
 
       <!-- @ 候选弹窗（QQ 风格：@全体成员置顶 + 房间成员） -->
-      <div v-if="mentionOpen && isGroupChannel" class="deck-popover mention-popover">
-        <button
-          v-for="(candidate, index) in mentionFiltered"
-          :key="candidate.agentId"
-          :class="{ active: index === activeMentionIndex }"
-          @mousedown.prevent="selectMention(candidate)"
-        >
-          <span class="mention-avatar">
-            <img v-if="candidate.avatarUrl" :src="candidate.avatarUrl" :alt="candidate.name" />
-            <PixelIcon v-else :name="candidate.agentId === '@all' ? 'users' : 'user'" size="xs" />
-          </span>
-          <strong>{{ candidate.name }}</strong>
-          <small v-if="candidate.agentId === '@all'">{{ __t('ui.chat', '全体成员') }}</small>
-        </button>
-        <p v-if="!mentionFiltered.length" class="mention-empty">
-          {{ __t('ui.chat', '没有匹配的成员') }}
-        </p>
-      </div>
+      <Transition name="motion-pop">
+        <div v-if="mentionOpen && isGroupChannel" class="deck-popover mention-popover">
+          <button
+            v-for="(candidate, index) in mentionFiltered"
+            :key="candidate.agentId"
+            :class="{ active: index === activeMentionIndex }"
+            @mousedown.prevent="selectMention(candidate)"
+          >
+            <span class="mention-avatar">
+              <img v-if="candidate.avatarUrl" :src="candidate.avatarUrl" :alt="candidate.name" />
+              <PixelIcon v-else :name="candidate.agentId === '@all' ? 'users' : 'user'" size="xs" />
+            </span>
+            <strong>{{ candidate.name }}</strong>
+            <small v-if="candidate.agentId === '@all'">{{ __t('ui.chat', '全体成员') }}</small>
+          </button>
+          <p v-if="!mentionFiltered.length" class="mention-empty">
+            {{ __t('ui.chat', '没有匹配的成员') }}
+          </p>
+        </div>
+      </Transition>
     </div>
 
-    <div v-if="!isGroupChannel && (isRecording || isTranscribing)" class="record-strip">
-      <template v-if="isRecording">
-        <span class="record-dot" />
-        {{ __t('ui.chat', '正在录音') }} {{ recordingSeconds }}s
-        <button @click="stopAsr(false)">{{ __t('ui.chat', '停止并转写') }}</button>
-        <button @click="stopAsr(true)">{{ __t('ui.chat', '取消') }}</button>
-      </template>
-      <template v-else>
-        <PixelIcon name="refresh" size="xs" animation="spin" />
-        {{ __t('ui.chat', '正在转写，请稍候…') }}
-      </template>
-    </div>
+    <AudioRecordingHud
+      v-if="!isGroupChannel"
+      :state="startingVoice ? 'preparing' : recordState"
+      :mode="recordingMode"
+      :seconds="recordingSeconds"
+      :level="audioLevel"
+      :error="recordingError"
+      @stop="capture.pttUp()"
+      @cancel="cancelRecording"
+    />
 
     <div class="deck-footer">
       <div v-if="!isGroupChannel" class="deck-tools">
-        <ThreadModelControls
+        <SessionSettingsPanel
+          ref="sessionPanel"
           :thread-id="threadStore.threadId"
-          :disabled="disabled || isSending || modeSaving || submissionBusy || submitting"
-          @changed="onThreadModelChanged"
-          @busy="modelSettingsBusy = $event"
+          :scope-key="inputScope"
+          :compact="compact || isMobile"
+          :model-disabled="disabled || isSending || modeSaving || skillSettingsBusy || submissionBusy || submitting"
+          :interaction-mode="threadStore.interactionMode"
+          :pending-interaction-mode="pendingInteractionMode"
+          :mode-busy="modeSaving || debugStatus.busy"
+          :mode-disabled="modeSwitchDisabled || skillSettingsBusy"
+          :execution-mode="executionMode"
+          :execution-disabled="executionModeDisabled || skillSettingsBusy"
+          :image-mode="imageMode"
+          :enable-vision="enableVision"
+          :relay-available="relayAvailable"
+          :recording-mode="preferredRecordingMode"
+          :asr-available="asrAvailable"
+          :native-audio-available="nativeAudioAvailable"
+          :voice-disabled="disabled || voiceBusy || startingVoice"
+          :locked="isSending || threadStore.isGenerating"
+          :ensure-thread="ensureThread"
+          @open="onFoldoutOpened"
+          @model-changed="onThreadModelChanged"
+          @model-busy="modelSettingsBusy = $event"
+          @select-mode="switchInteractionMode"
+          @change-execution="changeExecutionMode"
+          @update:image-mode="imageMode = $event"
+          @update:recording-mode="recordingMode = $event"
+          @debug-state="debugStatus = $event"
+          @debug-change="loadThreadTools"
+          @reset="resetSessionSettings"
         />
-        <button :title="__t('ui.chat', '命令')" @click="commandOpen = !commandOpen">
-          <PixelIcon name="terminal" size="xs" class="deck-tool-icon" />
-          <span class="pixel-label">/ CMD</span>
-        </button>
-        <div class="image-mode-control">
-          <!-- 识图方式按钮永远可点击；即使能力未配置，也应允许用户打开菜单查看原因。 -->
-          <button
-            ref="imageModeToggleRef"
-            class="image-mode-selector"
-            :title="__t('ui.chat', '选择识图方式')"
-            @click.stop="toggleImageModePopover"
-          >
-            <PixelIcon name="image" size="xs" />
-            {{ imageModeLabel }}
-            <span class="image-mode-chevron">⌄</span>
-          </button>
-          <Teleport to="body">
-            <div
-              v-if="imageModeOpen"
-              class="deck-popover image-mode-popover"
-              :style="imageModePopoverStyle"
-              @click.stop
-            >
-              <strong>{{ __t('ui.chat', '识图方式') }}</strong>
-              <button
-                v-for="option in [
-                  {
-                    value: 'auto',
-                    label: __t('ui.chat', '自动选择'),
-                    hint: enableVision
-                      ? __t('ui.chat', '优先主模型原生识图')
-                      : relayAvailable
-                        ? __t('ui.chat', '使用多模态转述')
-                        : __t('ui.chat', '暂无可用能力'),
-                  },
-                  {
-                    value: 'native',
-                    label: __t('ui.chat', '原生多模态'),
-                    hint: enableVision
-                      ? __t('ui.chat', '当前可用')
-                      : __t('ui.chat', '当前模型不支持'),
-                  },
-                  {
-                    value: 'relay',
-                    label: __t('ui.chat', '多模态转述'),
-                    hint: relayAvailable ? __t('ui.chat', '当前可用') : __t('ui.chat', '尚未配置'),
-                  },
-                ]"
-                :key="option.value"
-                :disabled="
-                  (option.value === 'native' && !enableVision) ||
-                  (option.value === 'relay' && !relayAvailable)
-                "
-                @click="selectImageMode(option.value as 'auto' | 'native' | 'relay')"
-              >
-                <span>{{ imageMode === option.value ? '✓' : '·' }} {{ option.label }}</span>
-                <small>{{ option.hint }}</small>
-              </button>
-            </div>
-          </Teleport>
-        </div>
+        <ThreadSkillControls
+          ref="skillControls"
+          :thread-id="threadStore.threadId"
+          :compact="compact || isMobile"
+          :disabled="modeSwitchDisabled || modeSaving || modelSettingsBusy || threadStore.interactionMode === 'minimal'"
+          @open="onFoldoutOpened"
+          @busy="skillSettingsBusy = $event"
+          @changed="scheduleTokenBudgetRefresh"
+        />
         <button
-          :title="
-            pdfAvailable
-              ? __t('ui.chat', '添加图片、文本或 PDF 文件')
-              : __t('ui.chat', '添加图片或文本文件')
-          "
-          @click="fileInputRef?.click()"
-        >
-          <PixelIcon name="file" size="xs" />
-          {{ __t('ui.chat', '文件') }}
-        </button>
-        <div class="audio-input-control">
-          <button
-            ref="audioInputToggleRef"
-            class="audio-input-selector"
-            :disabled="disabled || isRecording || isTranscribing"
-            :title="__t('ui.chat', '选择语音输入方式')"
-            :aria-label="__t('ui.chat', '选择语音输入方式')"
-            aria-haspopup="menu"
-            :aria-expanded="audioInputOpen"
-            @click.stop="toggleAudioInputPopover"
-          >
-            <PixelIcon name="volume" size="xs" />
-            {{ __t('ui.chat', '语音') }}
-            <span class="image-mode-chevron">⌄</span>
-          </button>
-          <Teleport to="body">
-            <div
-              v-if="audioInputOpen"
-              class="deck-popover audio-input-popover"
-              :style="audioInputPopoverStyle"
-              role="menu"
-              :aria-label="__t('ui.chat', '语音输入方式')"
-              @click.stop
-            >
-              <strong>{{ __t('ui.chat', '语音输入') }}</strong>
-              <button role="menuitem" @click="selectAudioInput('asr')">
-                <span>{{ __t('ui.chat', '语音转写') }}</span>
-                <small>
-                  {{
-                    asrAvailable
-                      ? __t('ui.chat', '录音转成文字，可编辑后发送')
-                      : __t('ui.chat', '未配置')
-                  }}
-                </small>
-              </button>
-              <button role="menuitem" @click="selectAudioInput('native')">
-                <span>{{ __t('ui.chat', '原生音频') }}</span>
-                <small>{{ __t('ui.chat', '预留功能，点击查看说明') }}</small>
-              </button>
-            </div>
-          </Teleport>
-        </div>
-        <div
-          class="deck-mode"
-          :class="{ 'is-saving': modeSaving }"
-          :style="{ '--mode-index': modeIndicatorIndex }"
-          role="group"
-          :aria-label="__t('ui.chat', '会话模式')"
-          :aria-busy="modeSaving"
-        >
-          <button
-            v-for="mode in interactionModeOptions"
-            :key="mode.value"
-            type="button"
-            :class="{
-              'is-active': !pendingInteractionMode && threadStore.interactionMode === mode.value,
-              'is-pending': pendingInteractionMode === mode.value,
-            }"
-            :aria-pressed="threadStore.interactionMode === mode.value"
-            :disabled="modeSwitchDisabled"
-            :title="mode.title"
-            @click="switchInteractionMode(mode.value)"
-          >
-            <PixelIcon
-              :name="pendingInteractionMode === mode.value ? 'refresh' : mode.icon"
-              :animation="pendingInteractionMode === mode.value ? 'spin' : undefined"
-              size="xs"
-              aria-hidden="true"
-            />
-            {{ mode.label }}
-          </button>
-          <span class="sr-only" role="status">{{ modeStatusLabel }}</span>
-        </div>
-        <button
+          type="button"
+          class="input-tool-trigger input-tool-trigger--chambered"
           :title="__t('ui.chat', '管理本会话可用工具')"
-          :disabled="modeSaving"
-          :class="{ reserved: toolOpen }"
+          :aria-label="__t('ui.chat', '管理本会话可用工具')"
+          :aria-expanded="toolOpen"
+          :disabled="modeSaving || skillSettingsBusy"
+          :class="{ 'is-open': toolOpen, 'is-compact': compact || isMobile }"
           @click="toggleToolManager"
         >
-          <PixelIcon name="tool" size="xs" />
-          {{ __t('ui.chat', '会话工具') }}
-          <span v-if="threadTools.length" class="tool-count">
-            {{ enabledToolCount }}/{{ availableToolCount }}
+          <span class="tool-trigger__emblem" aria-hidden="true">
+            <PixelIcon name="tool" size="xs" />
+          </span>
+          <span v-if="!compact && !isMobile" class="tool-trigger__body">
+            <span>{{ __t('ui.chat', '会话工具') }}</span>
+            <span v-if="threadTools.length" class="tool-count">
+              {{ enabledToolCount }}/{{ availableToolCount }}
+            </span>
           </span>
         </button>
+        <button
+          type="button"
+          class="input-tool-trigger input-cmd-trigger"
+          :class="{ 'is-open': commandOpen }"
+          :title="__t('ui.chat', '命令')"
+          :aria-label="__t('ui.chat', '命令')"
+          :aria-expanded="commandOpen"
+          @click="commandOpen = !commandOpen"
+        >
+          <PixelIcon v-if="compact || isMobile" name="terminal" size="xs" class="deck-tool-icon" />
+          <template v-else>
+            <span class="cmd-trigger__slash" aria-hidden="true">/</span>
+            <span>{{ __t('ui.chat', '指令') }}</span>
+          </template>
+        </button>
+        <button
+          type="button"
+          class="deck-add-file input-tool-trigger"
+          :title="__t('ui.attachments', '添加文件')"
+          :aria-label="__t('ui.attachments', '添加文件')"
+          :disabled="disabled"
+          @click="fileInputRef?.click()"
+        >
+          <PixelIcon name="plus" size="xs" aria-hidden="true" />
+        </button>
+        <slot
+          name="session-tools"
+          :compact="compact || isMobile"
+          :disabled="disabled"
+          :dismiss="closeInputPopovers"
+        />
       </div>
       <div v-else-if="isGroupChannel" class="group-footer-tools">
         <button
@@ -1983,7 +2030,112 @@ defineExpose({
           <span>{{ __t('ui.chat', '提及') }}</span>
         </button>
       </div>
+      <!-- 右侧角色生活经历、会话心流与像素切角晶环上下文容量指示器 -->
+      <div v-if="!isGroupChannel" class="deck-telemetry">
+        <ThreadExperiences
+          v-if="threadStore.threadKind === 'main' && resolvedAgentId"
+          :key="threadStore.threadId"
+          :thread-id="threadStore.threadId"
+          :generation="threadStore.threadGeneration"
+          :agent-id="resolvedAgentId"
+          :agent-name="resolvedAgentName"
+          :agent-avatar-url="agentAvatarUrl"
+          :compact="compact || isMobile"
+          :disabled="disabled || !threadStore.threadId || !!threadStore.navigationTarget"
+        />
+        <button
+          type="button"
+          class="deck-flow-trigger input-tool-trigger input-tool-trigger--chambered"
+          :class="{ 'is-open': flowOpen, 'is-compact': compact || isMobile }"
+          :title="__t('ui.chat', '查看当前会话心流')"
+          :aria-label="__t('ui.chat', '查看当前会话心流')"
+          :aria-expanded="flowOpen"
+          @click="toggleFlowPanel"
+        >
+          <span class="flow-trigger__emblem" aria-hidden="true">
+            <PixelIcon name="thought" size="xs" />
+          </span>
+          <span v-if="!compact && !isMobile" class="flow-trigger__body">
+            {{ __t('ui.chat', '心流') }}
+          </span>
+        </button>
+
+        <div
+          class="token-meter"
+          :class="[`token-meter--${tokenBudgetTone}`, { 'is-running': budgetIsRunning }]"
+          :style="{ '--token-deg': tokenBudgetSweepDeg }"
+          tabindex="0"
+          :aria-label="tokenBudgetTitle"
+        >
+          <span class="token-meter__emblem" aria-hidden="true">
+            <span class="token-meter__gauge">
+              <i class="token-meter__core" />
+            </span>
+          </span>
+          <span class="token-meter__percent">{{ tokenBudgetPercentText }}</span>
+
+          <div class="token-meter__popover" role="tooltip">
+            <div class="token-meter__pop-head">
+              <span class="token-meter__pop-title">
+                <PixelIcon name="crystal" size="xs" />
+                {{ __t('ui.chat', '上下文容量') }}
+              </span>
+              <strong class="token-meter__pop-pct">{{ tokenBudgetPercentText }}</strong>
+            </div>
+            <div class="token-meter__pop-bar" aria-hidden="true">
+              <i :style="{ width: `${Math.max(hasTokenBudget ? 2 : 0, tokenBudgetPercent)}%` }" />
+            </div>
+            <div class="token-meter__pop-stats">
+              <div>
+                <small>{{ __t('ui.chat', '现用') }}</small>
+                <b>{{ tokenBudgetUsedText }}</b>
+              </div>
+              <span class="token-meter__pop-sep">/</span>
+              <div>
+                <small>{{ __t('ui.chat', '上限') }}</small>
+                <b>{{ tokenBudgetMaxText }}</b>
+              </div>
+              <span class="token-meter__pop-unit">Token</span>
+            </div>
+            <p class="token-meter__pop-note">{{ tokenBudgetStatusNote }}</p>
+          </div>
+        </div>
+      </div>
       <div class="deck-actions">
+        <button
+          v-if="!isGroupChannel"
+          class="record-btn"
+          :class="{ 'is-recording': isRecording }"
+          type="button"
+          :disabled="
+            disabled ||
+            isTranscribing ||
+            startingVoice ||
+            preparingRecording ||
+            (!isRecording &&
+              !nativeAudioAvailable &&
+              !asrAvailable &&
+              Boolean(threadStore.threadId))
+          "
+          :aria-pressed="isRecording"
+          :aria-label="
+            isRecording
+              ? __t('ui.audio-input', '停止录音')
+              : preferredRecordingMode === 'native'
+                ? __t('ui.audio-input', '录制原音')
+                : __t('ui.audio-input', '语音转文字')
+          "
+          :title="
+            isRecording
+              ? __t('ui.audio-input', '停止录音')
+              : preferredRecordingMode === 'native'
+                ? __t('ui.audio-input', '录制原音')
+                : __t('ui.audio-input', '语音转文字')
+          "
+          @click="isRecording ? capture.pttUp() : startRecording('auto')"
+        >
+          <PixelIcon :name="isRecording ? 'square' : 'mic'" size="sm" />
+        </button>
         <button
           v-if="isSending && !isGroupChannel"
           type="button"
@@ -2005,15 +2157,18 @@ defineExpose({
           :aria-busy="submitting || submissionBusy"
           :disabled="
             disabled ||
+            voiceBusy ||
+            startingVoice ||
             (isSending && !queueEnabled) ||
             submitting ||
             submissionBusy ||
             modelSettingsBusy ||
+            skillSettingsBusy ||
             modeSaving ||
             hasUploading ||
             (!inputText.trim() && !successfulAttachments.length)
           "
-          @click="send"
+          @click="send()"
         >
           <PixelIcon
             :name="submitting || submissionBusy ? 'refresh' : queueAction ? 'list' : 'send'"
@@ -2023,223 +2178,292 @@ defineExpose({
           />
           <span class="action-label">{{ sendActionLabel }}</span>
         </button>
+        <button v-if="canSupplement" type="button" class="send-btn"
+          :title="__t('ui.chat', '下一轮发送（Alt+Enter）')"
+          :disabled="disabled || voiceBusy || startingVoice || submitting || submissionBusy || modelSettingsBusy ||
+            skillSettingsBusy || modeSaving || hasUploading || (!inputText.trim() && !successfulAttachments.length)"
+          @click="send(true)">{{ __t('ui.chat', '下一轮') }}</button>
       </div>
     </div>
 
-    <div v-if="commandOpen" class="deck-popover command-popover">
-      <input v-model="commandQuery" autofocus :placeholder="__t('ui.chat', '搜索命令…')" />
-      <button
-        v-for="command in filteredCommands"
-        :key="command.id"
-        @click="executeCommand(command.id)"
-      >
-        <strong>/ {{ command.label }}</strong>
-        <span>{{ command.hint }}</span>
-      </button>
-      <p v-if="!filteredCommands.length">{{ __t('ui.chat', '没有匹配的命令') }}</p>
-    </div>
-
-    <div v-if="flowOpen" class="deck-popover flow-popover">
-      <header class="flow-panel__head">
-        <div>
-          <strong>{{ __t('ui.chat', '私有临时心流') }}</strong>
-          <span>{{ __t('ui.chat', '当前会话 · Agent 自维护') }}</span>
-        </div>
-        <div class="flow-panel__actions">
-          <button
-            :title="__t('ui.chat', '刷新心流')"
-            :disabled="flowLoading"
-            @click="loadFlowState"
-          >
-            <PixelIcon name="refresh" size="xs" :animation="flowLoading ? 'spin' : undefined" />
-          </button>
-          <button :title="__t('ui.chat', '收起心流')" @click="flowOpen = false">
-            <PixelIcon name="chevron-down" size="xs" />
-          </button>
-        </div>
-      </header>
-      <div v-if="flowLoading && !flowStates.length" class="flow-panel__empty">
-        <PixelIcon name="refresh" size="xs" animation="spin" />
-        {{ __t('ui.chat', '正在读取心流…') }}
-      </div>
-      <div v-else-if="!flowStates.length" class="flow-panel__empty">
-        {{ __t('ui.chat', '当前会话还没有心流') }}
-      </div>
-      <article v-for="state in flowStates" v-else :key="state.agentId" class="flow-state-card">
-        <header>
-          <span>
-            {{
-              agentStore.agents.find((agent) => agent.id === state.agentId)?.name ?? state.agentId
-            }}
-          </span>
-          <b>REV.{{ state.revision }}</b>
-        </header>
-        <section>
-          <small>{{ __t('ui.chat', '当前目标') }}</small>
-          <p>{{ state.currentGoal || __t('ui.chat', '暂无明确的持续目标。') }}</p>
-        </section>
-        <section class="flow-state-card__private">
-          <small>{{ __t('ui.chat', '私有事实') }}</small>
-          <p>{{ state.privateFacts || __t('ui.chat', '暂无需要私下持续记住的事实。') }}</p>
-        </section>
-        <footer>
-          <time>
-            {{
-              state.updatedAt
-                ? __t('ui.chat', '更新于 {0}', [state.updatedAt])
-                : __t('ui.chat', '尚未更新')
-            }}
-          </time>
-          <button
-            :disabled="flowClearing || (!state.currentGoal && !state.privateFacts)"
-            @click="clearFlowState(state.agentId)"
-          >
-            <PixelIcon name="trash" size="xs" />
-            {{ __t('ui.chat', '清空') }}
-          </button>
-        </footer>
-      </article>
-      <p class="flow-panel__notice">{{ __t('ui.chat', '仅用于当前会话，不存入长期记忆。') }}</p>
-    </div>
-
-    <div v-if="toolOpen" class="deck-popover tool-popover">
-      <header class="tool-manager__head">
-        <div>
-          <strong>{{ __t('ui.chat', '本会话工具') }}</strong>
-          <span>
-            {{ channelLabel }} ·
-            {{
-              threadStore.interactionMode === 'minimal'
-                ? __t('ui.chat', '极简模式')
-                : threadStore.interactionMode === 'chat'
-                  ? __t('ui.chat', '聊天模式')
-                  : __t('ui.chat', '工作模式')
-            }}
-          </span>
-        </div>
-        <b>{{ enabledToolCount }}/{{ availableToolCount }} {{ __t('ui.chat', '启用') }}</b>
-      </header>
-      <section
-        class="execution-policy"
-        :aria-label="__t('ui.chat', '本会话执行权限')"
-        :aria-busy="toolsSaving"
-      >
-        <div class="execution-policy__head">
-          <span>
-            <PixelIcon name="shield" size="xs" />
-            {{ __t('ui.chat', '执行权限') }}
-          </span>
-          <small>{{ __t('ui.chat', '仅当前会话') }}</small>
-        </div>
-        <div
-          class="execution-policy__options"
-          role="group"
-          :aria-label="__t('ui.chat', '选择执行权限')"
-        >
-          <button
-            v-for="option in executionModeOptions"
-            :key="option.value"
-            type="button"
-            class="execution-policy__option"
-            :class="{
-              'is-selected': executionMode === option.value,
-              'is-full': option.value === 'full',
-            }"
-            :aria-pressed="executionMode === option.value"
-            :disabled="executionModeDisabled"
-            @click="changeExecutionMode(option.value)"
-          >
-            <span class="execution-policy__label">
-              <PixelIcon :name="executionModeIcons[option.value]" size="xs" />
-              <strong>{{ option.label }}</strong>
-              <span class="execution-policy__marker" aria-hidden="true">
-                <PixelIcon v-if="executionMode === option.value" name="check" size="xs" />
-              </span>
-            </span>
-            <small>{{ option.description }}</small>
-          </button>
-        </div>
-      </section>
-      <p class="tool-manager__notice">{{ __t('ui.chat', '仅影响本会话；系统必需项不可关闭。') }}</p>
-      <label class="tool-manager__search">
-        <PixelIcon name="search" size="xs" />
-        <input v-model="toolQuery" :placeholder="__t('ui.chat', '搜索功能名称或用途…')" />
-      </label>
-      <div class="tool-manager__list">
-        <div v-if="toolsLoading" class="tool-manager__empty">
-          <PixelIcon name="refresh" size="xs" animation="spin" />
-          {{ __t('ui.chat', '正在加载工具权限…') }}
-        </div>
+    <Transition name="motion-pop">
+      <div v-if="commandOpen" class="deck-popover command-popover">
+        <input v-model="commandQuery" autofocus :placeholder="__t('ui.chat', '搜索命令…')" />
         <button
-          v-for="tool in visibleThreadTools"
-          v-else
-          :key="tool.name"
-          class="tool-manager__item"
-          :class="{
-            'is-enabled': tool.enabled,
-            'is-locked': tool.locked,
-            'is-mode-blocked': !tool.modeAllowed,
-          }"
-          :disabled="toolsSaving || isSending || !tool.modeAllowed"
-          @click="toggleThreadTool(tool)"
+          v-for="command in filteredCommands"
+          :key="command.id"
+          @click="executeCommand(command.id)"
         >
-          <span class="tool-manager__icon" :style="{ color: toolDisplayColor(tool.display) }">
-            <PixelIcon :name="toolDisplayIcon(tool.display)" size="xs" />
-          </span>
-          <span class="tool-manager__meta">
-            <strong>{{ tool.label }}</strong>
-            <small>
-              {{ tool.description }}
-            </small>
-            <span class="tool-manager__tooltip" role="tooltip">
-              <b>{{ tool.label }}</b>
-              <span>
-                {{ tool.description || __t('ui.chat', '暂无工具介绍') }}
+          <strong>/ {{ command.label }}</strong>
+          <span>{{ command.hint }}</span>
+        </button>
+        <p v-if="!filteredCommands.length">{{ __t('ui.chat', '没有匹配的命令') }}</p>
+      </div>
+    </Transition>
+
+    <Transition name="motion-pop">
+      <div v-if="flowOpen" class="deck-popover flow-popover">
+        <header class="flow-panel__head">
+          <div class="flow-panel__title">
+            <span class="flow-panel__emblem" aria-hidden="true">
+              <PixelIcon name="thought" size="xs" />
+            </span>
+            <strong>{{ __t('ui.chat', '会话心流') }}</strong>
+          </div>
+          <div class="flow-panel__actions">
+            <button
+              type="button"
+              :title="__t('ui.chat', '刷新心流')"
+              :aria-label="__t('ui.chat', '刷新心流')"
+              :disabled="flowLoading"
+              @click="loadFlowState"
+            >
+              <PixelIcon name="refresh" size="xs" :animation="flowLoading ? 'spin' : undefined" />
+            </button>
+            <button
+              type="button"
+              :title="__t('ui.chat', '收起心流')"
+              :aria-label="__t('ui.chat', '收起心流')"
+              @click="flowOpen = false"
+            >
+              <PixelIcon name="chevron-down" size="xs" />
+            </button>
+          </div>
+        </header>
+
+        <div class="flow-panel__body settings-scrollbar">
+          <div v-if="flowLoading && !flowStates.length" class="flow-panel__empty">
+            <span class="flow-panel__empty-icon" aria-hidden="true">
+              <PixelIcon name="refresh" size="sm" animation="spin" />
+            </span>
+            <span>{{ __t('ui.chat', '正在读取心流…') }}</span>
+          </div>
+          <div v-else-if="!flowStates.length" class="flow-panel__empty">
+            <span class="flow-panel__empty-icon" aria-hidden="true">
+              <PixelIcon name="thought" size="sm" />
+            </span>
+            <span>{{ __t('ui.chat', '当前会话还没有心流') }}</span>
+          </div>
+          <article v-for="state in flowStates" v-else :key="state.agentId" class="flow-state-card">
+            <header class="flow-state-card__head">
+              <div class="flow-state-card__agent">
+                <span class="flow-state-card__agent-icon" aria-hidden="true">
+                  <PixelIcon name="bot" size="xs" />
+                </span>
+                <strong>
+                  {{
+                    agentStore.agents.find((agent) => agent.id === state.agentId)?.name ??
+                    state.agentId
+                  }}
+                </strong>
+              </div>
+              <time class="flow-state-card__time">
+                {{
+                  state.updatedAt
+                    ? __t('ui.chat', '更新于 {0}', [state.updatedAt])
+                    : __t('ui.chat', '尚未更新')
+                }}
+              </time>
+            </header>
+
+            <div class="flow-state-card__sections">
+              <section class="flow-state-card__block flow-state-card__block--goal">
+                <small>
+                  <PixelIcon name="sparkle" size="xs" />
+                  <span>{{ __t('ui.chat', '当前目标') }}</span>
+                </small>
+                <p :class="{ 'is-placeholder': !state.currentGoal }">
+                  {{ state.currentGoal || __t('ui.chat', '暂无明确的持续目标。') }}
+                </p>
+              </section>
+
+              <section class="flow-state-card__block flow-state-card__block--private">
+                <small>
+                  <PixelIcon name="key" size="xs" />
+                  <span>{{ __t('ui.chat', '私有事实') }}</span>
+                </small>
+                <p :class="{ 'is-placeholder': !state.privateFacts }">
+                  {{ state.privateFacts || __t('ui.chat', '暂无需要私下持续记住的事实。') }}
+                </p>
+              </section>
+            </div>
+
+            <footer class="flow-state-card__foot">
+              <button
+                type="button"
+                class="flow-state-card__clear"
+                :disabled="flowClearing || (!state.currentGoal && !state.privateFacts)"
+                @click="clearFlowState(state.agentId)"
+              >
+                <PixelIcon name="trash" size="xs" />
+                <span>{{ __t('ui.chat', '清空') }}</span>
+              </button>
+            </footer>
+          </article>
+        </div>
+
+        <p class="flow-panel__notice">
+          <PixelIcon name="info" size="xs" />
+          <span>{{ __t('ui.chat', '仅用于当前会话，不存入长期记忆。') }}</span>
+        </p>
+      </div>
+    </Transition>
+
+    <Transition name="motion-pop">
+      <div v-if="toolOpen" class="deck-popover tool-popover">
+        <header class="tool-manager__head">
+          <div>
+            <strong>{{ __t('ui.chat', '本会话工具') }}</strong>
+            <span>
+              {{ channelLabel }} ·
+              {{
+                threadStore.interactionMode === 'minimal'
+                  ? __t('ui.chat', '极简模式')
+                  : threadStore.interactionMode === 'chat'
+                    ? __t('ui.chat', '聊天模式')
+                    : __t('ui.chat', '工作模式')
+              }}
+            </span>
+          </div>
+          <b>{{ enabledToolCount }}/{{ availableToolCount }} {{ __t('ui.chat', '启用') }}</b>
+        </header>
+        <p class="tool-manager__notice">
+          {{ __t('ui.chat', '仅影响本会话；系统必需项不可关闭。') }}
+        </p>
+        <label class="tool-manager__search">
+          <PixelIcon name="search" size="xs" />
+          <input v-model="toolQuery" :placeholder="__t('ui.chat', '搜索功能名称或用途…')" />
+        </label>
+        <div class="tool-manager__list">
+          <div v-if="toolsLoading" class="tool-manager__empty">
+            <PixelIcon name="refresh" size="xs" animation="spin" />
+            {{ __t('ui.chat', '正在加载工具权限…') }}
+          </div>
+          <button
+            v-for="tool in visibleThreadTools"
+            v-else
+            :key="tool.name"
+            class="tool-manager__item"
+            :class="{
+              'is-enabled': tool.enabled,
+              'is-locked': tool.locked,
+              'is-mode-blocked': !tool.modeAllowed,
+            }"
+            :disabled="toolsSaving || isSending || !tool.modeAllowed"
+            @click="toggleThreadTool(tool)"
+          >
+            <span class="tool-manager__icon" :style="{ color: toolDisplayColor(tool.display) }">
+              <PixelIcon :name="toolDisplayIcon(tool.display)" size="xs" />
+            </span>
+            <span class="tool-manager__meta">
+              <strong>{{ toolListLabel(tool) }}</strong>
+              <small>
+                {{ toolListDescription(tool) }}
+              </small>
+              <span class="tool-manager__tooltip" role="tooltip">
+                <b>{{ toolListLabel(tool) }}</b>
+                <span>
+                  {{ toolListDescription(tool) || __t('ui.chat', '暂无工具介绍') }}
+                </span>
               </span>
             </span>
-          </span>
-          <span v-if="!tool.modeAllowed" class="tool-manager__protocol">
-            {{ __t('ui.chat', '模式未开放') }}
-          </span>
-          <span v-else-if="tool.locked" class="tool-manager__protocol">
-            {{ __t('ui.chat', '系统必需') }}
-          </span>
-          <span
-            v-else
-            class="tool-manager__switch"
-            :aria-label="tool.enabled ? __t('ui.chat', '已启用') : __t('ui.chat', '已禁用')"
-          >
-            <i />
-          </span>
-        </button>
-        <div v-if="!toolsLoading && !visibleThreadTools.length" class="tool-manager__empty">
-          {{ __t('ui.chat', '当前会话没有匹配的功能。') }}
+            <span v-if="!tool.modeAllowed" class="tool-manager__protocol">
+              {{ __t('ui.chat', '模式未开放') }}
+            </span>
+            <span v-else-if="tool.locked" class="tool-manager__protocol">
+              {{ __t('ui.chat', '系统必需') }}
+            </span>
+            <span
+              v-else
+              class="tool-manager__switch"
+              :aria-label="tool.enabled ? __t('ui.chat', '已启用') : __t('ui.chat', '已禁用')"
+            >
+              <i />
+            </span>
+          </button>
+          <div v-if="!toolsLoading && !visibleThreadTools.length" class="tool-manager__empty">
+            {{ __t('ui.chat', '当前会话没有匹配的功能。') }}
+          </div>
         </div>
+        <footer v-if="isSending">{{ __t('ui.chat', '助手工作期间暂不能修改功能设置') }}</footer>
       </div>
-      <footer v-if="isSending">{{ __t('ui.chat', '助手工作期间暂不能修改功能设置') }}</footer>
-    </div>
+    </Transition>
 
-    <input
-      ref="fileInputRef"
-      hidden
-      type="file"
-      :accept="fileAccept"
-      multiple
-      @change="handleFiles"
-    />
+    <input ref="fileInputRef" hidden type="file" multiple @change="handleFiles" />
   </div>
 </template>
 
+<style scoped src="./input-bar-choices.css"></style>
+<style scoped>
+.record-btn {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border: 1px solid var(--ui-border-default);
+  border-radius: 0;
+  background: var(--ui-bg-surface);
+  color: var(--ui-text-secondary);
+  cursor: pointer;
+}
+.record-btn:hover:not(:disabled) {
+  color: var(--ui-accent-sky);
+  background: var(--ui-accent-sky-soft);
+  border-color: var(--ui-accent-sky);
+}
+.record-btn.is-recording {
+  background: var(--ui-danger-soft);
+  color: var(--ui-danger);
+  border-color: var(--ui-danger);
+}
+.record-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.record-btn:focus-visible {
+  outline: 2px solid var(--ui-accent-sky);
+  outline-offset: 3px;
+}
+.attachment-card--audio {
+  width: min(360px, 100%);
+  min-width: 0;
+  align-items: flex-start;
+}
+.attachment-audio {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.attachment-audio__mode {
+  font: 11px/1.6 var(--ui-font-sans);
+  color: var(--ui-text-tertiary);
+}
+@media (max-width: 640px) {
+  .record-btn {
+    width: 42px;
+    height: 42px;
+  }
+}
+</style>
 <style scoped>
 .deck {
   position: relative;
-  background: var(--ui-bg-surface);
+  background: var(--app-panel-fill, var(--ui-bg-surface));
   border: 1px solid var(--ui-border-default);
-  border-radius: var(--ui-radius-md);
+  border-radius: var(--ui-radius-xxs);
   box-shadow: var(--ui-shadow-md);
   transition:
     border-color var(--ui-duration-fast) var(--ui-ease-standard),
     box-shadow var(--ui-duration-fast) var(--ui-ease-standard);
+}
+.deck--file-dragging {
+  outline: 2px solid var(--ui-accent-sky);
+  outline-offset: -2px;
+}
+.attachment-info .attachment-reference {
+  color: var(--ui-text-tertiary);
 }
 .deck:focus-within,
 .deck--sending {
@@ -2256,56 +2480,248 @@ defineExpose({
   background: var(--ui-bg-surface-soft);
   white-space: nowrap;
 }
-.deck-brand,
-.pixel-label {
-  font-family: var(--font-pixel);
-  font-size: 9px;
-  font-weight: 900;
-  letter-spacing: 0.1em;
-  color: var(--ui-accent-primary);
-}
-.token-capacitor {
+.deck-brand {
   display: inline-flex;
   align-items: center;
   flex: 0 0 auto;
   gap: 5px;
-  margin-left: auto;
-  padding-left: 10px;
   color: var(--ui-success);
-  font: 800 9px var(--font-mono);
+  font: 800 9px var(--ui-font-mono);
 }
-.token-capacitor-ring {
-  --token-capacitor-angle: 0deg;
+
+/* ── 硬朗分仓晶环 Token 容量指示器 + 悬停详情卡片 ── */
+.token-meter {
+  --token-accent: var(--ui-accent-sky);
+  --token-soft: var(--ui-accent-sky-soft);
+  --token-track: rgba(15, 23, 42, 0.14);
+  --token-cavity: #f6f7fb;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 0;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--mech-border, var(--ui-border-default));
+  border-radius: 0;
+  background: var(--mech-bg, var(--ui-bg-surface));
+  box-shadow: var(--mech-shadow, none);
+  color: var(--ui-text-secondary);
+  font: 700 10.5px/1 var(--ui-font-mono);
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+  user-select: none;
+  outline: none;
+  transition:
+    border-color var(--ui-duration-fast) var(--ui-ease-standard),
+    background-color var(--ui-duration-fast) var(--ui-ease-standard),
+    color var(--ui-duration-fast) var(--ui-ease-standard);
+}
+[data-theme='dark'] .token-meter {
+  --token-track: rgba(255, 255, 255, 0.14);
+  --token-cavity: #141720;
+}
+.token-meter--idle {
+  --token-accent: var(--ui-text-tertiary);
+  --token-soft: transparent;
+}
+.token-meter--warn {
+  --token-accent: var(--ui-warning);
+  --token-soft: var(--ui-warning-soft);
+  border-color: color-mix(in srgb, var(--ui-warning) 44%, var(--ui-border-default));
+}
+.token-meter--danger {
+  --token-accent: var(--ui-danger);
+  --token-soft: var(--ui-danger-soft);
+  border-color: color-mix(in srgb, var(--ui-danger) 50%, var(--ui-border-default));
+}
+.token-meter:hover,
+.token-meter:focus-visible {
+  border-color: var(--token-accent);
+  background: color-mix(in srgb, var(--token-accent) 7%, var(--mech-bg, var(--ui-bg-surface)));
+}
+.token-meter__emblem {
+  display: grid;
+  flex: 0 0 28px;
+  align-self: stretch;
+  place-items: center;
+  border-right: 1px solid var(--mech-divider, var(--ui-border-subtle));
+  background: color-mix(in srgb, var(--token-accent) 6%, transparent);
+}
+/* 八角切角像素晶环：顺时针扇形表示“已占用容量”，空槽表示剩余空间 */
+.token-meter__gauge {
   position: relative;
   display: inline-grid;
-  width: 16px;
-  height: 16px;
-  flex: 0 0 16px;
   place-items: center;
-  border-radius: 50%;
+  width: 13px;
+  height: 13px;
+  flex: 0 0 13px;
   background: conic-gradient(
-    var(--ui-success) var(--token-capacitor-angle),
-    color-mix(in srgb, var(--ui-success) 16%, transparent) 0
+    from 0deg,
+    var(--token-accent) 0deg var(--token-deg, 0deg),
+    var(--token-track) var(--token-deg, 0deg) 360deg
   );
-  box-shadow: 0 0 6px color-mix(in srgb, var(--ui-success) 58%, transparent);
+  clip-path: polygon(
+    3px 0,
+    calc(100% - 3px) 0,
+    100% 3px,
+    100% calc(100% - 3px),
+    calc(100% - 3px) 100%,
+    3px 100%,
+    0 calc(100% - 3px),
+    0 3px
+  );
 }
-.token-capacitor-ring::before {
+.token-meter__gauge::before {
+  content: '';
   position: absolute;
   inset: 3px;
-  border-radius: 50%;
-  background: var(--ui-bg-surface-soft);
-  content: '';
+  background: var(--token-cavity);
+  clip-path: polygon(
+    2px 0,
+    calc(100% - 2px) 0,
+    100% 2px,
+    100% calc(100% - 2px),
+    calc(100% - 2px) 100%,
+    2px 100%,
+    0 calc(100% - 2px),
+    0 2px
+  );
 }
-.token-capacitor-core {
+.token-meter__core {
   position: relative;
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: var(--ui-success);
-  box-shadow: 0 0 5px var(--ui-success);
+  z-index: 1;
+  display: block;
+  width: 2px;
+  height: 2px;
+  background: var(--token-accent);
+  opacity: 0.85;
 }
-.token-capacitor-value {
-  font-variant-numeric: tabular-nums;
+.token-meter--idle .token-meter__core {
+  opacity: 0.4;
+}
+.token-meter.is-running .token-meter__core {
+  animation: token-core-pulse 1.1s ease-in-out infinite;
+}
+@keyframes token-core-pulse {
+  50% {
+    opacity: 0.25;
+    transform: scale(1.35);
+  }
+}
+.token-meter__percent {
+  padding: 0 8px;
+  color: var(--token-accent);
+  letter-spacing: 0.01em;
+}
+.token-meter--normal .token-meter__percent {
+  color: var(--ui-text-secondary);
+}
+.token-meter:hover .token-meter__percent,
+.token-meter:focus-visible .token-meter__percent {
+  color: var(--token-accent);
+}
+.token-meter__popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 9px);
+  z-index: 35;
+  width: 224px;
+  padding: 10px 11px;
+  border: 1px solid var(--ui-border-strong);
+  border-top: 2px solid var(--token-accent);
+  border-radius: 0;
+  background: var(--ui-bg-elevated);
+  box-shadow: var(--ui-shadow-lg);
+  color: var(--ui-text-primary);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(4px);
+  pointer-events: none;
+  transition:
+    opacity var(--ui-duration-fast) var(--ui-ease-standard),
+    transform var(--ui-duration-fast) var(--ui-ease-emphasized),
+    visibility var(--ui-duration-fast);
+}
+[data-theme='dark'] .token-meter__popover {
+  background: #171a25;
+}
+.token-meter:hover .token-meter__popover,
+.token-meter:focus-visible .token-meter__popover {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+.token-meter__pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 7px;
+}
+.token-meter__pop-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ui-text-secondary);
+  font: 700 11px/1.2 var(--ui-font-pixel);
+}
+.token-meter__pop-title :deep(.pixel-icon) {
+  color: var(--token-accent);
+}
+.token-meter__pop-pct {
+  color: var(--token-accent);
+  font: 800 12px/1 var(--ui-font-mono);
+}
+.token-meter__pop-bar {
+  height: 5px;
+  margin-bottom: 8px;
+  overflow: hidden;
+  border: 1px solid var(--ui-border-subtle);
+  background: color-mix(in srgb, var(--ui-bg-canvas) 80%, transparent);
+}
+.token-meter__pop-bar > i {
+  display: block;
+  height: 100%;
+  background: var(--token-accent);
+  transition: width var(--ui-duration-normal) var(--ui-ease-standard);
+}
+.token-meter__pop-stats {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 5px 7px;
+  border: 1px solid var(--ui-border-subtle);
+  background: var(--ui-bg-surface-soft);
+  font-family: var(--ui-font-mono);
+}
+.token-meter__pop-stats > div {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+}
+.token-meter__pop-stats small {
+  color: var(--ui-text-tertiary);
+  font: 10px/1 var(--ui-font-sans);
+}
+.token-meter__pop-stats b {
+  color: var(--ui-text-primary);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+.token-meter__pop-sep {
+  color: var(--ui-text-disabled);
+  font-size: 11px;
+}
+.token-meter__pop-unit {
+  margin-left: auto;
+  color: var(--ui-text-tertiary);
+  font-size: 9.5px;
+}
+.token-meter__pop-note {
+  margin: 6px 0 0 !important;
+  color: var(--ui-text-tertiary);
+  font: 10.5px/1.35 var(--ui-font-sans);
 }
 .deck-chip {
   display: inline-flex;
@@ -2315,7 +2731,7 @@ defineExpose({
   border: 1px solid var(--ui-border-subtle);
   border-radius: 2px;
   color: var(--ui-success);
-  font: 800 9px var(--font-mono);
+  font: 800 9px var(--ui-font-mono);
 }
 .deck-flow-chip {
   display: inline-flex;
@@ -2326,7 +2742,7 @@ defineExpose({
   border-radius: 2px;
   background: transparent;
   color: var(--ui-accent-purple);
-  font: 800 9px var(--font-mono);
+  font: 800 9px var(--ui-font-mono);
   cursor: pointer;
 }
 .deck-flow-chip:hover,
@@ -2564,7 +2980,7 @@ button {
   min-width: 0;
   align-items: center;
   gap: 8px;
-  padding: 8px 10px;
+  padding: 7px 10px 6px;
   border-top: 1px solid var(--ui-border-subtle);
 }
 .deck-tools {
@@ -2572,261 +2988,224 @@ button {
   min-width: 0;
   flex: 1;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   overflow-x: auto;
+  scrollbar-width: none;
 }
-.deck-mode {
-  position: relative;
-  display: inline-grid;
-  grid-template-columns: repeat(3, minmax(58px, 1fr));
+.deck-telemetry {
+  display: inline-flex;
   flex: 0 0 auto;
-  align-items: stretch;
-  gap: 0;
-  padding: 2px;
-  border: 1px solid var(--ui-border-subtle);
-  background: var(--ui-bg-surface-soft);
-  box-shadow: inset 1px 1px 0 color-mix(in srgb, var(--ui-text-primary) 5%, transparent);
+  align-items: center;
+  gap: 6px;
 }
-.deck-mode::before {
-  content: '';
-  position: absolute;
-  top: 2px;
-  bottom: 2px;
-  left: 2px;
-  width: calc((100% - 4px) / 3);
-  border: 1px solid color-mix(in srgb, var(--ui-accent-primary) 40%, var(--ui-border-subtle));
-  background: var(--ui-accent-primary-soft);
-  box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--ui-accent-primary) 32%, transparent);
-  transform: translateX(calc(var(--mode-index, 1) * 100%));
-  transition: transform var(--ui-duration-normal) var(--ui-ease-standard);
-  pointer-events: none;
-}
-.deck-tools .deck-mode button {
-  position: relative;
-  z-index: 1;
-  justify-content: center;
-  border-radius: 0;
-  min-height: 24px;
-  padding: 0 7px;
-  border-color: transparent;
-  background: transparent;
-  font-family: var(--font-pixel);
-  box-shadow: none;
-  transition:
-    color var(--ui-duration-fast) var(--ui-ease-standard),
-    transform var(--ui-duration-fast) var(--ui-ease-standard);
-}
-.deck-tools .deck-mode button.is-active,
-.deck-tools .deck-mode button.is-pending {
-  color: var(--ui-accent-primary);
-}
-.deck-tools .deck-mode button:not(:disabled):hover {
-  color: var(--ui-accent-primary);
-  border-color: transparent;
-  transform: translateY(-1px);
-}
-.deck-tools .deck-mode button:not(:disabled):active {
-  transform: scale(var(--ui-motion-scale-press));
-}
-.deck-mode.is-saving::before {
-  border-style: dashed;
-}
-.deck-tools .deck-mode button:focus-visible {
-  outline: 1px solid var(--ui-accent-primary);
-  outline-offset: 2px;
-}
-.deck-tools .deck-mode button.is-active:disabled,
-.deck-tools .deck-mode button.is-pending:disabled {
-  opacity: 0.8;
-}
-.image-mode-control,
-.audio-input-control {
+/* 硬朗哑光机械键基础形态（分仓与阴影变量由 input-toolbar.css 统一提供） */
+.deck-footer :deep(.input-tool-trigger) {
   position: relative;
   display: inline-flex;
-}
-
-.image-mode-chevron {
-  margin-left: 2px;
-  color: var(--ui-text-muted);
-}
-
-.deck-popover.image-mode-popover,
-.deck-popover.audio-input-popover {
-  /* Teleport 到 body 后彻底脱离 .deck-tools 的 overflow 裁剪上下文。 */
-  position: fixed;
-  z-index: 1000;
-  width: 250px;
-  max-width: calc(100vw - 16px);
-  box-sizing: border-box;
-  overflow-y: auto;
-  padding: 8px;
-}
-
-.image-mode-popover > strong,
-.audio-input-popover > strong {
-  display: block;
-  padding: 4px 8px 8px;
-  color: var(--ui-text-primary);
-  font-size: 11px;
-}
-
-.image-mode-popover button,
-.audio-input-popover button {
-  width: 100%;
-  display: flex;
-  justify-content: space-between;
+  flex: 0 0 auto;
   align-items: center;
-  min-height: 38px;
-  padding: 8px;
-  border: 0;
-  border-top: 1px solid var(--ui-border-subtle);
-  background: transparent;
-  color: var(--ui-text-primary);
+  justify-content: center;
+  gap: 5px;
+  min-width: 30px;
+  height: 30px;
+  min-height: 30px;
+  margin: 0;
+  padding: 0 9px;
+  border: 1px solid var(--mech-border, var(--ui-border-default));
+  border-radius: 0;
+  background: var(--mech-bg, var(--ui-bg-surface));
+  color: var(--ui-text-secondary);
+  box-shadow: var(--mech-shadow, none);
+  font: 11px/1 var(--ui-font-pixel);
+  white-space: nowrap;
   cursor: pointer;
+  transition:
+    color 140ms ease,
+    background-color 140ms ease,
+    border-color 140ms ease;
 }
-
-.image-mode-popover button:hover:not(:disabled),
-.audio-input-popover button:hover:not(:disabled) {
-  background: var(--ui-bg-hover);
+.deck-footer :deep(.input-tool-trigger:hover:not(:disabled)),
+.deck-footer :deep(.input-tool-trigger.is-open) {
+  background: color-mix(
+    in srgb,
+    var(--ui-accent-primary) 7%,
+    var(--mech-bg, var(--ui-bg-surface))
+  );
+  border-color: var(--ui-accent-primary);
+  color: var(--ui-accent-primary);
 }
-
-.image-mode-popover button:disabled,
-.audio-input-popover button:disabled {
+.deck-footer :deep(.input-tool-trigger:active:not(:disabled)) {
+  transform: translate(1px, 1px);
+  box-shadow: var(--mech-shadow-active, none);
+}
+.deck-footer :deep(.input-tool-trigger:disabled) {
   cursor: not-allowed;
   opacity: 0.45;
 }
-
-.image-mode-popover small,
-.audio-input-popover small {
-  color: var(--ui-text-muted);
+.deck-footer :deep(.input-tool-trigger:focus-visible) {
+  outline: 2px solid var(--ui-accent-primary);
+  outline-offset: 2px;
 }
-
-.audio-input-popover button {
-  align-items: flex-start;
-  flex-direction: column;
-  gap: 5px;
-  text-align: left;
+.deck-footer :deep(.input-tool-trigger .pixel-icon) {
+  flex: 0 0 auto;
 }
-
-.audio-input-popover small {
-  font-size: 11px;
-  line-height: 1.5;
+.deck--compact .deck-footer :deep(.input-tool-trigger),
+.deck-tools .deck-add-file {
+  width: 30px;
+  min-width: 30px;
+  padding: 0;
 }
-
-.deck-tools button,
+@media (prefers-reduced-motion: reduce) {
+  .deck-footer :deep(.input-tool-trigger),
+  .token-meter,
+  .token-meter__popover,
+  .token-meter__pop-bar > i {
+    transition: none;
+  }
+  .token-meter.is-running .token-meter__core {
+    animation: none;
+  }
+}
+[data-motion='off'] .deck-footer :deep(.input-tool-trigger),
+[data-motion='reduced'] .deck-footer :deep(.input-tool-trigger),
+[data-motion='off'] .token-meter,
+[data-motion='reduced'] .token-meter,
+[data-motion='off'] .token-meter__popover,
+[data-motion='reduced'] .token-meter__popover,
+[data-motion='off'] .token-meter__pop-bar > i,
+[data-motion='reduced'] .token-meter__pop-bar > i {
+  transition: none;
+}
+[data-motion='off'] .token-meter.is-running .token-meter__core,
+[data-motion='reduced'] .token-meter.is-running .token-meter__core {
+  animation: none;
+}
 .stop-btn,
-.send-btn,
-.record-strip button {
+.send-btn {
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 5px;
   min-width: 0;
   min-height: 30px;
-  padding: 0 8px;
+  padding: 0 11px;
   white-space: nowrap;
-  background: var(--ui-bg-surface);
+  background: var(--mech-bg, var(--ui-bg-surface));
   color: var(--ui-text-secondary);
-  border: 1px solid var(--ui-border-subtle);
-  border-radius: 3px;
-  font-size: 10px;
-  font-weight: 700;
+  border: 1px solid var(--mech-border, var(--ui-border-default));
+  border-radius: 0;
+  font-size: 11px;
+  font-weight: 600;
   transition:
     background-color var(--ui-duration-fast) var(--ui-ease-standard),
     border-color var(--ui-duration-fast) var(--ui-ease-standard),
     color var(--ui-duration-fast) var(--ui-ease-standard),
     box-shadow var(--ui-duration-fast) var(--ui-ease-standard);
 }
-.deck-tools button:hover:not(:disabled) {
-  color: var(--ui-accent-primary);
-  border-color: var(--ui-accent-primary);
-}
-.deck-tools button:disabled {
-  cursor: not-allowed;
-  opacity: 0.4;
-}
-.deck-tools .reserved {
-  color: var(--ui-accent-purple);
-}
-/* 据点群聊的 @ 提及按钮：品牌色描边，突出 @ 符号 */
+/* 据点群聊的 @ 提及按钮：哑光机械底座 + 品牌色 @ 符号 */
 .group-footer-tools {
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
 }
 .mention-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  height: 30px;
   min-height: 30px;
   padding: 0 10px;
   white-space: nowrap;
-  background: var(--ui-bg-surface);
-  color: var(--ui-accent-primary);
-  border: 1px solid var(--ui-accent-primary);
-  border-radius: 3px;
-  font-size: 11px;
-  font-weight: 800;
+  background: var(--mech-bg, var(--ui-bg-surface));
+  color: var(--ui-text-secondary);
+  border: 1px solid var(--mech-border, var(--ui-border-default));
+  border-radius: 0;
+  box-shadow: var(--mech-shadow, none);
+  font: 11px/1 var(--ui-font-pixel);
   transition:
     background-color var(--ui-duration-fast) var(--ui-ease-standard),
     border-color var(--ui-duration-fast) var(--ui-ease-standard),
-    color var(--ui-duration-fast) var(--ui-ease-standard),
-    box-shadow var(--ui-duration-fast) var(--ui-ease-standard);
+    color var(--ui-duration-fast) var(--ui-ease-standard);
 }
 .mention-btn:hover:not(:disabled) {
-  background: var(--ui-accent-primary-soft);
-  box-shadow: var(--ui-glow-pink);
+  background: color-mix(
+    in srgb,
+    var(--ui-accent-primary) 7%,
+    var(--mech-bg, var(--ui-bg-surface))
+  );
+  border-color: var(--ui-accent-primary);
+  color: var(--ui-accent-primary);
+}
+.mention-btn:active:not(:disabled) {
+  transform: translate(1px, 1px);
+  box-shadow: var(--mech-shadow-active, none);
 }
 .mention-btn:disabled {
   cursor: not-allowed;
   opacity: 0.4;
 }
 .mention-btn-at {
-  font-family: var(--font-pixel), monospace;
-  font-size: 13px;
+  color: var(--ui-accent-primary);
+  font-family: var(--ui-font-pixel);
+  font-size: 12px;
   line-height: 1;
-}
-[data-theme='dark'] .mention-btn {
-  border-color: var(--ui-accent-purple);
-  color: var(--ui-accent-purple);
-}
-[data-theme='dark'] .mention-btn:hover:not(:disabled) {
-  background: var(--ui-accent-purple-soft);
-  box-shadow: 0 0 12px rgba(139, 92, 246, 0.3);
 }
 .deck-actions {
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   margin-left: auto;
 }
+/* 普通对话已有 flex:1 工具轨与右侧状态组，操作组紧贴其右侧 */
+.deck-telemetry + .deck-actions {
+  margin-left: 0;
+}
 .deck-actions > button {
-  min-height: 32px;
-  gap: 7px;
-  padding: 0 12px;
-  border-radius: 6px;
+  min-height: 30px;
+  height: 30px;
+  gap: 6px;
+  padding: 0 11px;
+  border-radius: 0;
+  font-family: var(--ui-font-pixel);
   font-size: 11px;
   font-weight: 600;
   line-height: 1;
   cursor: pointer;
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--ui-text-inverse) 8%, transparent);
   transition:
     background-color var(--ui-duration-fast) var(--ui-ease-standard),
     border-color var(--ui-duration-fast) var(--ui-ease-standard),
     color var(--ui-duration-fast) var(--ui-ease-standard),
-    box-shadow var(--ui-duration-fast) var(--ui-ease-standard),
-    transform var(--ui-duration-instant) var(--ui-ease-standard);
+    box-shadow var(--ui-duration-fast) var(--ui-ease-standard);
+}
+.deck-actions > .record-btn {
+  width: 30px;
+  min-width: 30px;
+  padding: 0;
+  border: 1px solid var(--mech-border, var(--ui-border-default));
+  background: var(--mech-bg, var(--ui-bg-surface));
+  color: var(--ui-text-secondary);
+  box-shadow: var(--mech-shadow, none);
+}
+.deck-actions > .record-btn:hover:not(:disabled) {
+  border-color: var(--ui-accent-sky);
+  background: color-mix(in srgb, var(--ui-accent-sky) 7%, var(--mech-bg, var(--ui-bg-surface)));
+  color: var(--ui-accent-sky);
+}
+.deck-actions > .record-btn.is-recording {
+  border-color: var(--ui-danger);
+  background: var(--ui-danger-soft);
+  color: var(--ui-danger);
 }
 .deck-actions > button:active:not(:disabled) {
-  transform: translateY(1px);
-  box-shadow: none;
+  transform: translate(1px, 1px);
+  box-shadow: var(--mech-shadow-active, none);
 }
 .deck-actions > button:focus-visible {
   outline: 2px solid var(--ui-focus-color);
-  outline-offset: 3px;
+  outline-offset: 2px;
 }
 .deck-actions :deep(.pixel-icon) {
   flex-shrink: 0;
@@ -2836,244 +3215,388 @@ button {
   background: var(--ui-accent-primary);
   border-color: var(--ui-accent-primary);
   color: var(--ui-text-inverse);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    2px 2px 0 var(--mech-step, rgba(0, 0, 0, 0.28));
 }
 .send-btn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--ui-accent-primary) 88%, var(--ui-text-primary));
   border-color: var(--ui-accent-primary);
 }
 .send-btn--queue {
-  background: var(--ui-accent-primary-soft);
-  border-color: color-mix(in srgb, var(--ui-accent-primary) 30%, transparent);
+  background: var(--mech-bg, var(--ui-bg-surface));
+  border-color: color-mix(in srgb, var(--ui-accent-primary) 42%, var(--ui-border-default));
   color: var(--ui-accent-primary);
+  box-shadow: var(--mech-shadow, none);
 }
 .send-btn--queue:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--ui-accent-primary) 18%, var(--ui-bg-surface));
+  background: color-mix(
+    in srgb,
+    var(--ui-accent-primary) 10%,
+    var(--mech-bg, var(--ui-bg-surface))
+  );
   border-color: var(--ui-accent-primary);
 }
 .deck-actions .send-btn:disabled {
-  background: var(--ui-bg-surface-soft);
-  border-color: var(--ui-border-subtle);
+  background: var(--mech-bg-soft, var(--ui-bg-surface-soft));
+  border-color: var(--mech-divider, var(--ui-border-subtle));
   color: var(--ui-text-disabled);
   box-shadow: none;
   cursor: not-allowed;
 }
+.deck-actions .record-btn:disabled {
+  background: var(--mech-bg-soft, var(--ui-bg-surface-soft));
+  border-color: var(--mech-divider, var(--ui-border-subtle));
+  color: var(--ui-text-disabled);
+  box-shadow: none;
+  opacity: 0.65;
+  cursor: not-allowed;
+}
 .stop-btn {
   --ui-focus-color: var(--ui-danger);
-  border-color: color-mix(in srgb, var(--ui-danger) 30%, transparent);
-  background: var(--ui-danger-soft);
+  border-color: color-mix(in srgb, var(--ui-danger) 42%, var(--ui-border-default));
+  background: color-mix(in srgb, var(--ui-danger) 10%, var(--mech-bg, var(--ui-bg-surface)));
   color: var(--ui-danger);
+  box-shadow: var(--mech-shadow, none);
 }
 .stop-btn:hover {
   border-color: var(--ui-danger);
-  background: color-mix(in srgb, var(--ui-danger) 18%, var(--ui-bg-surface));
+  background: color-mix(in srgb, var(--ui-danger) 16%, var(--mech-bg, var(--ui-bg-surface)));
 }
 .stop-btn-mark {
   width: 9px;
   height: 9px;
   flex: 0 0 auto;
-  border-radius: 2px;
+  border-radius: 1px;
   background: currentColor;
 }
-.record-strip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 12px;
-  background: var(--ui-accent-red-soft);
-  color: var(--ui-danger);
-  font-size: 11px;
-}
-.record-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--ui-danger);
-  animation: pulse 1s infinite;
-}
+/* ── 会话心流展开卡片（硬朗哑光 HUD 检视器） ── */
 .flow-popover {
-  width: min(430px, calc(100% - 20px));
+  --flow-surface: #ffffff;
+  --flow-head-bg: #f6f8fb;
+  --flow-inset-bg: #eef1f6;
+  --flow-border: rgba(15, 23, 42, 0.14);
+  --flow-border-strong: rgba(15, 23, 42, 0.24);
+  --flow-key-bg: #ffffff;
+  --flow-key-hover: #f2f5fa;
+  --flow-step-shadow: rgba(15, 23, 42, 0.08);
+
+  --motion-origin: bottom right;
+  right: 10px;
+  width: min(440px, calc(100% - 20px));
   padding: 0;
   overflow: hidden;
-  border-top: 3px solid var(--ui-accent-purple);
+  border-radius: 0;
+  border: 1px solid var(--flow-border-strong);
+  border-top: 2px solid var(--ui-accent-purple);
+  background: var(--flow-surface);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    4px 4px 0 rgba(15, 23, 42, 0.12),
+    0 16px 36px rgba(15, 23, 42, 0.16);
 }
+
+[data-theme='dark'] .flow-popover {
+  --flow-surface: #161922;
+  --flow-head-bg: #12151e;
+  --flow-inset-bg: #0d1017;
+  --flow-border: rgba(255, 255, 255, 0.11);
+  --flow-border-strong: rgba(255, 255, 255, 0.22);
+  --flow-key-bg: #181b24;
+  --flow-key-hover: #202533;
+  --flow-step-shadow: rgba(0, 0, 0, 0.46);
+
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    4px 4px 0 rgba(0, 0, 0, 0.52),
+    0 18px 42px rgba(0, 0, 0, 0.56);
+}
+
 .flow-panel__head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--ui-border-default);
-  background: var(--ui-accent-purple-soft);
+  gap: 10px;
+  height: 40px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--flow-border);
+  background: var(--flow-head-bg);
 }
-.flow-panel__head > div {
+
+.flow-panel__title {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
+
+.flow-panel__emblem {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  border: 1px solid var(--flow-border);
+  border-left: 2px solid var(--ui-accent-purple);
+  background: color-mix(in srgb, var(--ui-accent-purple) 8%, var(--flow-inset-bg));
+  color: var(--ui-accent-purple);
+}
+
 .flow-panel__head strong {
   color: var(--ui-text-primary);
-  font-size: 12px;
+  font: 800 12.5px/1 var(--ui-font-pixel);
+  letter-spacing: 0.03em;
 }
-.flow-panel__head span {
-  color: var(--ui-text-tertiary);
-  font: 800 8px var(--ui-font-mono);
-}
+
 .flow-panel__actions {
   display: flex;
   align-items: center;
   gap: 5px;
 }
+
 .flow-panel__actions > button {
   display: grid;
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   place-items: center;
-  border: 1px solid var(--ui-border-default);
-  border-radius: var(--ui-radius-sm);
-  background: var(--ui-bg-surface);
-  color: var(--ui-accent-purple);
+  border: 1px solid var(--flow-border);
+  border-radius: 0;
+  background: var(--flow-key-bg);
+  box-shadow: 1px 1px 0 var(--flow-step-shadow);
+  color: var(--ui-text-secondary);
   cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
 }
+
 .flow-panel__actions > button:hover:not(:disabled) {
-  border-color: var(--ui-accent-purple);
-  background: var(--ui-accent-purple-soft);
+  border-color: var(--flow-border-strong);
+  background: var(--flow-key-hover);
+  color: var(--ui-text-primary);
 }
+
+.flow-panel__actions > button:active:not(:disabled) {
+  transform: translate(1px, 1px);
+  box-shadow: none;
+}
+
 .flow-panel__actions > button:focus-visible {
-  outline: 2px solid var(--ui-accent-primary);
-  outline-offset: 2px;
+  outline: 2px solid var(--ui-accent-sky);
+  outline-offset: 1px;
 }
+
 .flow-panel__actions > button:disabled {
-  opacity: 0.5;
+  opacity: 0.45;
   cursor: default;
 }
+
+.flow-panel__body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: min(420px, 58vh);
+  overflow-y: auto;
+  padding: 12px;
+}
+
 .flow-panel__empty {
   display: flex;
-  min-height: 90px;
+  flex-direction: column;
+  min-height: 112px;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: 9px;
+  padding: 18px 14px;
+  border: 1px solid var(--flow-border);
+  background-color: var(--flow-inset-bg);
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--ui-text-primary) 8%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 12px 12px;
   color: var(--ui-text-tertiary);
-  font-size: 10px;
+  font-size: 12px;
 }
+
+.flow-panel__empty-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--flow-border);
+  background: var(--flow-surface);
+  color: var(--ui-text-tertiary);
+}
+
 .flow-state-card {
-  margin: 10px;
-  border: 1px solid var(--ui-border-default);
-  background: var(--ui-bg-elevated);
-  box-shadow: 3px 3px 0 var(--ui-border-subtle);
+  border: 1px solid var(--flow-border);
+  background: var(--flow-surface);
+  box-shadow: 2px 2px 0 var(--flow-step-shadow);
 }
-.flow-state-card > header {
+
+.flow-state-card__head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 7px 9px;
-  border-bottom: 1px solid var(--ui-border-default);
+  gap: 10px;
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--flow-border);
+  background: var(--flow-head-bg);
 }
-.flow-state-card > header span {
+
+.flow-state-card__agent {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.flow-state-card__agent-icon {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  border: 1px solid var(--flow-border);
+  background: var(--flow-inset-bg);
   color: var(--ui-accent-purple);
-  font: 900 9px var(--ui-font-mono);
 }
-.flow-state-card > header b {
-  color: var(--ui-text-disabled);
-  font: 800 8px var(--ui-font-mono);
+
+.flow-state-card__agent strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ui-text-primary);
+  font: 700 12px/1.2 var(--ui-font-pixel);
 }
-.flow-state-card section {
-  padding: 9px;
-  border-bottom: 1px solid var(--ui-border-subtle);
+
+.flow-state-card__time {
+  flex-shrink: 0;
+  color: var(--ui-text-tertiary);
+  font: 500 11px/1 var(--ui-font-mono);
+  font-variant-numeric: tabular-nums;
 }
-.flow-state-card section small {
-  display: block;
-  margin-bottom: 5px;
+
+.flow-state-card__sections {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+}
+
+.flow-state-card__block {
+  padding: 9px 11px;
+  border: 1px solid var(--flow-border);
+  border-left: 2px solid var(--ui-accent-sky);
+  background: var(--flow-inset-bg);
+}
+
+.flow-state-card__block--private {
+  border-left-color: var(--ui-accent-purple);
+}
+
+.flow-state-card__block small {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 6px;
   color: var(--ui-accent-sky);
-  font: 800 8px var(--ui-font-mono);
-  letter-spacing: 0.08em;
+  font: 700 11px/1.2 var(--ui-font-pixel);
+  letter-spacing: 0.03em;
 }
-.flow-state-card__private small {
-  color: var(--ui-accent-purple) !important;
+
+.flow-state-card__block--private small {
+  color: var(--ui-accent-purple);
 }
-.flow-state-card section p {
-  max-height: 110px;
+
+.flow-state-card__block p {
+  max-height: 132px;
   margin: 0;
   overflow: auto;
-  color: var(--ui-text-secondary);
-  font-size: 10px;
-  line-height: 1.55;
+  color: var(--ui-text-primary);
+  font-size: 12.5px;
+  line-height: 1.6;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
-.flow-state-card__work {
-  border-left: 3px solid #8b5cf6;
-  background: color-mix(in srgb, #8b5cf6 7%, var(--ui-bg-elevated));
-}
-
-.flow-work-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 8px;
-  font-size: 10px;
+.flow-state-card__block p.is-placeholder {
   color: var(--ui-text-tertiary);
+  font-size: 12px;
 }
 
-.flow-work-meta button {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--ui-accent-purple, #8b5cf6);
-}
-.flow-state-card > footer {
+.flow-state-card__foot {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 9px;
-  background: var(--ui-bg-surface-soft);
+  justify-content: flex-end;
+  padding: 7px 10px;
+  border-top: 1px solid var(--flow-border);
+  background: var(--flow-head-bg);
 }
-.flow-state-card time {
-  color: var(--ui-text-disabled);
-  font: 7px var(--ui-font-mono);
-}
-.flow-state-card footer button {
+
+.flow-state-card__clear {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 4px 7px;
-  border: 1px solid var(--ui-danger);
-  background: var(--ui-danger-soft);
-  color: var(--ui-danger);
-  font-size: 8px;
-  font-weight: 800;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--flow-border);
+  border-radius: 0;
+  background: var(--flow-key-bg);
+  color: var(--ui-text-secondary);
+  font: 600 11px/1 var(--ui-font-pixel);
   cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
 }
-.flow-state-card footer button:disabled {
-  opacity: 0.4;
+
+.flow-state-card__clear:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--ui-danger) 55%, var(--flow-border-strong));
+  background: color-mix(in srgb, var(--ui-danger) 10%, var(--flow-key-bg));
+  color: var(--ui-danger);
+}
+
+.flow-state-card__clear:disabled {
+  opacity: 0.42;
   cursor: default;
 }
+
 .flow-panel__notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   margin: 0;
-  padding: 8px 10px;
-  border-top: 1px solid var(--ui-warning);
-  background: var(--ui-warning-soft);
-  color: var(--ui-warning);
-  font-size: 8px;
-}
-:global([data-theme='dark']) .flow-state-card {
-  background: color-mix(in srgb, var(--ui-accent-purple) 5%, var(--ui-bg-elevated));
-  box-shadow: 3px 3px 0 rgba(0, 0, 0, 0.36);
+  padding: 8px 12px;
+  border-top: 1px solid var(--flow-border);
+  background: var(--flow-head-bg);
+  color: var(--ui-text-tertiary);
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .deck-popover {
+  /* 自输入栏向上弹出 */
+  --motion-origin: bottom left;
+  --motion-pop-direction: 1;
   position: absolute;
   z-index: 20;
-  bottom: 50px;
+  bottom: 52px;
   width: min(360px, calc(100% - 20px));
   padding: 8px;
   background: var(--ui-bg-surface);
   border: 1px solid var(--ui-border-default);
-  border-radius: 4px;
+  border-radius: 2px;
   box-shadow: var(--ui-shadow-lg);
 }
 .command-popover {
   left: 10px;
+  /* 命令多、窗口矮时内部滚动，否则顶上的搜索框会顶出窗口。 */
+  max-height: min(520px, 70vh);
+  overflow-y: auto;
 }
 .command-popover input {
   width: 100%;
@@ -3111,21 +3634,21 @@ button {
   color: var(--ui-text-tertiary);
 }
 .tool-count {
-  margin-left: 2px;
+  margin-left: 1px;
   padding-left: 6px;
-  border-left: 1px solid var(--ui-border-default);
+  border-left: 1px solid var(--mech-divider, var(--ui-border-subtle));
   color: var(--ui-text-tertiary);
-  font: 800 8px var(--ui-font-mono);
+  font: 700 9.5px/1 var(--ui-font-mono);
 }
 .tool-popover {
   display: flex;
   flex-direction: column;
-  right: 10px;
+  left: 10px;
   width: min(430px, calc(100% - 20px));
   max-height: min(520px, 70vh);
   overflow: hidden;
   padding: 0;
-  border-radius: 0;
+  border-radius: 2px;
 }
 .tool-manager__head {
   display: flex;
@@ -3153,108 +3676,6 @@ button {
 .tool-manager__head b {
   color: var(--ui-accent-primary);
   font: 800 9px var(--ui-font-mono);
-}
-.execution-policy {
-  flex-shrink: 0;
-  padding: 10px;
-  border-bottom: 1px solid var(--ui-border-default);
-  background: var(--ui-bg-surface-soft);
-}
-.execution-policy__head,
-.execution-policy__head > span,
-.execution-policy__label {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-}
-.execution-policy__head {
-  justify-content: space-between;
-  margin-bottom: 8px;
-}
-.execution-policy__head > span {
-  color: var(--ui-text-secondary);
-  font-size: 10px;
-  font-weight: 800;
-}
-.execution-policy__head > small {
-  color: var(--ui-text-tertiary);
-  font-size: 9px;
-}
-.execution-policy__options {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
-}
-.execution-policy__option {
-  --policy-accent: var(--ui-accent-purple);
-  position: relative;
-  min-width: 0;
-  padding: 9px;
-  border: 1px solid var(--ui-border-default);
-  border-radius: 0;
-  background: var(--ui-bg-elevated);
-  color: var(--ui-text-secondary);
-  text-align: left;
-  cursor: pointer;
-  transition:
-    background 140ms ease,
-    border-color 140ms ease,
-    box-shadow 140ms ease;
-}
-.execution-policy__option.is-full {
-  --policy-accent: var(--ui-accent-pink);
-}
-.execution-policy__option:hover:not(:disabled) {
-  border-color: var(--policy-accent);
-  background: var(--ui-bg-hover);
-}
-.execution-policy__option.is-selected {
-  border-color: color-mix(in srgb, var(--policy-accent) 65%, var(--ui-border-default));
-  background: color-mix(in srgb, var(--policy-accent) 9%, var(--ui-bg-elevated));
-  box-shadow:
-    inset 2px 0 0 var(--policy-accent),
-    2px 2px 0 var(--ui-border-subtle);
-}
-.execution-policy__option.is-selected::after {
-  content: '';
-  position: absolute;
-  top: -1px;
-  left: -1px;
-  width: 5px;
-  height: 5px;
-  background: var(--policy-accent);
-}
-.execution-policy__option:focus-visible {
-  outline: 2px solid var(--policy-accent);
-  outline-offset: 2px;
-}
-.execution-policy__option:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-.execution-policy__label {
-  margin-bottom: 5px;
-}
-.execution-policy__label > :first-child {
-  color: var(--policy-accent);
-}
-.execution-policy__label strong {
-  flex: 1;
-  font-size: 11px;
-  font-weight: 800;
-}
-.execution-policy__marker {
-  display: grid;
-  width: 14px;
-  height: 14px;
-  place-items: center;
-  color: var(--policy-accent);
-}
-.execution-policy__option > small {
-  display: block;
-  color: var(--ui-text-tertiary);
-  font-size: 9px;
-  line-height: 1.5;
 }
 .tool-manager__head,
 .tool-manager__notice,
@@ -3473,9 +3894,6 @@ button {
 .deck--compact .deck-status .deck-chip:last-child {
   margin-left: auto;
 }
-.deck--compact .deck-footer {
-  align-items: flex-end;
-}
 /* 紧凑模式下 footer 仍保持同一条基线，避免会话工具计数把按钮顶偏。 */
 .deck--compact .deck-footer {
   align-items: center;
@@ -3491,64 +3909,9 @@ button {
   gap: 4px;
   overflow: visible;
 }
-/* / CMD 在紧凑下只显示图标 */
-.deck-tool-icon {
-  display: none;
-}
-.deck--compact .deck-tool-icon {
-  display: inline-flex;
-}
-.deck--compact .pixel-label {
-  display: none;
-}
-/* 工具按钮统一收窄为 30px 等宽图标钮 */
-.deck--compact .deck-tools > button,
-.deck--compact .deck-tools .image-mode-selector,
-.deck--compact .deck-tools .audio-input-selector {
+.deck--compact .deck-actions > button {
   width: 30px;
   min-width: 30px;
-  height: 30px;
-  padding: 0;
-  justify-content: center;
-  font-size: 0;
-  overflow: visible;
-  white-space: nowrap;
-}
-.deck--compact .deck-tools > button {
-  position: relative;
-}
-.deck--compact .deck-tools > button .tool-count {
-  position: absolute;
-  right: -3px;
-  bottom: -5px;
-  margin: 0;
-  padding: 1px 2px;
-  border: 1px solid var(--ui-border-default);
-  background: var(--ui-bg-surface);
-  color: var(--ui-accent-primary);
-  font-size: 7px;
-  line-height: 1;
-  letter-spacing: -0.04em;
-  transform: scale(0.82);
-  transform-origin: right bottom;
-}
-/* 选择器在窄工作区保持紧凑，弹层统一挂载到 body。 */
-.deck--compact .deck-tools > .image-mode-control {
-  display: inline-flex;
-  width: auto;
-  min-width: 0;
-  gap: 4px;
-}
-.deck--compact .deck-tools button :deep(.pixel-icon) {
-  flex-shrink: 0;
-  font-size: initial;
-}
-.deck--compact .image-mode-chevron {
-  display: none;
-}
-.deck--compact .deck-actions > button {
-  width: 34px;
-  min-width: 34px;
   padding: 0;
   justify-content: center;
 }
@@ -3561,31 +3924,21 @@ button {
     padding: 6px;
   }
   .deck-footer {
-    align-items: flex-end;
-  }
-  .deck-tools button {
-    padding: 0 6px;
-  }
-  .deck-tools button:not(:first-child) {
-    font-size: 0;
-  }
-  .deck-tools .deck-mode button {
-    font-size: 10px;
-  }
-  .deck-tools button :deep(.pixel-icon) {
-    font-size: initial;
+    align-items: center;
   }
   .deck-actions .action-label {
     display: none;
   }
   .deck-actions > button {
-    width: 34px;
-    min-width: 34px;
+    width: 30px;
+    min-width: 30px;
     padding: 0;
   }
 }
 [data-theme='dark'] .deck {
-  background: rgba(30, 27, 45, 0.92);
-  border-color: rgba(139, 92, 246, 0.25);
+  background: var(--app-panel-fill, rgba(20, 23, 31, 0.94));
+  border-color: var(--ui-border-default);
 }
 </style>
+
+<style scoped src="./input-toolbar.css"></style>

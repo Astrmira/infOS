@@ -16,16 +16,22 @@ import type { AttachmentSurfaceProps } from '@infos/shared'
 import PixelIcon from '../pixel/PixelIcon.vue'
 import ThinkingIndicator from './ThinkingIndicator.vue'
 import RunPulse from './RunPulse.vue'
+import MainReplyWaiting from './MainReplyWaiting.vue'
 import ChatRichText from './ChatRichText.vue'
 import ConversationSurface from '../compositor/ConversationSurface.vue'
 import { attachmentsApi } from '../../api/modules/attachmentsApi'
 import type { CompositorSurface } from '../../stores'
 import AgentStateHover from '../agent/AgentStateHover.vue'
+import UserAvatar from '../user/UserAvatar.vue'
 import ReplySelection from './ReplySelection.vue'
+import ExpressionActions from '../expression/ExpressionActions.vue'
+import ExpressionAnnotations from '../expression/ExpressionAnnotations.vue'
 
 export interface ChatMessage {
+  queuePreview?: boolean
+  executionRecord?: boolean
   id: string
-  role: 'user' | 'assistant' | 'system'
+  role: 'user' | 'assistant' | 'system' | 'tool'
   content: string
   spokenReply?: string
   /** 从原始转写中提取的 Thinking 内容。 */
@@ -43,6 +49,8 @@ export interface ChatMessage {
 }
 
 interface Props {
+  /** 由会话入口确认身份，不能将社交联系人的 user 消息套用本地用户头像。 */
+  isOwnerMessage?: boolean
   message: ChatMessage
   agentId?: string
   agentName?: string
@@ -50,12 +58,15 @@ interface Props {
   agentAvatarUrl?: string
   /** 是否显示编辑/删除等仅 desktop 支持的持久化操作。 */
   allowMutations?: boolean
+  /** 桌面对话中已保存的回复可作为新会话起点。 */
+  allowFork?: boolean
   /** 允许显示的持久化操作按钮（配合 allowMutations）。据点多角色场景通常只需删除。 */
   mutationActions?: Array<'edit' | 'delete'>
-  /** 删除按钮的悬浮提示（据点群聊为“删除消息”，桌面为“删除对话对”）。 */
+  /** 删除按钮的悬浮提示，具体范围由当前会话合同决定。 */
   deleteActionLabel?: string
   /** 系统消息视觉变体；旁白不复用普通系统提示样式。 */
   systemVariant?: 'default' | 'narration'
+  mainWaiting?: boolean
   isStreaming?: boolean
   /** 模型调用前自动 RAG 的实时阶段文案。 */
   progressLabel?: string
@@ -68,10 +79,12 @@ interface Props {
 }
 
 const props = withDefaults(defineProps<Props>(), {
+  isOwnerMessage: false,
   agentName: '助手',
   agentId: '',
   agentAvatarUrl: '',
   allowMutations: true,
+  allowFork: false,
   mutationActions: () => ['edit' as const, 'delete' as const],
   deleteActionLabel: '删除对话对',
   systemVariant: 'default',
@@ -85,11 +98,14 @@ const props = withDefaults(defineProps<Props>(), {
 const emit = defineEmits<{
   edit: [msg: ChatMessage]
   deletePair: [id: string]
+  fork: [id: string]
   copy: [content: string]
   /** TTS 播放/停止切换 */
   ttsPlay: [msg: ChatMessage]
 }>()
 
+const mainWaiting = computed(() => props.mainWaiting ||
+  Boolean(props.message.surface?.processCollapsed && props.message.surface.state === 'open'))
 const isThinkingExpanded = ref(false)
 const generationStats = computed(() => props.message.surface?.generationStats)
 const generationRate = computed(() => {
@@ -202,6 +218,7 @@ function formatTime(ts?: number): string {
   <div
     v-else-if="message.role === 'user'"
     class="msg-row msg-row-user"
+    :class="{ 'msg-row-user--owner': isOwnerMessage }"
     :data-message-id="message.id"
     :data-surface-id="message.surface?.surfaceId"
   >
@@ -213,6 +230,7 @@ function formatTime(ts?: number): string {
           :surface="message.surface"
           display-mode="content"
         />
+        <span v-else-if="message.queuePreview">{{ message.content }}</span>
         <span v-else>{{ __t('ui.chat', '消息 Surface 不可用') }}</span>
         <span v-if="message.timestamp" class="msg-user-time">
           {{ formatTime(message.timestamp) }}
@@ -284,6 +302,7 @@ function formatTime(ts?: number): string {
         </button>
       </div>
     </div>
+    <UserAvatar v-if="isOwnerMessage" :size="36" />
   </div>
 
   <!-- 助手消息 -->
@@ -296,7 +315,7 @@ function formatTime(ts?: number): string {
   >
     <!-- 头像 -->
     <AgentStateHover
-      class="msg-avatar"
+      class="msg-avatar agent-portrait"
       :agent-id="agentId || message.senderId || message.surface?.principalId"
       :agent-name="agentName"
     >
@@ -310,7 +329,18 @@ function formatTime(ts?: number): string {
       <div class="msg-assistant-header">
         <span class="msg-assistant-name">{{ agentName }}</span>
         <span class="msg-time">{{ formatTime(message.timestamp) }}</span>
-        <div class="msg-actions">
+        <button
+          v-if="!mainWaiting && allowMutations && mutationActions.includes('delete')"
+          class="msg-action-btn msg-action-btn-danger"
+          type="button"
+          :aria-label="deleteActionLabel"
+          :title="deleteActionLabel"
+          @click="emit('deletePair', message.id)"
+        >
+          <PixelIcon name="trash" size="xs" />
+        </button>
+        <div v-if="!mainWaiting" class="msg-actions">
+          <ExpressionActions :message="message" :agent-id="agentId" :streaming="isStreaming" />
           <!-- TTS 播放按钮（ playMessage） -->
           <button
             v-if="message.role === 'assistant' && message.spokenReply && !isStreaming"
@@ -352,19 +382,21 @@ function formatTime(ts?: number): string {
             <PixelIcon name="edit" size="xs" />
           </button>
           <button
-            v-if="allowMutations && mutationActions.includes('delete')"
-            class="msg-action-btn msg-action-btn-danger"
-            :title="deleteActionLabel"
-            @click="emit('deletePair', message.id)"
+            v-if="allowFork && /^\d+$/.test(message.id) && !isStreaming"
+            type="button"
+            class="msg-action-btn"
+            :title="__t('ui.chat', '从此处新建会话')"
+            :aria-label="__t('ui.chat', '从此处新建会话')"
+            @click="emit('fork', message.id)"
           >
-            <PixelIcon name="trash" size="xs" />
+            <PixelIcon name="git-branch" size="xs" />
           </button>
         </div>
       </div>
 
       <!-- Thinking 折叠入口：放在气泡侧边，不干扰正文阅读。 -->
       <button
-        v-if="message.thinkingContent"
+        v-if="!mainWaiting && message.thinkingContent"
         class="msg-thinking-toggle"
         :class="{ 'msg-thinking-toggle--active': isThinkingExpanded }"
         :title="isThinkingExpanded ? __t('ui.chat', '收起碎碎念') : __t('ui.chat', '展开碎碎念')"
@@ -375,12 +407,11 @@ function formatTime(ts?: number): string {
         <PixelIcon :name="isThinkingExpanded ? 'chevron-up' : 'chevron-down'" size="xs" />
       </button>
 
-      <div v-if="message.thinkingContent && isThinkingExpanded" class="msg-thinking-panel">
+      <div v-if="!mainWaiting && message.thinkingContent && isThinkingExpanded" class="msg-thinking-panel">
         <div class="msg-thinking-panel-header">
           <div>
             <span class="msg-thinking-signal" />
-            <span>THINK TRACE</span>
-            <small>LOCAL ONLY</small>
+            <span>{{ __t('ui.chat', '思考轨迹') }}</span>
           </div>
           <button type="button" :title="__t('ui.chat', '复制碎碎念')" @click="copyThinking">
             <PixelIcon name="copy" size="xs" />
@@ -399,8 +430,10 @@ function formatTime(ts?: number): string {
         </div>
       </div>
 
-      <!-- 消息体 -->
+      <MainReplyWaiting v-if="mainWaiting" />
       <ReplySelection
+        v-else
+        :agent-id="agentId || message.senderId || message.surface?.principalId"
         class="msg-bubble msg-bubble-assistant"
         :streaming="isStreaming"
         :identity="message.id"
@@ -420,9 +453,10 @@ function formatTime(ts?: number): string {
         <ThinkingIndicator v-else-if="isStreaming" :name="agentName" :label="progressLabel" />
         <div v-else class="msg-surface-missing">{{ __t('ui.chat', '消息 Surface 不可用') }}</div>
       </ReplySelection>
+      <ExpressionAnnotations v-if="!mainWaiting" :message="message" :agent-id="agentId" :streaming="isStreaming" />
       <Transition name="generation-stats">
         <div
-          v-if="!isStreaming && message.surface?.state === 'committed' && generationStats"
+          v-if="!mainWaiting && !isStreaming && message.surface?.state === 'committed' && generationStats"
           class="msg-generation-stats"
           :title="generationHint"
           :aria-label="__t('ui.chat', '本次对话输出统计')"
@@ -462,7 +496,7 @@ function formatTime(ts?: number): string {
   border-left: 2px solid color-mix(in srgb, var(--ui-accent-purple) 40%, transparent);
   background: color-mix(in srgb, var(--ui-accent-purple) 5%, transparent);
   color: var(--ui-text-secondary);
-  font-family: var(--font-mono, monospace);
+  font-family: var(--ui-font-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   line-height: 1.5;
@@ -739,12 +773,16 @@ function formatTime(ts?: number): string {
   width: 100%;
   min-width: 0;
   margin-bottom: 10px;
-  animation: fade-in-up 0.3s ease-out;
+  /* 入场使用公共动效；ChatContainer 只让最后两条播放，切换会话时不会整页一起动 */
+  animation: motion-rise-in var(--motion-duration-slow) var(--motion-ease-out) backwards;
 }
 .msg-row-user {
   align-items: flex-start;
   min-height: 0;
   justify-content: flex-end;
+}
+.msg-row-user--owner {
+  gap: 12px;
 }
 .msg-user-container {
   position: relative;
@@ -918,14 +956,18 @@ function formatTime(ts?: number): string {
 /* :global 保证主题根节点不会被 scoped 属性限制。 */
 :global(:root),
 :global([data-theme='light']) {
-  --user-bubble-bg: #f8f7fb;
-  --user-bubble-text: #302d3a;
-  --user-bubble-border: #e3dfe9;
-  --user-bubble-border-hover: #d6cfdf;
-  --user-bubble-accent: #b888d1;
-  --user-bubble-time: #8b8493;
-  --user-bubble-shadow: 0 1px 2px rgba(46, 39, 58, 0.06);
-  --user-bubble-shadow-hover: 0 3px 10px rgba(46, 39, 58, 0.09);
+  --user-bubble-bg: #f8f7fd;
+  --user-bubble-text: #221f2e;
+  --user-bubble-border: rgba(109, 92, 148, 0.22);
+  --user-bubble-border-hover: rgba(109, 92, 148, 0.34);
+  --user-bubble-accent: #8b5cf6;
+  --user-bubble-time: #6d6882;
+  --user-bubble-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 1px 3px rgba(15, 23, 42, 0.055);
+  --user-bubble-shadow-hover:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    0 4px 12px rgba(46, 39, 58, 0.09);
 }
 
 :global([data-theme='dark']) {
@@ -949,9 +991,9 @@ function formatTime(ts?: number): string {
   position: relative;
   padding: 14px 18px 14px 20px;
   background: var(--ui-bg-surface);
-  border: 1px solid var(--ui-border-subtle);
+  border: 1px solid var(--ui-border-default);
   border-radius: var(--ui-radius-sm);
-  box-shadow: var(--ui-shadow-sm);
+  box-shadow: var(--ui-card-dual-shadow, var(--ui-shadow-sm));
   font-size: 14px;
   line-height: 1.9;
   display: flex;
@@ -982,55 +1024,24 @@ function formatTime(ts?: number): string {
   box-shadow: var(--ui-shadow-md);
 }
 
-/* 头像: 像素边框仅用于 AI 头像(品牌锚点) */
+/* 消息头像沿用共享相框，仅保留紧凑尺寸与状态标识。 */
 .msg-avatar {
   width: 36px;
   height: 36px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: linear-gradient(135deg, var(--ui-accent-sky), var(--ui-accent-purple));
-  color: white;
-  font-weight: 900;
-  font-size: 14px;
-  position: relative;
-  border-radius: 4px;
-  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.2);
-  /* 像素边框 */
-  box-shadow:
-    -2px 0 0 0 var(--color-moe-cocoa),
-    2px 0 0 0 var(--color-moe-cocoa),
-    0 -2px 0 0 var(--color-moe-cocoa),
-    0 2px 0 0 var(--color-moe-cocoa);
-  transition: all var(--ui-duration-fast);
-}
-
-[data-theme='dark'] .msg-avatar {
-  box-shadow:
-    -2px 0 0 0 var(--ui-accent-purple),
-    2px 0 0 0 var(--ui-accent-purple),
-    0 -2px 0 0 var(--ui-accent-purple),
-    0 2px 0 0 var(--ui-accent-purple),
-    0 0 10px rgba(167, 139, 250, 0.3);
-}
-
-.msg-avatar-image {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  image-rendering: auto;
+  padding: 1px;
 }
 
 .msg-avatar-status {
   position: absolute;
-  bottom: -1px;
-  right: -1px;
-  width: 10px;
-  height: 10px;
+  z-index: 2;
+  bottom: -3px;
+  right: -3px;
+  width: 8px;
+  height: 8px;
   background: var(--ui-success);
   border: 2px solid var(--ui-bg-surface);
-  border-radius: 50%;
+  border-radius: 0;
+  pointer-events: none;
 }
 
 .msg-avatar-text {
@@ -1043,15 +1054,16 @@ function formatTime(ts?: number): string {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 26px;
-  padding: 0 9px;
-  margin: 0 0 2px 4px;
-  background: var(--ui-bg-surface-soft);
-  border: 1px dashed rgba(139, 92, 246, 0.3);
-  border-radius: var(--ui-radius-xs);
+  height: 28px;
+  padding: 0 10px;
+  margin: 0 0 3px 4px;
+  background: color-mix(in srgb, var(--ui-accent-purple-soft) 36%, var(--ui-bg-surface));
+  border: 1px solid color-mix(in srgb, var(--ui-accent-purple) 28%, var(--ui-border-default));
+  border-left: 2px solid var(--ui-accent-purple);
+  border-radius: 2px;
   color: var(--ui-accent-purple);
-  font-family: var(--font-mono);
-  font-size: 10px;
+  font-family: var(--ui-font-pixel);
+  font-size: 11px;
   font-weight: 700;
   cursor: pointer;
   transition: all var(--ui-duration-fast);
@@ -1060,17 +1072,16 @@ function formatTime(ts?: number): string {
 .msg-thinking-toggle:hover,
 .msg-thinking-toggle--active {
   background: var(--ui-accent-purple-soft);
-  border-style: solid;
-  box-shadow: 0 0 14px rgba(139, 92, 246, 0.11);
+  border-color: color-mix(in srgb, var(--ui-accent-purple) 52%, var(--ui-border-default));
 }
 
 .msg-thinking-panel {
-  margin: 0 0 4px 4px;
+  margin: 0 0 6px 4px;
   overflow: hidden;
   background: var(--ui-bg-surface-soft);
-  border: 1px solid rgba(139, 92, 246, 0.16);
-  border-left: 3px solid var(--ui-accent-purple);
-  border-radius: var(--ui-radius-sm);
+  border: 1px solid color-mix(in srgb, var(--ui-accent-purple) 24%, var(--ui-border-default));
+  border-left: 2px solid var(--ui-accent-purple);
+  border-radius: 2px;
   animation: thinking-reveal var(--ui-duration-normal) var(--ui-ease-standard);
 }
 
@@ -1078,14 +1089,13 @@ function formatTime(ts?: number): string {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 20px;
-  padding: 8px 10px;
+  gap: 16px;
+  padding: 7px 10px;
   border-bottom: 1px solid var(--ui-border-subtle);
-  color: var(--ui-text-tertiary);
-  font-family: var(--font-pixel);
-  font-size: 9px;
-  letter-spacing: 0.1em;
-  background: linear-gradient(90deg, var(--ui-accent-purple-soft), var(--ui-accent-sky-soft));
+  color: var(--ui-text-secondary);
+  font-family: var(--ui-font-pixel);
+  font-size: 11px;
+  background: color-mix(in srgb, var(--ui-accent-purple-soft) 42%, var(--ui-bg-surface));
 }
 
 .msg-thinking-panel-header > div,
@@ -1104,7 +1114,7 @@ function formatTime(ts?: number): string {
   color: var(--ui-accent-purple);
   background: var(--ui-bg-surface);
   border: 1px solid var(--ui-border-subtle);
-  font: 700 9px var(--font-pixel);
+  font: 700 9px var(--ui-font-pixel);
   cursor: pointer;
 }
 .msg-thinking-signal {
@@ -1149,7 +1159,7 @@ function formatTime(ts?: number): string {
   color: var(--ui-accent-purple);
   background: var(--ui-bg-surface);
   border: 1px solid color-mix(in srgb, var(--ui-accent-purple) 28%, transparent);
-  font: 700 9px var(--font-mono);
+  font: 700 9px var(--ui-font-mono);
 }
 
 .msg-internal-only {
@@ -1191,7 +1201,7 @@ function formatTime(ts?: number): string {
 }
 .msg-internal-only strong {
   color: var(--ui-text-primary);
-  font: 800 11px var(--font-pixel);
+  font: 800 11px var(--ui-font-pixel);
 }
 .msg-internal-only small {
   margin-top: 2px;
@@ -1203,7 +1213,7 @@ function formatTime(ts?: number): string {
   color: var(--ui-accent-purple);
   background: var(--ui-bg-surface);
   border: 1px solid color-mix(in srgb, var(--ui-accent-purple) 28%, transparent);
-  font: 700 9px var(--font-pixel);
+  font: 700 9px var(--ui-font-pixel);
   cursor: pointer;
 }
 
@@ -1255,7 +1265,7 @@ function formatTime(ts?: number): string {
   font-size: 12px;
   font-weight: 800;
   color: var(--ui-accent-primary);
-  font-family: var(--font-pixel);
+  font-family: var(--ui-font-pixel);
   letter-spacing: 0.08em;
 }
 
@@ -1280,6 +1290,7 @@ function formatTime(ts?: number): string {
 
 .msg-actions {
   display: flex;
+  align-items: center;
   gap: 4px;
   opacity: 0;
   transition: opacity var(--ui-duration-fast);
@@ -1458,23 +1469,12 @@ function formatTime(ts?: number): string {
   left: 0;
   background: var(--ui-bg-surface);
   padding: 0 6px;
-  font-family: var(--font-pixel);
+  font-family: var(--ui-font-pixel);
   font-size: 9px;
   color: var(--ui-text-tertiary);
   letter-spacing: 0.12em;
   /* 纯装饰标签，禁止拦截工具卡片展开点击 */
   pointer-events: none;
-}
-
-@keyframes fade-in-up {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
 }
 
 @keyframes cursor-blink {

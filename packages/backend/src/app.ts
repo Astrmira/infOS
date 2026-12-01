@@ -1,4 +1,16 @@
+import { createExpressionRouter } from './routers/expression.router'
 import { t as __t } from './lib/i18n'
+import { createHomeRouter } from './routers/home.router'
+import { AppError } from './lib/appError'
+import { createRuntimeDebugRouter } from './routers/runtimeDebug.router'
+import { createResourceVersionsRouter } from './routers/resourceVersions.router'
+import { ResourceVersions } from '@infos/shared/resource-versions'
+import { createPackagesRouter } from './routers/packages.router'
+import { isPackageWebUiFileRequest } from './routers/packageWebUi.router'
+import { createAchievementsRouter } from './routers/achievements.router'
+import { createUserAvatarRouter } from './routers/userAvatar.router'
+import { createThemeRouter } from './routers/theme.router'
+import { createBackupRouter, isBackupDownloadRequest } from './routers/backup.router'
 /**
  * Hono 应用入口
  *
@@ -22,6 +34,7 @@ import { requestLogger } from './middleware/requestLogger'
 import { createAuthMiddleware, DEFAULT_PUBLIC_PATHS } from './middleware/auth'
 import { HtmlPreviewService } from './services/attachment/htmlPreviewService'
 import { createHtmlPreviewRouter } from './routers/htmlPreview.router'
+import { createBrowserObserverRouter } from './routers/browserObserver.router'
 import { createHealthRouter } from './routers/health.router'
 import { createMetricsRouter } from './routers/metrics.router'
 import { createIntegrationsRouter } from './routers/integrations.router'
@@ -95,6 +108,8 @@ export function createApp(ctx: AppContext) {
         path === '/api/health/' ||
         path === '/api/client-access' ||
         path.startsWith('/api/client-access/') ||
+        isBackupDownloadRequest(c.req.method, path) ||
+        isPackageWebUiFileRequest(c.req.method, path) ||
         (!path.startsWith('/api/') && !path.startsWith('/ws') && path !== '/metrics')
       const identity = publicPath ? undefined : ctx.clientAccess.authenticate(c.req.raw)
       if (!publicPath && !identity)
@@ -158,22 +173,39 @@ export function createApp(ctx: AppContext) {
     })
     app.route('/api/client-access', createClientAccessRouter(ctx.clientAccess))
   } else {
-    app.use(
-      '*',
-      createAuthMiddleware({
-        token: apiToken,
-        publicPaths: [
-          ...DEFAULT_PUBLIC_PATHS,
-          '/applications/arca',
-          '/applications/pictoria',
-          '/html-previews',
-        ],
-      }),
+    const legacyAuth = createAuthMiddleware({
+      token: apiToken,
+      publicPaths: [
+        ...DEFAULT_PUBLIC_PATHS,
+        '/applications/arca',
+        '/applications/pictoria',
+        '/html-previews',
+      ],
+    })
+    app.use('*', (c, next) =>
+      isBackupDownloadRequest(c.req.method, c.req.path) ||
+      isPackageWebUiFileRequest(c.req.method, c.req.path)
+        ? next()
+        : legacyAuth(c, next),
     )
   }
 
   // ── 全局错误处理 ──
   app.onError(errorHandler)
+  app.use('/api/*', async (c, next) => {
+    const path = c.req.path
+    const readOnly = ['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)
+    const backupControl =
+      path === '/api/backups' ||
+      path.startsWith('/api/backups/') ||
+      path === '/api/distributed/snapshot'
+    const release = !readOnly && !backupControl ? ctx.backupService?.beginWrite() : undefined
+    try {
+      await next()
+    } finally {
+      release?.()
+    }
+  })
 
   // ── 健康检查 (白名单，无需鉴权) ──
   app.route('/api/health', createHealthRouter(ctx.logQueryService))
@@ -200,22 +232,70 @@ export function createApp(ctx: AppContext) {
       createArcaUiRouter(new StaticAssetService(ctx.pictoria.controller.uiRoot), 'pictoria'),
     )
   app.route('/api/applications', createApplicationsRouter(ctx))
+  if (ctx.expression)
+    app.route(
+      '/api/expression',
+      createExpressionRouter(
+        ctx.expression.store,
+        (request) => ctx.clientAccess?.authenticate(request),
+        { workspace: ctx.promptWorkspace, compiler: ctx.contextCompiler },
+      ),
+    )
   app.route('/api/chat', createChatRouter(ctx))
+  app.route('/api/achievements', createAchievementsRouter(ctx))
+  if (ctx.home)
+    app.route(
+      '/api/home',
+      createHomeRouter(
+        ctx.home,
+        (request) => ctx.clientAccess?.authenticate(request),
+        async (scope) => {
+          const thread = await ctx.threadService.getThread(scope.sessionId)
+          if (
+            !thread ||
+            thread.status !== 'active' ||
+            thread.agentId !== scope.agentId ||
+            thread.channel !== 'desktop'
+          )
+            throw new AppError('FORBIDDEN')
+        },
+      ),
+    )
   const htmlPreviews =
     ctx.htmlPreviewService ??
     new HtmlPreviewService(ctx.resourceService, ctx.attachmentService, ctx.threadService)
   app.route('/html-previews', createHtmlPreviewRouter(htmlPreviews))
   app.route('/api/attachments', createAttachmentRouter(ctx, htmlPreviews))
+  app.route('/api/browser-observer', createBrowserObserverRouter(ctx))
   app.route('/api/memories', createMemoryRouter(ctx))
   app.route('/api/knowledge', createKnowledgeRouter(ctx))
   app.route('/api/configs', createConfigRouter(ctx))
   app.route('/api/models', createModelRouter(ctx))
   app.route('/api/system', createSystemRouter(ctx))
+  app.route('/api/system/user-avatar', createUserAvatarRouter(ctx))
+  app.route('/api/themes', createThemeRouter(ctx))
   app.route('/api/tarot', createTarotRouter(ctx))
   app.route('/api/integrations', createIntegrationsRouter(ctx))
+  app.route(
+    '/api/packages',
+    createPackagesRouter(
+      ctx.packageManagement,
+      ctx.packageUi,
+      ctx.packageAssets,
+      ctx.packageWebUi,
+      (request) => ctx.clientAccess?.authenticate(request),
+    ),
+  )
   app.route('/api/distributed', createDistributedRouter(ctx))
+  if (ctx.backupService)
+    app.route('/api/backups', createBackupRouter(ctx.backupService, ctx.clientAccess))
   app.route('/api/agents', createAgentRouter(ctx))
   app.route('/api/runtime', createRuntimeRouter(ctx))
+  app.route('/api/runtime-debug', createRuntimeDebugRouter(ctx.runtimeDebug))
+  app.route(
+    '/api/resource-versions',
+    createResourceVersionsRouter(new ResourceVersions(ctx.pathResolver.getRoot('@data')!)),
+  )
   app.route('/api/approvals', createApprovalRouter(ctx))
   app.route('/api/agent-inputs', createAgentInputRouter(ctx))
   app.route('/api/surfaces', createSurfaceRouter(ctx))

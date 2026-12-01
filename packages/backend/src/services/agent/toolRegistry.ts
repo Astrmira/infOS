@@ -36,6 +36,9 @@ export type ToolHandler = (
  * - source/sessionId: 保留向后兼容，新代码请用 threadId/channel
  */
 export interface ToolContext {
+  conversation?: import('@infos/shared').ConversationActions
+  requestedBy?: 'user' | 'agent'
+  browserScope?: import('@infos/shared').AgentBrowserScope
   /** 消息来源（向后兼容，等价于 channel） */
   source: string
   /** Agent ID */
@@ -46,8 +49,12 @@ export interface ToolContext {
   threadId: string
   /** AIOS: 对话通道（desktop/companion/social/group） */
   channel: string
+  sceneRoomId?: string
+  sceneSourceMessageId?: number
   /** 当前对话轮次 ID，文件变更快照按此绑定。 */
   pairId?: string
+  generation?: number
+  characterStateVersion?: { revision: number }
   /** 当前函数调用 ID，用于审计轮内具体工具操作。 */
   toolCallId?: string
   /** 当前 ReAct/任务的取消信号，长时工具必须主动监听。 */
@@ -73,6 +80,8 @@ export interface ToolContext {
   deadline?: string
   /** 本次敏感调用获执行模式或审批授权；不得跨调用持久化或复用。 */
   approvedSensitiveAction?: boolean
+  /** 本次调用经宿主确认的只读查询；不代表用户审批，不得跨调用复用。 */
+  readOnlyTerminal?: import('../execution/readOnlyTerminal').ReadOnlyTerminalGrant
   /** 纯读取/搜索工具可访问设备路径；不表示用户批准过写入越界。 */
   deviceReadScope?: boolean
   /** 本次调用获越界访问授权；不得跨调用持久化。 */
@@ -81,6 +90,8 @@ export interface ToolContext {
 
 /** 注册的工具 */
 interface RegisteredTool {
+  /** 调试贡献只属于启用它的桌面会话，不进入全局工具菜单。 */
+  runtimeScope?: { threadId: string; agentId: string }
   definition: ToolDefinition
   handler: ToolHandler
   /** 允许的 source 模式 (空=全部允许) */
@@ -94,13 +105,17 @@ interface RegisteredTool {
 export class ToolRegistry {
   private readonly definitionProviders = new Map<
     string,
-    (definition: ToolDefinition, agentId: string) => Promise<ToolDefinition>
+    (definition: ToolDefinition, agentId: string, threadId?: string) => Promise<ToolDefinition>
   >()
 
   /** 每次模型请求按调用者生成工具文档，不把其他角色的步骤说明写入全局定义。 */
   registerDefinitionProvider(
     name: string,
-    provider: (definition: ToolDefinition, agentId: string) => Promise<ToolDefinition>,
+    provider: (
+      definition: ToolDefinition,
+      agentId: string,
+      threadId?: string,
+    ) => Promise<ToolDefinition>,
   ): () => void {
     if (this.definitionProviders.has(name)) throw new Error('工具文档提供者重复注册')
     this.definitionProviders.set(name, provider)
@@ -112,11 +127,18 @@ export class ToolRegistry {
   async resolveDefinitions(
     definitions: ToolDefinition[],
     agentId: string,
+    threadId?: string,
   ): Promise<ToolDefinition[]> {
     return Promise.all(
       definitions.map(async (definition) => {
         const provider = this.definitionProviders.get(definition.name)
-        return provider ? provider(structuredClone(definition), agentId) : definition
+        if (!provider) return definition
+        // 每次从注册原件生成说明，保留本轮门控信息，不能以上次加工结果继续追加。
+        const original = this.tools.get(definition.name)?.definition
+        const base = original
+          ? { ...definition, description: original.description, parameters: original.parameters }
+          : definition
+        return provider(structuredClone(base), agentId, threadId)
       }),
     )
   }
@@ -135,13 +157,14 @@ export class ToolRegistry {
     definition: ToolDefinition,
     handler: ToolHandler,
     allowedSources?: string[],
-    options?: { chatEnabled?: boolean },
+    options?: { chatEnabled?: boolean; runtimeScope?: { threadId: string; agentId: string } },
   ): void {
     this.tools.set(definition.name, {
       definition,
       handler,
       allowedSources,
       chatEnabled: options?.chatEnabled === true,
+      runtimeScope: options?.runtimeScope,
     })
     logger.debug(__t('logs.agent', '工具已注册: {0}', [definition.name]))
   }
@@ -153,6 +176,15 @@ export class ToolRegistry {
 
   isChatEnabled(name: string): boolean {
     return this.tools.get(name)?.chatEnabled === true
+  }
+
+  isRuntimeScoped(name: string): boolean {
+    return !!this.tools.get(name)?.runtimeScope
+  }
+
+  isVisibleTo(name: string, agentId: string, threadId?: string): boolean {
+    const scope = this.tools.get(name)?.runtimeScope
+    return !scope || (scope.agentId === agentId && scope.threadId === threadId)
   }
 
   setChatEnabled(name: string, enabled: boolean): void {

@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import electronEnvironment from './electron-environment.cjs'
+import { runDevelopmentSessions } from '../electron/shared/developmentRestart.mjs'
 
 const { electronProcessEnvironment } = electronEnvironment
 
@@ -30,6 +31,8 @@ async function prepareWindowsRuntime(sourceOverride) {
   const sourceExe = path.resolve(sourceOverride || electronRequire('electron'))
   const sourceInfo = await fs.stat(sourceExe)
   const packageInfo = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'))
+  // Windows 通知按 EXE 的 ProductName 命名开始菜单链接，不能与正式版共用。
+  const developmentProductName = `${packageInfo.productName} [dev]`
   const icon = path.join(root, 'public/system-icons/pero.ico')
   const iconDigest = createHash('sha256')
     .update(await fs.readFile(icon))
@@ -37,12 +40,12 @@ async function prepareWindowsRuntime(sourceOverride) {
   const fingerprint = createHash('sha256')
     .update(
       JSON.stringify({
-        revision: 2,
+        revision: 3,
         root,
         sourceExe,
         size: sourceInfo.size,
         modified: sourceInfo.mtimeMs,
-        name: packageInfo.productName,
+        name: developmentProductName,
         version: packageInfo.version,
         iconDigest,
       }),
@@ -89,10 +92,10 @@ async function prepareWindowsRuntime(sourceOverride) {
         packageInfo.productName,
         '--set-version-string',
         'ProductName',
-        packageInfo.productName,
+        developmentProductName,
         '--set-version-string',
         'InternalName',
-        'PeroperoChat',
+        'PeroperoChatDevelopment',
         '--set-version-string',
         'OriginalFilename',
         executableName,
@@ -129,24 +132,15 @@ async function main() {
   const vitePackage = require.resolve('electron-vite/package.json')
   const cli = path.join(path.dirname(vitePackage), 'bin/electron-vite.js')
   const args = [cli, 'dev', '--config', 'electron.vite.config.ts', ...process.argv.slice(2)]
-  const child = spawn(process.execPath, args, {
-    cwd: root,
-    env,
-    stdio: 'inherit',
-    windowsHide: true,
-  })
-  child.once('error', (error) => {
-    console.error(__t('scripts.dev-electron', '[桌面启动] 启动失败：{0}', [error.message]))
-    process.exitCode = 1
-  })
-  child.once('exit', (code) => {
-    process.exitCode = code ?? 1
-  })
+  env.INFOS_DEV_RESTART_MANAGED = '1'
+  let child
   let stopping = false
+  const handlers = new Map()
   for (const signal of ['SIGINT', 'SIGTERM']) {
-    process.once(signal, () => {
-      if (stopping || !child.pid || child.exitCode !== null) return
+    const handler = () => {
+      if (stopping) return
       stopping = true
+      if (!child?.pid || child.exitCode !== null) return
       if (process.platform === 'win32') {
         execFile(
           'taskkill.exe',
@@ -155,7 +149,28 @@ async function main() {
           () => {},
         )
       } else child.kill(signal)
-    })
+    }
+    handlers.set(signal, handler)
+    process.once(signal, handler)
+  }
+  try {
+    process.exitCode = await runDevelopmentSessions(
+      () =>
+        new Promise((resolve, reject) => {
+          child = spawn(process.execPath, args, {
+            cwd: root,
+            env,
+            stdio: 'inherit',
+            windowsHide: true,
+          })
+          child.once('error', reject)
+          child.once('close', (code) => resolve(code ?? 1))
+        }),
+      () => stopping,
+      () => console.log(__t('scripts.dev-electron', '[桌面启动] 正在重启开发客户端及页面服务……')),
+    )
+  } finally {
+    for (const [signal, handler] of handlers) process.off(signal, handler)
   }
 }
 

@@ -6,6 +6,8 @@ import { createMcpRouter } from '@infos/backend/routers/mcp.router'
 import { createVoiceRouter as rawcreateVoiceRouter } from '@infos/backend/routers/voice.router'
 import { createSchedulerRouter } from '@infos/backend/routers/scheduler.router'
 import { ApplicationRealmManager } from '@infos/backend/applications/applicationRealm'
+import { ApplicationToolManager } from '@infos/backend/applications/applicationToolManager'
+import type { ApplicationAdapterManifest } from '@infos/shared'
 import { ToolRegistry } from '@infos/backend/services/agent/toolRegistry'
 
 afterEach(() => vi.useRealTimers())
@@ -46,7 +48,11 @@ describe('AgentRouter', () => {
       realm.registerTool(definition('social_public_entry'), async () => '公开入口', {
         hostProjection: true,
       })
-      const router = createAgentRouter({ toolRegistry, applicationRealms } as never)
+      const router = createAgentRouter({
+        toolRegistry,
+        applicationRealms,
+        applicationTools: new ApplicationToolManager(),
+      } as never)
       try {
         const response = await router.request(`http://test/tools${query}`)
         expect(response.status).toBe(200)
@@ -63,6 +69,48 @@ describe('AgentRouter', () => {
       }
     },
   )
+
+  it('只列出已启动子应用的工具并标明来源，未上线的声明不出现', async () => {
+    const toolRegistry = new ToolRegistry()
+    const applicationRealms = new ApplicationRealmManager(toolRegistry)
+    const applicationTools = new ApplicationToolManager()
+    const realm = applicationRealms.register({
+      realmId: 'demo',
+      appId: 'demo',
+      principalId: 'application:demo',
+      instanceId: 'test',
+    })
+    const projection = (name: string) => ({
+      name,
+      endpointId: 'main',
+      operation: 'do',
+      audience: 'host_agent' as const,
+      availability: 'while_ready' as const,
+      invocation: 'invoke' as const,
+      description: '子应用工具',
+      parameters: { type: 'object', properties: {} },
+      display: { label: name },
+    })
+    const declaration = applicationTools.declare(realm, {
+      id: 'demo',
+      name: 'Demo',
+      toolProjections: [projection('demo_online'), projection('demo_offline')],
+    } as unknown as ApplicationAdapterManifest)
+    declaration.online('demo_online', async () => 'ok')
+    const router = createAgentRouter({ toolRegistry, applicationRealms, applicationTools } as never)
+    try {
+      const response = await router.request('http://test/tools')
+      const body = (await response.json()) as {
+        data: Array<{ name: string; channels: string[]; source?: unknown }>
+      }
+      const source = { kind: 'application', appId: 'demo', appName: 'Demo' }
+      expect(body.data).toEqual([
+        expect.objectContaining({ name: 'demo_online', source, channels: ['desktop'] }),
+      ])
+    } finally {
+      await realm.dispose()
+    }
+  })
 
   function createCtx() {
     const agent = createAgent()
@@ -115,6 +163,8 @@ describe('AgentRouter', () => {
         ),
         getWritableCapabilitiesPath: vi.fn(() => '/tmp/pero-capabilities.yaml'),
       },
+      threadService: { getMainThread: vi.fn().mockResolvedValue({ id: 'main' }) },
+      cleanupDeletedAgent: vi.fn(),
       strongholdService: {
         ensureAgentLocation: vi.fn(() => Promise.resolve({ agentId: 'pero', roomId: 'living' })),
       },
@@ -356,6 +406,7 @@ describe('MemoryRouter', () => {
       },
       privacyDeletionService: { deleteMemory: vi.fn(async () => {}) },
       threadRepo: {
+        memorySource: vi.fn().mockResolvedValue({ available: true, withdrawn: false, revised: false, messages: [{ id: 1, role: 'user', content: '原始消息', pairId: 'pair-1' }] }),
         findMessagesByPairIds: vi.fn(() =>
           Promise.resolve([
             {
@@ -459,7 +510,7 @@ describe('MemoryRouter', () => {
 
   it('来源消息已删除时应返回available=false且不返回原文', async () => {
     const ctx = createCtx()
-    ctx.threadRepo.findMessagesByPairIds.mockResolvedValueOnce([])
+    ctx.threadRepo.memorySource.mockResolvedValueOnce({ available: false, withdrawn: true, revised: false, messages: [] })
     const router = createMemoryRouter(ctx as never)
 
     const source = await readJson(await router.request('http://test/event-1/source'))
@@ -474,9 +525,23 @@ describe('MemoryRouter', () => {
     expect((await router.request('http://test/', { method: 'POST' })).status).toBe(404)
     expect((await router.request('http://test/import', { method: 'POST' })).status).toBe(404)
     expect((await router.request('http://test/search', { method: 'POST' })).status).toBe(404)
-    expect((await router.request('http://test/event-1', { method: 'DELETE' })).status).toBe(200)
-    expect(ctx.privacyDeletionService.deleteMemory).toHaveBeenCalledWith('event-1', false)
+    expect((await router.request('http://test/event-1?deleteSource=true', { method: 'DELETE' })).status).toBe(200)
+    expect(ctx.privacyDeletionService.deleteMemory).toHaveBeenCalledWith('event-1')
     expect(ctx.eventMemoryService.archive).not.toHaveBeenCalled()
+  })
+
+  it('批量删除忽略旧来源删除参数，只向清理服务传递记忆标识', async () => {
+    const ctx = createCtx()
+    const router = createMemoryRouter(ctx as never)
+
+    const response = await router.request('http://test/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: ['event-1', 'event-2'], action: 'delete', deleteSource: true }),
+    })
+
+    expect(response.status).toBe(200)
+    expect(ctx.privacyDeletionService.deleteMemory.mock.calls).toEqual([['event-1'], ['event-2']])
   })
 })
 
@@ -653,6 +718,7 @@ describe('VoiceRouter', () => {
       voice: 'alloy',
       speed: 1,
       format: 'mp3',
+      signal: expect.any(AbortSignal),
     })
     expect(await readJson(asr)).toMatchObject({
       code: 'OK',

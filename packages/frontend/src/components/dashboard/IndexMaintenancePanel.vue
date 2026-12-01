@@ -10,8 +10,14 @@ import {
 import { useAgentStore, useNotificationStore } from '../../stores'
 import { getApiBaseUrl } from '../../api/transport'
 import { PButton, PCard, PixelIcon, PSelect } from '../pixel'
+import type { IndexMaintenanceDiagnostic } from '@infos/shared'
 
-const props = defineProps<{ socialAgentId?: string }>()
+const props = defineProps<{
+  socialAgentId?: string
+  candidateModel?: string
+  candidateDimension?: number
+  activationRevision?: number
+}>()
 const agents = useAgentStore()
 const notification = useNotificationStore()
 const selectedAgent = ref(agents.activeAgentId)
@@ -22,7 +28,23 @@ const failedAvatars = ref(new Set<string>())
 let timer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 let loading = false
+let refreshPending = false
 const social = computed(() => props.socialAgentId !== undefined)
+const pendingActivation = computed(
+  () =>
+    status.value &&
+    ((props.candidateModel !== undefined && props.candidateModel.trim() !== status.value.model) ||
+      (props.candidateDimension !== undefined &&
+        props.candidateDimension !== status.value.dimension)),
+)
+const rebuildDisabled = computed(
+  () =>
+    submitting.value ||
+    !status.value ||
+    status.value.busy ||
+    Boolean(status.value.configurationError) ||
+    Boolean(pendingActivation.value),
+)
 const target = computed(() => (social.value ? props.socialAgentId : selectedAgent.value))
 const names: Record<IndexScope, string> = {
   main: '主记忆',
@@ -80,6 +102,35 @@ const job = computed(() =>
     )
     .at(-1),
 )
+const jobIssues = computed(
+  () => job.value?.results?.filter((item) => item.error || item.warnings?.length) ?? [],
+)
+const phases: Record<string, string> = {
+  drain: '等待在途操作',
+  build: '构建新索引',
+  'close-candidate': '关闭候选库',
+  validate: '校验新索引',
+  'close-active': '关闭原索引',
+  publish: '发布新索引',
+  rollback: '回滚原索引',
+  cleanup: '清理旧文件',
+  access: '访问索引',
+  snapshot: '捕获快照',
+  rebuild: '重建索引',
+}
+function diagnosticText(value: IndexMaintenanceDiagnostic, depth = 0): string {
+  const phase = phases[value.phase]
+    ? __t('ui.index-maintenance', phases[value.phase]!)
+    : value.phase
+  return [
+    `${phase} · ${value.code}`,
+    value.path,
+    value.message,
+    ...(depth < 4 ? (value.causes ?? []).map((cause) => diagnosticText(cause, depth + 1)) : []),
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
 const stateNames: Record<string, string> = {
   queued: '排队中',
   running: '重建中',
@@ -94,7 +145,11 @@ const stateNames: Record<string, string> = {
 }
 
 async function refresh() {
-  if (loading || disposed) return
+  if (disposed) return
+  if (loading) {
+    refreshPending = true
+    return
+  }
   loading = true
   try {
     const result = await maintenanceApi.indexes()
@@ -106,7 +161,10 @@ async function refresh() {
     if (!disposed) error.value = cause instanceof Error ? cause.message : '索引状态加载失败'
   } finally {
     loading = false
-    if (!disposed)
+    if (!disposed && refreshPending) {
+      refreshPending = false
+      void refresh()
+    } else if (!disposed)
       timer = setTimeout(
         () => {
           void refresh()
@@ -116,7 +174,7 @@ async function refresh() {
   }
 }
 async function rebuild(scope: IndexScope | 'all', agentId = target.value) {
-  if (submitting.value || status.value?.busy) return
+  if (rebuildDisabled.value) return
   submitting.value = true
   try {
     await maintenanceApi.reindex(agentId || undefined, scope)
@@ -136,6 +194,13 @@ watch(target, () => {
   if (timer) clearTimeout(timer)
   void refresh()
 })
+watch(
+  () => props.activationRevision,
+  () => {
+    if (timer) clearTimeout(timer)
+    void refresh()
+  },
+)
 watch(agentProfiles, (profiles) => {
   if (selectedAgent.value && !profiles.has(selectedAgent.value))
     selectedAgent.value = profiles.has(agents.activeAgentId) ? agents.activeAgentId : ''
@@ -158,8 +223,12 @@ onUnmounted(() => {
           {{ social ? __t('ui.settings', '社交图谱维护') : __t('ui.settings', '索引维护') }}
         </h4>
         <p v-if="status">
-          {{ status.model || __t('ui.settings', '未配置向量模型') }} · {{ status.dimension }}
-          {{ __t('ui.settings', '维') }}
+          {{
+            __t('ui.index-maintenance', '已生效：{0} · {1} 维。修改表单不会自动切换索引。', [
+              status.model || __t('ui.settings', '未配置向量模型'),
+              status.dimension,
+            ])
+          }}
         </p>
       </div>
       <PSelect v-if="!social" v-model="selectedAgent" :options="choices" size="sm" teleport />
@@ -167,7 +236,7 @@ onUnmounted(() => {
         v-else
         size="sm"
         variant="secondary"
-        :disabled="submitting || status?.busy || !target"
+        :disabled="rebuildDisabled || !target"
         @click="rebuild('social')"
       >
         {{ __t('ui.settings', '重建图谱') }}
@@ -179,6 +248,14 @@ onUnmounted(() => {
           ? __t('ui.settings', '重建社交检索索引，保留摘要与关系。')
           : __t('ui.settings', '保留记忆和原文，按当前模型重建索引。')
       }}
+    </p>
+    <p v-if="pendingActivation" class="index-warning" role="status">
+      {{
+        __t('ui.index-maintenance', '填写的模型或维度尚未生效，请先保存并激活配置，再重建索引。')
+      }}
+    </p>
+    <p v-if="status?.configurationError" class="index-warning" role="alert">
+      {{ status.configurationError }}
     </p>
     <p v-if="status && !status.embeddingAvailable" class="index-warning">
       {{ __t('ui.settings', '未配置 Embedding，主记忆和文档仅建立文本索引。') }}
@@ -215,7 +292,7 @@ onUnmounted(() => {
               class="index-source-icon"
               aria-hidden="true"
             />
-            <span>{{ names[item.scope] }}</span>
+            <span>{{ __t('ui.settings', names[item.scope]) }}</span>
             <span v-if="item.agentId" class="index-agent-name">· {{ item.agentName }}</span>
           </strong>
           <small
@@ -225,7 +302,7 @@ onUnmounted(() => {
             }"
           >
             {{
-              item.error ||
+              (item.maintenance ? __t('ui.index-maintenance', '索引维护中') : item.error) ||
               (!item.exists
                 ? __t('ui.settings', '未建立')
                 : __t('ui.settings', '{0} 维 · {1} 节点', [
@@ -237,6 +314,22 @@ onUnmounted(() => {
               {{ __t('ui.settings', '· 待重建') }}
             </span>
           </small>
+          <details v-if="item.diagnostic || item.warnings?.length" class="index-diagnostics">
+            <summary>
+              {{
+                __t(
+                  'ui.index-maintenance',
+                  item.diagnostic ? '查看维护详情' : '索引可用，部分清理待重试',
+                )
+              }}
+            </summary>
+            <pre v-if="item.diagnostic" class="index-warning">{{
+              diagnosticText(item.diagnostic)
+            }}</pre>
+            <pre v-for="(warning, index) in item.warnings" :key="index">{{
+              diagnosticText(warning)
+            }}</pre>
+          </details>
         </div>
       </div>
       <PButton
@@ -244,7 +337,7 @@ onUnmounted(() => {
         class="index-rebuild"
         size="sm"
         variant="ghost"
-        :disabled="submitting || status?.busy"
+        :disabled="rebuildDisabled"
         @click="rebuild(item.scope, item.agentId)"
       >
         {{ __t('ui.settings', '重建') }}
@@ -252,19 +345,45 @@ onUnmounted(() => {
     </div>
     <div v-if="!social" class="index-footer">
       <small>{{ __t('ui.settings', '主记忆和文档重建可能产生 Embedding 调用。') }}</small>
-      <PButton
-        size="sm"
-        variant="secondary"
-        :disabled="submitting || status?.busy"
-        @click="rebuild('all')"
-      >
+      <PButton size="sm" variant="secondary" :disabled="rebuildDisabled" @click="rebuild('all')">
         {{ __t('ui.settings', '重建全部') }}
       </PButton>
     </div>
     <div v-if="job" class="index-progress" role="status" aria-live="polite">
-      <span>{{ stateNames[job.state] ?? job.state }} · {{ job.completed }}/{{ job.total }}</span>
-      <progress :value="job.completed" :max="Math.max(1, job.total)" />
-      <small v-if="job.error" class="index-warning">{{ job.error }}</small>
+      <span>
+        {{ __t('ui.settings', stateNames[job.state] ?? job.state) }} ·
+        {{
+          __t('ui.index-maintenance', '已处理 {0}/{1} · 成功 {2} · 失败 {3}', [
+            job.processed ?? job.completed,
+            job.total,
+            job.completed,
+            job.failed ?? 0,
+          ])
+        }}
+      </span>
+      <progress :value="job.processed ?? job.completed" :max="Math.max(1, job.total)" />
+      <small v-if="job.error && !jobIssues.some((item) => item.error)" class="index-warning">
+        {{ job.error }}
+      </small>
+      <details v-if="jobIssues.length" class="index-diagnostics">
+        <summary>{{ __t('ui.index-maintenance', '查看维护详情') }}</summary>
+        <div
+          v-for="item in jobIssues"
+          :key="`${item.scope}:${item.agentId ?? ''}`"
+          class="index-issue"
+        >
+          <strong>
+            {{ __t('ui.settings', names[item.scope]) }}
+            <template v-if="item.agentId">
+              · {{ agentProfiles.get(item.agentId)?.name ?? item.agentId }}
+            </template>
+          </strong>
+          <pre v-if="item.error" class="index-warning">{{ diagnosticText(item.error) }}</pre>
+          <pre v-for="(warning, index) in item.warnings" :key="index">{{
+            diagnosticText(warning)
+          }}</pre>
+        </div>
+      </details>
     </div>
   </PCard>
 </template>
@@ -289,7 +408,7 @@ onUnmounted(() => {
 .index-header p,
 .index-hint {
   margin: 6px 0;
-  color: var(--text-muted);
+  color: var(--ui-text-tertiary);
   font-size: 11px;
 }
 .index-header :deep(.p-select) {
@@ -322,7 +441,7 @@ onUnmounted(() => {
   flex: 0 0 38px;
   display: grid;
   place-items: center;
-  border-radius: 10px;
+  border-radius: var(--ui-radius-md);
   color: var(--index-accent);
   border: 1px solid color-mix(in srgb, var(--index-accent) 24%, transparent);
   background: color-mix(in srgb, var(--index-accent) 9%, transparent);
@@ -365,7 +484,7 @@ onUnmounted(() => {
 .index-row small {
   display: block;
   margin-top: 4px;
-  color: var(--text-muted);
+  color: var(--ui-text-tertiary);
   font-size: 11px;
 }
 .index-footer {
@@ -373,7 +492,7 @@ onUnmounted(() => {
   padding-top: 12px;
 }
 .index-footer small {
-  color: var(--text-muted);
+  color: var(--ui-text-tertiary);
   font-size: 11px;
 }
 .index-warning {
@@ -392,5 +511,27 @@ onUnmounted(() => {
   width: 100%;
   height: 5px;
   accent-color: var(--color-sky-400, #38bdf8);
+}
+.index-diagnostics {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.index-diagnostics summary {
+  cursor: pointer;
+  color: var(--color-amber-400, #d4a35a);
+}
+.index-issue {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-left: 2px solid var(--border-color);
+  background: var(--bg-secondary, transparent);
+}
+.index-diagnostics pre {
+  margin: 6px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  line-height: 1.7;
 }
 </style>

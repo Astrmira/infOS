@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PackageSlot from '../integrations/PackageSlot.vue'
 import { t as __t } from '../../i18n/index'
 
 import { copyClientText } from '../../lib/clientPlatform'
@@ -24,22 +25,32 @@ import {
 } from 'vue'
 import ConversationSurface from '../compositor/ConversationSurface.vue'
 import SurfaceTransition from '../motion/SurfaceTransition.vue'
-import MessageBubble from './MessageBubble.vue'
+import MotionSkeleton from '../motion/MotionSkeleton.vue'
+import ThreadMessageBubble from './ThreadMessageBubble.vue'
+import { continuesSpeaker } from '../../stores/mainConversationTimeline'
+import { isLocalOwnerMessage } from '../../lib/userMessageIdentity'
 import InputBar from './InputBar.vue'
 import ConversationQueue from './ConversationQueue.vue'
 import { useConversationQueue } from '../../composables/chat/useConversationQueue'
 import { queueErrorMessage } from '../../composables/chat/queueFeedback'
+import { takeEnvironmentEvents } from '../../composables/useEnvironmentEvents'
+import { useUnseenMessages } from '../../composables/chat/useUnseenMessages'
+import { ensureUsableModel } from '../../composables/chat/sendModelGuard'
 import ThreadTodo from './ThreadTodo.vue'
 import DesktopControlStatus from '../desktop/DesktopControlStatus.vue'
+import BrowserObserver from './BrowserObserver.vue'
 import CommandOverlay from './CommandOverlay.vue'
 import AgentWorkBadge from './AgentWorkBadge.vue'
 import ConversationRewindDialog from './ConversationRewindDialog.vue'
 import PixelIcon from '../pixel/PixelIcon.vue'
+import PDialog from '../pixel/PDialog.vue'
 import type { ChatMessage as BubbleMessage } from './MessageBubble.vue'
 import type { ActiveCommand } from './CommandOverlay.vue'
 import { useChatScroll, useMessageVisibility } from '../../composables'
 import { useChat } from '../../composables/chat/useChat'
 import { useConversationRewind } from '../../composables/chat/useConversationRewind'
+import { useChatVirtualList } from '../../composables/chat/useChatVirtualList'
+import { useMainReplyArrival } from '../../composables/chat/useMainReplyArrival'
 import {
   useThreadStore,
   useNotificationStore,
@@ -49,11 +60,13 @@ import {
 } from '../../stores'
 import { logger } from '../../lib/logger'
 import { chatApi } from '../../api/modules/chatApi'
+import { threadsApi } from '../../api/modules/threadsApi'
 import type { ChatWorkspaceContext } from '../../api/modules/chatApi'
 import { voiceApi } from '../../api/modules/voiceApi'
 import type { AttachmentInfo } from '../../api/modules/attachmentsApi'
 import type { ChatMessage as StoredMessage } from '../../stores/useThreadStore'
 import { listen } from '../../utils/ipcAdapter'
+import { useFileDrop } from '../../composables/chat/useFileDrop'
 
 export interface Props {
   switching?: boolean
@@ -111,12 +124,10 @@ function observeInputArea() {
   })
   inputResizeObserver.observe(inputAreaRef.value)
 }
-const bubbleMessageCache = new WeakMap<object, BubbleMessage>()
 let scrollFrame: number | null = null
 
 // ── 对话管道 (F3: 真实 SSE 流) ──
 const {
-  messages: chatMessages,
   isGenerating,
   isLoadingHistory,
   historyError,
@@ -126,7 +137,17 @@ const {
 
 const threadStore = useThreadStore()
 const queue = useConversationQueue()
+const messages = computed(() => queue.hasPending.value || queue.snapshot.value.items.some(item => item.input.supplementTo)
+  ? threadStore.timelineWithQueue(queue.snapshot.value) : threadStore.timelineMessages)
 const inputBarRef = ref<InstanceType<typeof InputBar> | null>(null)
+const fileDrop = useFileDrop({
+  enabled: () => !!inputBarRef.value && !props.switching && !threadStore.navigationTarget,
+  files: async (files) => {
+    await inputBarRef.value?.uploadFiles(files)
+  },
+  directory: () =>
+    notif.toast(__t('ui.attachments', '请拖入文件，文件夹请先压缩'), { type: 'warning' }),
+})
 const restoringQueueDraft = ref(false)
 const returnedWorkspaceContext = ref<ChatWorkspaceContext | undefined>()
 const draftWarnings = new Set<string>()
@@ -182,7 +203,7 @@ watch(
 )
 const resumingDesktop = ref(false)
 const desktopPause = computed(() => {
-  const last = chatMessages.value.at(-1)
+  const last = messages.value.at(-1)
   return last?.role === 'assistant' ? last.executionPause : undefined
 })
 async function resumeDesktopTask(input: { threadId?: string; callId: string }) {
@@ -216,6 +237,37 @@ const rewind = useConversationRewind()
 const approvalStore = useApprovalStore()
 const playingMsgId = ref<string | null>(null)
 const isLoadingAudio = ref(false)
+const forkingMessageId = ref<string | null>(null)
+
+async function handleFork(id: string): Promise<void> {
+  if (forkingMessageId.value || isGenerating.value || props.switching ||
+    threadStore.navigationTarget || !threadStore.threadId || !/^\d+$/.test(id)) return
+  const sourceThreadId = threadStore.threadId
+  const agentId = props.agentId
+  forkingMessageId.value = id
+  try {
+    const response = await threadsApi.fork(sourceThreadId, Number(id))
+    const thread = response.data?.thread
+    if (!thread) throw new Error(__t('ui.chat', '新建分支失败，请稍后重试'))
+    emit('completed')
+    // 用户已切换会话时只保留新分支，避免迟到响应抢走当前页面。
+    if (!disposed && props.agentId === agentId && threadStore.threadId === sourceThreadId &&
+      !threadStore.navigationTarget && !props.switching) {
+      const result = await threadStore.loadThreadMessages(thread.id, agentId)
+      if (result.status === 'failed') {
+        notif.toast(__t('ui.chat', '分支已创建，请从会话列表打开'), { type: 'warning' })
+        return
+      }
+    }
+    notif.toast(__t('ui.chat', '分支会话已创建'), { type: 'success' })
+  } catch (error) {
+    notif.toast(error instanceof Error ? error.message : __t('ui.chat', '新建分支失败，请稍后重试'), {
+      type: 'error',
+    })
+  } finally {
+    forkingMessageId.value = null
+  }
+}
 const excludedContext = ref({ file: false, terminal: false, selection: false })
 const includedContext = computed<ChatWorkspaceContext | undefined>(() => {
   const source = returnedWorkspaceContext.value ?? props.workspaceContext
@@ -241,10 +293,11 @@ watch(
   },
 )
 let messageAudioContext: AudioContext | null = null
+let messageAudioAbort: AbortController | null = null
 let messageAudioSource: AudioBufferSourceNode | null = null
 let audioRequest = 0
 const interactionSurfaces = computed(() =>
-  [...compositor.surfaces.values()].filter(
+  compositor.interactionSurfaces().filter(
     (surface) =>
       surface.scopeId === `conversation:${threadStore.threadId || props.threadId}` &&
       !surface.messageId,
@@ -259,19 +312,6 @@ watch(
   () => restoreProjection(),
 )
 
-// ── 消息原始转写 ──
-function extractThinking(rawContent?: string | null): string | undefined {
-  if (!rawContent) return undefined
-  const blocks: string[] = []
-  const pattern = /<(selfMinding|think|thinking|thought)(?:\s[^>]*)?>\s*([\s\S]*?)\s*<\/\1>/gi
-  let match: RegExpExecArray | null
-  while ((match = pattern.exec(rawContent)) !== null) {
-    const content = match[2]?.trim()
-    if (content) blocks.push(content)
-  }
-  return blocks.length > 0 ? blocks.join('\n\n') : undefined
-}
-
 // 生成结束时通知外层刷新会话列表。
 watch(isGenerating, (generating, wasGenerating) => {
   if (!generating && wasGenerating) emit('completed')
@@ -282,32 +322,6 @@ watch(isGenerating, (generating, wasGenerating) => {
 const activeCommand = ref<ActiveCommand | null>(null)
 
 // ── 消息列表 ──
-
-/** 映射消息 Shell；所有可见富内容统一从 Compositor Surface 读取。 */
-const messages = computed<BubbleMessage[]>(() => {
-  return chatMessages.value.map((m) => {
-    const surface = m.surfaceId ? compositor.get(m.surfaceId) : undefined
-    const cached = bubbleMessageCache.get(m)
-    if (cached && cached.surface === surface) return cached
-    const hasThinkingSurface = surface?.nodes.some((node) => node.kind === 'thinking') ?? false
-    const mapped: BubbleMessage = {
-      id: m.id,
-      role: m.role as 'user' | 'assistant' | 'system',
-      content: m.content ?? '',
-      thinkingContent:
-        m.role === 'assistant' && !hasThinkingSurface ? extractThinking(m.rawContent) : undefined,
-      timestamp: m.timestamp ? new Date(m.timestamp).getTime() : undefined,
-      outputTokens: m.outputTokens,
-      spokenReply: m.spokenReply,
-      senderId: m.senderId,
-      ragFailureTrace: m.ragFailureTrace,
-      surface,
-      imageTranscription: m.imageTranscription,
-    }
-    bubbleMessageCache.set(m, mapped)
-    return mapped
-  })
-})
 
 const messageCount = computed(() => messages.value.length)
 
@@ -321,6 +335,26 @@ const { showScrollDown, scrollToBottom, isAtBottom, observeContent, unobserveCon
       !props.focusRequest ||
       focusedRequest === props.focusRequest.revision + ':' + props.focusRequest.messageId,
   )
+
+const { virtualizer, rows: virtualRows, bottomSpace, measureRow } = useChatVirtualList({
+  container: containerRef,
+  messages,
+  scope: () => `${props.agentId}:${threadStore.threadId}`,
+  renderKey: (id) => String(threadStore.renderKey(id)),
+  generating: isGenerating,
+  playingMessage: playingMsgId,
+  following: isAtBottom,
+  scrollToBottom,
+})
+
+useMainReplyArrival(
+  containerRef,
+  () => threadStore.threadKind === 'main' && !props.switching && !threadStore.navigationTarget
+    ? `${props.agentId}:${threadStore.threadId}:${threadStore.threadGeneration}`
+    : undefined,
+  messages,
+)
+const hasUnseenMessages = useUnseenMessages(messages, isAtBottom)
 let focusingMessage = false
 let focusedRequest = ''
 let disposed = false
@@ -334,7 +368,9 @@ async function focusRequestedMessage(): Promise<void> {
   if (focusedRequest === key) return
   focusingMessage = true
   isAtBottom.value = false
-  const stillRequested = () => !disposed && props.focusRequest === target
+  const ownerThread = threadStore.threadId
+  const stillRequested = () =>
+    !disposed && props.focusRequest === target && threadStore.threadId === ownerThread
   try {
     while (
       stillRequested() &&
@@ -344,8 +380,15 @@ async function focusRequestedMessage(): Promise<void> {
       const added = await threadStore.loadOlderMessages()
       if (!added) break
     }
+    const targetIdx = messages.value.findIndex((message) => message.id === target.messageId)
     await nextTick()
     if (!stillRequested()) return
+    if (targetIdx !== -1) {
+      virtualizer.value.scrollToIndex(targetIdx, { align: 'center' })
+      await nextTick()
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      if (!stillRequested()) return
+    }
     const element = [
       ...(containerRef.value?.querySelectorAll<HTMLElement>('[data-message-id]') ?? []),
     ].find((item) => item.dataset.messageId === target.messageId)
@@ -375,10 +418,18 @@ watch(
 
 // ── IntersectionObserver 不可见消息暂停 ──
 
-const { observe, unobserve } = useMessageVisibility(containerRef, (element, visible) => {
-  const surfaceId = element.dataset.surfaceId
-  if (surfaceId) compositor.setSuspended(surfaceId, !visible)
-})
+const { observe, unobserve } = useMessageVisibility(
+  containerRef,
+  undefined,
+  (changes) => {
+    const updates: Array<readonly [string, boolean]> = []
+    for (const [element, visible] of changes) {
+      const surfaceId = element.dataset.surfaceId
+      if (surfaceId) updates.push([surfaceId, !visible] as const)
+    }
+    if (updates.length) compositor.setSuspendedBatch(updates)
+  },
+)
 
 function getComponentRootElement(event: unknown): Element | null {
   if (event instanceof Element) return event
@@ -403,23 +454,9 @@ function onBubbleUnmounted(event: unknown) {
 }
 
 async function loadOlderWithAnchor(): Promise<void> {
-  const container = containerRef.value
-  if (!container || !threadStore.hasMoreHistory || threadStore.isLoadingOlderHistory) return
-  const previousHeight = container.scrollHeight
-  const previousTop = container.scrollTop
-  const ownerThread = threadStore.threadId
-  const anchor = [...container.querySelectorAll<HTMLElement>('[data-message-id]')].find(
-    (element) => element.offsetTop + element.offsetHeight >= previousTop,
-  )
-  const anchorOffset = anchor ? anchor.offsetTop - previousTop : 0
-  const added = await threadStore.loadOlderMessages()
-  if (!added || ownerThread !== threadStore.threadId || disposed) return
-  const userMoved = Math.abs(container.scrollTop - previousTop) > 2
-  await nextTick()
-  if (userMoved) return
-  // 原消息作为锚点，避免尾部同步增长被误计为头部新增历史的高度。
-  if (anchor?.isConnected) container.scrollTop = anchor.offsetTop - anchorOffset
-  else container.scrollTop = previousTop + container.scrollHeight - previousHeight
+  if (!containerRef.value || !threadStore.hasMoreHistory || threadStore.isLoadingOlderHistory) return
+  // TanStack 按稳定消息身份维护补页锚点，等待期间以用户的实际阅读位置为准。
+  await threadStore.loadOlderMessages()
 }
 
 function handleMessageScroll(): void {
@@ -427,7 +464,8 @@ function handleMessageScroll(): void {
   scrollFrame = requestAnimationFrame(() => {
     scrollFrame = null
     const container = containerRef.value
-    if (container?.scrollTop !== undefined && container.scrollTop < 240) {
+    if (container && container.scrollTop < 320 && !focusingMessage &&
+      !isLoadingHistory.value && !props.switching && !threadStore.navigationTarget) {
       void loadOlderWithAnchor()
     }
   })
@@ -443,9 +481,10 @@ async function handleSend(
   text: string,
   _mentions: string[],
   attachmentIds: string[],
-  _attachments: AttachmentInfo[],
+  attachments: AttachmentInfo[],
   imageMode: 'auto' | 'native' | 'relay',
   complete: (success: boolean) => void,
+  nextTurn = false,
 ) {
   if (props.switching || threadStore.navigationTarget) {
     complete(false)
@@ -473,14 +512,30 @@ async function handleSend(
     return
   }
   const requestThreadId = threadStore.threadId
-  const success = await queue.enqueue({
-    threadId: requestThreadId,
-    agentId: requestAgentId,
-    content: text,
-    attachmentIds,
-    imageMode,
-    workspaceContext,
-  })
+  // 没有可用模型时直接提示并把文字留在输入框；检查期间切走会话也不再发送。
+  if (
+    !(await ensureUsableModel(requestThreadId)) ||
+    threadStore.threadId !== requestThreadId ||
+    props.agentId !== requestAgentId
+  ) {
+    complete(false)
+    return
+  }
+  // 环境事件（默认关闭）：取走自上次以来记下的变化，随这条消息附带给她。
+  const environmentEvents = await takeEnvironmentEvents(requestAgentId)
+  const success = await queue.enqueue(
+    {
+      threadId: requestThreadId,
+      agentId: requestAgentId,
+      content: text,
+      ...(nextTurn ? { delivery: 'next_turn' as const } : {}),
+      attachmentIds,
+      imageMode,
+      workspaceContext,
+      ...(environmentEvents ? { environmentEvents } : {}),
+    },
+    { attachments },
+  )
   if (success && threadStore.threadId === requestThreadId && props.agentId === requestAgentId) {
     returnedWorkspaceContext.value = undefined
     excludedContext.value = { file: false, terminal: false, selection: false }
@@ -546,7 +601,7 @@ function handleEdit(msg: BubbleMessage) {
   })
 }
 
-/** 保存编辑：后端确认后再更新本地，避免持久化失败造成界面与服务端不一致。 */
+/** 保存编辑：首帧乐观更新文本与重生成气泡，持久化失败时无痕回滚并恢复编辑弹窗。 */
 async function saveEdit(regenerate = false) {
   if (!editingMessage.value || !editContext.value || editSaving.value || isGenerating.value) return
   const target = editingMessage.value
@@ -560,10 +615,22 @@ async function saveEdit(regenerate = false) {
     props.agentId === context.agentId &&
     !props.switching &&
     !threadStore.navigationTarget
+  if (!stillCurrent()) {
+    notif.toast(__t('ui.chat', '会话已切换，请返回原会话后保存'), { type: 'error' })
+    return
+  }
   editSaving.value = true
   let saved = false
+  const rollbackPreview = threadStore.previewEditedMessage(target.id, nextContent)
+  editingMessage.value = null
+  const pendingRegen =
+    regenerate && threadStore.threadKind === 'main'
+      ? queue.beginOptimisticRegeneration(context.threadId)
+      : null
+  if (pendingRegen) {
+    void nextTick(() => scrollToBottom())
+  }
   try {
-    if (!stillCurrent()) throw new Error('会话已切换，请返回原会话后保存')
     const response = await threadStore.editMessage(
       target.id,
       nextContent,
@@ -571,10 +638,21 @@ async function saveEdit(regenerate = false) {
       context.origin,
     )
     saved = true
-    editingMessage.value = null
     notif.toast(__t('ui.chat', '消息已保存'), { type: 'success' })
     if (regenerate) {
-      if (!stillCurrent()) throw new Error('消息已保存，会话已切换，未重新生成')
+      if (!stillCurrent()) {
+        queue.cancelOptimisticTurn(pendingRegen)
+        throw new Error('消息已保存，会话已切换，未重新生成')
+      }
+      if (threadStore.threadKind === 'main') {
+        await queue.regenerate(
+          context.threadId,
+          Number(response.message.id),
+          response.message.revision ?? 1,
+          pendingRegen,
+        )
+        return
+      }
       const list = response.projection.messages
       const index = list.findIndex((message) => message.messageId === response.message.id)
       const input =
@@ -586,7 +664,9 @@ async function saveEdit(regenerate = false) {
               .find(
                 (message) =>
                   message.role === 'user' &&
-                  (!response.message.pairId || message.pairId === response.message.pairId),
+                  (response.projection.messages[index]?.sourceMessages?.length
+                    ? response.projection.messages[index]!.sourceMessages!.some((source) => String(source.messageId) === message.messageId)
+                    : !response.message.pairId || message.pairId === response.message.pairId),
               )
       if (!input || input.role !== 'user') throw new Error('消息已保存，未找到本轮用户消息')
       await rewind.open({
@@ -640,7 +720,10 @@ async function saveEdit(regenerate = false) {
             )
             return
           }
-          if (result.projection) threadStore.applyProjection(result.projection)
+          if (result.projection) threadStore.applyProjection({
+            ...result.projection,
+            deletedMessageIds: [...(result.projection.deletedMessageIds ?? []), ...result.deletedMessageIds.map(String)],
+          })
           void chatSend(
             input.content,
             attachments.map((attachment) => attachment.id),
@@ -666,6 +749,14 @@ async function saveEdit(regenerate = false) {
       })
     }
   } catch (err) {
+    if (!saved) {
+      rollbackPreview?.()
+      queue.cancelOptimisticTurn(pendingRegen)
+      if (stillCurrent()) {
+        editingMessage.value = target
+        editText.value = nextContent
+      }
+    }
     logger.error('ChatContainer', __t('logs.frontend.chat', '消息编辑保存失败'), err)
     notif.toast(
       `${saved ? __t('ui.chat', '消息已保存。') : ''}${err instanceof Error ? err.message : __t('ui.chat', '保存失败，编辑内容已保留')}`,
@@ -687,55 +778,54 @@ function clearClosedEditDraft() {
   if (!editingMessage.value) editText.value = ''
 }
 
-/**
- * 级联删除对话对，并在后端确认后精确更新本地 UI。
- * 临时 msg_* ID 表示消息尚未完成服务端回灌，删除前先刷新并定位真实数据库 ID。
- */
+const recordToDelete = ref<{ threadId: string; executionId: string } | null>(null)
+const deletingRecord = ref(false)
+
+async function deleteExecutionRecord() {
+  const target = recordToDelete.value
+  if (!target || deletingRecord.value) return
+  deletingRecord.value = true
+  try {
+    const { data } = await chatApi.deleteExecutionRecord(target.threadId, target.executionId)
+    if (!data) throw new Error(__t('ui.chat', '删除失败，请稍后重试'))
+    window.dispatchEvent(new CustomEvent('infos:conversation-rewound', {
+      detail: { threadId: target.threadId, projection: data, deletedMessageIds: [`execution:${target.executionId}`] },
+    }))
+    recordToDelete.value = null
+  } catch (error) {
+    notif.toast(error instanceof Error ? error.message : __t('ui.chat', '删除失败，请稍后重试'), { type: 'error' })
+  } finally {
+    deletingRecord.value = false
+  }
+}
+
 async function handleDeletePair(id: string) {
-  let target = threadStore.messages.find((message) => message.id === id)
-  if (!target || !threadStore.threadId) return
+  const original = threadStore.messages.find((message) => message.id === id)
+  const threadId = threadStore.threadId
+  if (!original || !threadId || isGenerating.value) return
+  if (original.executionRecord && original.executionId && id === `execution:${original.executionId}`) {
+    recordToDelete.value = { threadId, executionId: original.executionId }
+    return
+  }
 
   try {
-    if (!/^\d+$/.test(target.id)) {
-      const snapshot = target
-      const snapshotIndex = threadStore.messages.findIndex((message) => message.id === snapshot.id)
-      const precedingUser =
-        snapshotIndex > 0
-          ? threadStore.messages
-              .slice(0, snapshotIndex)
-              .reverse()
-              .find((message) => message.role === 'user')
-          : undefined
-      await threadStore.refreshCurrentThread(props.agentId)
-      const candidates = threadStore.messages.filter((message) => message.role === snapshot.role)
-      target =
-        candidates.find((message) => message.content === snapshot.content) ??
-        (snapshot.role === 'assistant' && precedingUser
-          ? threadStore.messages.find(
-              (message) => message.role === 'user' && message.content === precedingUser.content,
-            )
-          : undefined)
-      if (!target || !/^\d+$/.test(target.id)) {
-        throw new Error('消息尚未完成服务端同步，请稍后重试')
-      }
-    }
-
+    const target = await threadStore.resolvePersistedMessage(id)
+    if (threadStore.threadId !== threadId) return
     await rewind.open({
-      threadId: threadStore.threadId,
+      threadId,
       messageId: Number(target.id),
       onSuccess: async (result) => {
-        if (!result.projection) throw new Error('未能恢复会话记录，请刷新')
-        threadStore.applyProjection(result.projection)
+        if (!result.projection) throw new Error(__t('ui.chat', '删除失败，请稍后重试'))
         window.dispatchEvent(
           new CustomEvent('infos:conversation-rewound', {
             detail: {
-              threadId: threadStore.threadId,
+              threadId,
               deletedMessageIds: result.deletedMessageIds.map(String),
               projection: result.projection,
             },
           }),
         )
-        notif.toast(__t('ui.chat', '已回滚 {0} 轮对话', [result.preview.pairCount]), {
+        notif.toast(__t('ui.chat', result.preview.scope ? '已撤回 {0} 条消息' : '已回滚 {0} 轮对话', [result.preview.pairCount]), {
           type: 'success',
         })
       },
@@ -750,6 +840,8 @@ async function handleDeletePair(id: string) {
 
 function stopMessageAudio(): void {
   audioRequest++
+  messageAudioAbort?.abort()
+  messageAudioAbort = null
   messageAudioSource?.stop()
   messageAudioSource = null
   void messageAudioContext?.close()
@@ -775,7 +867,11 @@ async function handleTtsPlay(message: BubbleMessage): Promise<void> {
   playingMsgId.value = message.id
   isLoadingAudio.value = true
   try {
-    const audio = await voiceApi.synthesize({ text })
+    messageAudioAbort = new AbortController()
+    const audio = await voiceApi.synthesize(
+      { text, agentId: message.senderId || props.agentId },
+      messageAudioAbort.signal,
+    )
     if (request !== audioRequest || playingMsgId.value !== message.id) return
     const context = new AudioContext()
     messageAudioContext = context
@@ -819,18 +915,12 @@ async function handleCopy(content: string) {
 }
 
 let historyActivationGeneration = 0
-let displayedThreadId = props.threadId
 watch(
   () => [props.agentId, props.threadId, props.switching] as const,
   async ([agentId, threadId, switching]) => {
     const generation = ++historyActivationGeneration
     // 外层正在执行明确导航时只呈现过渡，避免默认会话恢复抢占指定目标。
     if (switching) return
-    const previousThreadId = displayedThreadId
-    displayedThreadId = threadId
-    if (previousThreadId && previousThreadId !== threadId) {
-      compositor.disposeScope(`conversation:${previousThreadId}`)
-    }
     try {
       // Store 已提交的会话直接复用，避免 threadId 更新再次触发相同 Projection 请求。
       if (threadId && threadStore.agentId === agentId) {
@@ -862,17 +952,6 @@ function restoreProjection(): void {
   if (!props.switching) void threadStore.refreshCurrentThread(props.agentId)
 }
 
-function handleConversationRewound(event: Event): void {
-  const detail = (
-    event as CustomEvent<{
-      threadId?: string
-      projection?: import('@infos/shared').ConversationProjectionSnapshot
-    }>
-  ).detail
-  if (!detail?.threadId || detail.threadId !== threadStore.threadId) return
-  if (detail.projection) threadStore.applyProjection(detail.projection)
-  else restoreProjection()
-}
 
 onMounted(() => {
   observeInputArea()
@@ -884,7 +963,7 @@ onMounted(() => {
     else removeSpeechAction = remove
   })
   window.addEventListener('online', restoreProjection)
-  window.addEventListener('infos:conversation-rewound', handleConversationRewound)
+
   if (!props.focusRequest) scrollToBottom(false)
 })
 
@@ -905,8 +984,7 @@ onUnmounted(() => {
   if (scrollFrame !== null) cancelAnimationFrame(scrollFrame)
   scrollFrame = null
   window.removeEventListener('online', restoreProjection)
-  window.removeEventListener('infos:conversation-rewound', handleConversationRewound)
-  if (threadStore.threadId) compositor.disposeScope(`conversation:${threadStore.threadId}`)
+
 })
 </script>
 
@@ -915,8 +993,18 @@ onUnmounted(() => {
     class="chat-container"
     :class="{ 'chat-container--compact': compactInput }"
     :style="{ '--chat-input-height': `${inputAreaHeight}px` }"
+    @dragenter="fileDrop.enter"
+    @dragover="fileDrop.over"
+    @dragleave="fileDrop.leave"
+    @drop="fileDrop.drop"
   >
+    <div v-if="fileDrop.dragging.value" class="chat-file-drop" aria-hidden="true">
+      <PixelIcon name="file" size="lg" />
+      <strong>{{ __t('ui.attachments', '松开以上传文件') }}</strong>
+      <span>{{ __t('ui.attachments', '支持多文件，上传后可按需读取') }}</span>
+    </div>
     <!-- M05-B1: 角色工作状态徽章（后台任务进行中提示，点击跳转任务中心） -->
+    <PackageSlot region="chat.header" />
     <div class="chat-work-badge">
       <AgentWorkBadge :agent-id="agentId" />
     </div>
@@ -934,58 +1022,88 @@ onUnmounted(() => {
       :label="__t('ui.chat', '正在切换会话')"
     >
       <div ref="containerRef" class="chat-messages" @scroll.passive="handleMessageScroll">
-        <div
+        <MotionSkeleton
           v-if="isLoadingHistory && !threadStore.navigationTarget && !messages.length"
-          class="chat-history-state"
-        >
-          <PixelIcon name="refresh" size="sm" animation="spin" />
-          <span>{{ __t('ui.chat', '正在同步历史聊天记录...') }}</span>
-        </div>
+          class="chat-history-skeleton"
+          variant="list"
+          :rows="3"
+          :label="__t('ui.chat', '正在同步历史聊天记录...')"
+        />
 
-        <div v-else-if="historyError" class="chat-history-state chat-history-error">
+        <div
+          v-else-if="historyError"
+          class="chat-history-state chat-history-error"
+          :class="{ 'chat-history-overlay': messages.length > 0 }"
+        >
           <PixelIcon name="alert" size="sm" />
           <span>{{ __t('ui.chat', '历史记录同步失败：') }}{{ historyError }}</span>
         </div>
 
-        <div v-if="threadStore.isLoadingOlderHistory" class="chat-history-state">
+        <div v-if="threadStore.isLoadingOlderHistory" class="chat-history-state chat-history-older">
           <PixelIcon name="refresh" size="sm" animation="spin" />
           <span>{{ __t('ui.chat', '正在加载更早消息...') }}</span>
         </div>
 
-        <MessageBubble
-          v-for="msg in messages"
-          :key="msg.id"
-          v-memo="[
-            msg,
-            msg.surface?.revision,
-            playingMsgId === msg.id,
-            isLoadingAudio,
-            isGenerating,
-            threadStore.ragProgressMessage,
-            threadStore.ragFailureTrace,
-          ]"
-          :message="msg"
-          :agent-id="agentId"
-          :agent-name="agentName"
-          :agent-avatar-url="agentAvatarUrl"
-          :allow-mutations="!isGenerating"
-          :progress-label="threadStore.ragProgressMessage ?? ''"
-          :rag-failure="
-            msg.ragFailureTrace ??
-            (isGenerating && msg === messages[messages.length - 1]
-              ? threadStore.ragFailureTrace
-              : null)
-          "
-          :is-streaming="
-            isGenerating && msg === messages[messages.length - 1] && msg.role === 'assistant'
-          "
-          @edit="handleEdit"
-          @delete-pair="handleDeletePair"
-          @copy="handleCopy"
-          @tts-play="handleTtsPlay"
-          @vue:mounted="onBubbleMounted"
-          @vue:unmounted="onBubbleUnmounted"
-        />
+        <div
+          v-if="messages.length"
+          class="chat-message-list"
+          :class="{ 'chat-message-list--main': threadStore.threadKind === 'main' }"
+          :style="{ paddingBottom: `${bottomSpace}px` }"
+        >
+          <div
+            v-for="{ message: msg, key, index, gapBefore } in virtualRows"
+            :key="key"
+            v-memo="[
+              msg, index, gapBefore, messages[index - 1]?.id,
+              index < messages.length - 2,
+              playingMsgId === msg.id, isLoadingAudio, isGenerating, forkingMessageId,
+              switching, threadStore.navigationTarget,
+              threadStore.ragProgressMessage, threadStore.ragFailureTrace,
+              threadStore.threadKind, threadStore.channel, agentId, agentName, agentAvatarUrl,
+            ]"
+            :ref="measureRow"
+            :data-index="index"
+            :data-chat-key="key"
+            class="chat-message-row"
+            :class="{
+              'chat-message-row--history': index < messages.length - 2,
+              'chat-message-row--continued': threadStore.threadKind === 'main' && continuesSpeaker(msg, messages[index - 1]),
+            }"
+            :style="{ marginTop: `${gapBefore}px` }"
+          >
+            <ThreadMessageBubble
+              :shell="msg"
+              :is-owner-message="isLocalOwnerMessage({ role: msg.role, channel: threadStore.channel })"
+              :playing-msg-id="playingMsgId"
+              :is-loading-audio="isLoadingAudio"
+              :agent-id="agentId"
+              :agent-name="agentName"
+              :agent-avatar-url="agentAvatarUrl"
+              :main-waiting="threadStore.threadKind === 'main' && Boolean(msg.executionPending || (isGenerating && msg.isStreaming))"
+              :allow-mutations="!isGenerating && !msg.queuePreview && !msg.executionPending && (!msg.executionRecord || msg.id === 'execution:' + msg.executionId)"
+              :mutation-actions="msg.executionRecord ? ['delete'] : undefined"
+              :delete-action-label="threadStore.threadKind === 'main' ? __t('ui.chat', '删除消息') : __t('ui.chat', '删除对话对')"
+              :allow-fork="threadStore.canFork && !isGenerating && !forkingMessageId && !switching && !threadStore.navigationTarget"
+              :progress-label="threadStore.ragProgressMessage ?? ''"
+              :rag-failure="
+                msg.ragFailureTrace ??
+                (isGenerating && msg === messages[messages.length - 1]
+                  ? threadStore.ragFailureTrace
+                  : null)
+              "
+              :is-streaming="
+                isGenerating && !!msg.isStreaming && msg.role === 'assistant'
+              "
+              @edit="handleEdit"
+              @delete-pair="handleDeletePair"
+              @fork="handleFork"
+              @copy="handleCopy"
+              @tts-play="handleTtsPlay"
+              @vue:mounted="onBubbleMounted"
+              @vue:unmounted="onBubbleUnmounted"
+            />
+          </div>
+        </div>
       </div>
       <!-- 按钮定位在消息视口内，输入栏或队列增高时也不会遮挡输入。 -->
       <Transition name="scroll-down">
@@ -998,6 +1116,7 @@ onUnmounted(() => {
           @click="scrollToBottom()"
         >
           <PixelIcon name="chevron-down" size="sm" />
+          <i v-if="hasUnseenMessages" class="chat-scroll-down__dot" aria-hidden="true" />
         </button>
       </Transition>
     </SurfaceTransition>
@@ -1007,11 +1126,13 @@ onUnmounted(() => {
         v-for="surface in interactionSurfaces"
         :key="surface.surfaceId"
         :surface="surface"
+        display-mode="interactions"
       />
     </div>
 
     <!-- 输入框 -->
     <div ref="inputAreaRef" class="chat-input-area">
+      <PackageSlot region="chat.footer" />
       <ThreadTodo :thread-id="threadStore.threadId || props.threadId" :agent-id="props.agentId" />
       <div
         v-if="
@@ -1079,8 +1200,13 @@ onUnmounted(() => {
       />
       <InputBar
         ref="inputBarRef"
+        :agent-id="agentId"
+        :agent-name="agentName"
+        :agent-avatar-url="agentAvatarUrl"
         :queue-enabled="true"
         :queue-pending="queue.hasPending.value"
+        :supplement-blocked="queue.snapshot.value.paused || queue.snapshot.value.items.some(item =>
+          item.input.regeneration || (item.state === 'queued' && (item.immediate || !item.input.supplementTo)))"
         :submission-busy="queue.changing.value || restoringQueueDraft"
         :disabled="switching || !!threadStore.navigationTarget"
         :draft-request="draftRequest"
@@ -1090,7 +1216,16 @@ onUnmounted(() => {
         @stop="handleStop"
         @new-thread="handleNewThread"
         @draft-consumed="emit('draftConsumed')"
-      />
+      >
+        <template #session-tools>
+          <BrowserObserver
+            :agent-id="agentId"
+            :agent-name="agentName"
+            :thread-id="threadStore.threadId || threadId"
+            :active="!switching"
+          />
+        </template>
+      </InputBar>
     </div>
 
     <!-- 编辑对话框 -->
@@ -1158,6 +1293,16 @@ onUnmounted(() => {
         </div>
       </Transition>
     </Teleport>
+    <PDialog
+      :model-value="Boolean(recordToDelete)"
+      :title="__t('ui.chat', '撤回这条消息？')"
+      :confirm-text="__t('ui.chat', '撤回')"
+      confirm-variant="danger"
+      :loading="deletingRecord"
+      :auto-close="false"
+      @update:model-value="(open) => { if (!open && !deletingRecord) recordToDelete = null }"
+      @confirm="deleteExecutionRecord"
+    />
     <ConversationRewindDialog
       v-model="rewind.visible.value"
       :preview="rewind.preview.value"
@@ -1170,7 +1315,7 @@ onUnmounted(() => {
 
 <style scoped>
 :deep(.pet-message-focus) {
-  border-radius: 8px;
+  border-radius: var(--ui-radius-sm);
   outline: 1px solid var(--ui-accent-purple);
   outline-offset: 5px;
   background: var(--ui-accent-purple-soft);
@@ -1183,6 +1328,33 @@ onUnmounted(() => {
   position: relative;
   overflow: hidden;
   background: transparent;
+}
+.chat-file-drop {
+  position: absolute;
+  inset: 12px;
+  z-index: 45;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  border: 2px solid var(--ui-accent-sky);
+  border-radius: var(--ui-radius-none);
+  background: color-mix(in srgb, var(--ui-bg-surface) 92%, transparent);
+  color: var(--ui-accent-sky);
+  box-shadow:
+    4px 4px 0 var(--ui-border-default),
+    inset 0 0 0 4px color-mix(in srgb, var(--ui-accent-sky) 10%, transparent);
+}
+.chat-file-drop strong {
+  font-family: var(--ui-font-pixel);
+  font-size: 20px;
+  font-weight: 400;
+}
+.chat-file-drop span {
+  color: var(--ui-text-secondary);
+  font-size: 12px;
 }
 
 /* M05-B1: 工作徽章悬浮于消息区右上角，不占布局 */
@@ -1205,10 +1377,33 @@ onUnmounted(() => {
   z-index: 1;
   height: 100%;
   overflow-y: auto;
-  padding: 24px 28px 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+  padding: 0 28px;
+  overflow-anchor: none;
+}
+.chat-message-list {
+  display: flow-root;
+  position: relative;
+  width: 100%;
+}
+.chat-message-row {
+  /* 已挂载的行参与普通布局，正文或轨迹展开时立即把下一条推开。 */
+  width: 100%;
+  display: flow-root;
+}
+.chat-message-row--continued :deep(.agent-portrait),
+.chat-message-row--continued :deep(.user-avatar) {
+  visibility: hidden;
+}
+.chat-message-row--continued :deep(.msg-assistant-name) {
+  display: none;
+}
+.chat-history-older,
+.chat-history-overlay {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  z-index: 2;
+  transform: translateX(-50%);
 }
 
 .chat-approvals {
@@ -1254,7 +1449,7 @@ onUnmounted(() => {
 }
 .work-material-chip {
   border: 1px solid var(--ui-border-subtle);
-  border-radius: 4px;
+  border-radius: var(--ui-radius-xs);
   background: var(--ui-bg-hover);
   padding: 4px 7px;
   display: inline-flex;
@@ -1304,7 +1499,7 @@ onUnmounted(() => {
 }
 
 .chat-history-error {
-  background: var(--ui-accent-red-soft);
+  background: var(--ui-danger-soft);
   color: var(--ui-danger);
   border-color: var(--ui-danger);
 }
@@ -1354,18 +1549,18 @@ onUnmounted(() => {
 
 .scroll-down-enter-active {
   transition:
-    opacity 0.2s ease-out,
-    transform 0.2s ease-out;
+    opacity var(--motion-duration-medium) var(--motion-ease-out),
+    transform var(--motion-duration-slow) var(--motion-ease-spring);
 }
 .scroll-down-leave-active {
   transition:
-    opacity 0.15s ease-in,
-    transform 0.15s ease-in;
+    opacity var(--motion-duration-fast) var(--motion-ease-in),
+    transform var(--motion-duration-fast) var(--motion-ease-in);
 }
 .scroll-down-enter-from,
 .scroll-down-leave-to {
   opacity: 0;
-  transform: translateY(12px);
+  transform: translate3d(0, var(--motion-distance-md), 0) scale(0.8);
 }
 @media (prefers-reduced-motion: reduce) {
   .chat-scroll-down,
@@ -1380,13 +1575,16 @@ onUnmounted(() => {
   content-visibility: visible;
 }
 
-:deep(.msg-paused) video,
-:deep(.msg-paused) canvas {
+:deep(.msg-paused video),
+:deep(.msg-paused canvas) {
   visibility: hidden;
 }
 
-:deep(.msg-paused) * {
-  animation-play-state: paused !important;
+.chat-messages.chat-surface-paused :deep(.thinking-dot),
+.chat-messages.chat-surface-paused :deep(.pixel-icon--spin),
+:deep(.msg-paused .thinking-dot),
+:deep(.msg-paused .pixel-icon--spin) {
+  animation-play-state: paused;
 }
 
 /* ── 流式渲染区域 ── */
@@ -1612,3 +1810,5 @@ onUnmounted(() => {
   }
 }
 </style>
+
+<style scoped src="./chat-container-motion.css"></style>

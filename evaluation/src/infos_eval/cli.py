@@ -10,6 +10,7 @@ from pathlib import Path
 from infos_eval.adapter.exact_dense import ExactDenseAdapter
 from infos_eval.adapter.synthetic import SyntheticDatasetAdapter
 from infos_eval.adapter.triviumdb import (
+    INSTALL_HINT,
     TriviumDbRetrieverAdapter,
     TriviumDbRetrieverConfig,
 )
@@ -92,7 +93,7 @@ def _run_synthetic(output: Path, top_k: int, retriever_name: str) -> int:
 
 def _run_oracle(output: Path) -> int:
     if importlib.util.find_spec("triviumdb") is None:
-        print("未安装TriviumDB Python包，无法运行oracle，请执行 `pip install triviumdb==0.7.4`")
+        print(INSTALL_HINT)
         return 1
     cases = builtin_graph_oracle_cases()
     failed_cases = 0
@@ -114,7 +115,7 @@ def _run_oracle(output: Path) -> int:
 
 def _run_ablate() -> int:
     if importlib.util.find_spec("triviumdb") is None:
-        print("未安装TriviumDB Python包，无法运行消融，请执行 `pip install triviumdb==0.7.4`")
+        print(INSTALL_HINT)
         return 1
     rows = run_ablation(graph_gain_data())
     print(format_ablation_table(rows))

@@ -20,6 +20,24 @@ type ConfigRow = typeof configs.$inferSelect
 export class ConfigRepository {
   constructor(private db: DrizzleDb) {}
 
+  /** 同步安全判断也使用同一 configs 表，避免持有可失效的配置副本。 */
+  getSync(key: string): string | undefined {
+    return this.db.select().from(configs).where(eq(configs.key, key)).get()?.value
+  }
+  setJsonSync(key: string, value: unknown): void {
+    this.db
+      .insert(configs)
+      .values({ key, value: JSON.stringify(value) })
+      .onConflictDoUpdate({
+        target: configs.key,
+        set: { value: JSON.stringify(value), updatedAt: new Date().toISOString() },
+      })
+      .run()
+  }
+  deleteSync(key: string): void {
+    this.db.delete(configs).where(eq(configs.key, key)).run()
+  }
+
   /** 获取单个配置值 */
   async get(key: string): Promise<string | undefined> {
     const row = await this.db.select().from(configs).where(eq(configs.key, key)).get()
@@ -54,6 +72,24 @@ export class ConfigRepository {
   /** 设置 JSON 配置值 */
   async setJson(key: string, value: unknown): Promise<void> {
     await this.set(key, JSON.stringify(value))
+  }
+
+  /** 一组关联配置同时提交；undefined 用于恢复此前不存在的键。 */
+  async replaceMany(items: ReadonlyArray<readonly [string, string | undefined]>): Promise<void> {
+    this.db.transaction((transaction) => {
+      for (const [key, value] of items) {
+        if (value === undefined) transaction.delete(configs).where(eq(configs.key, key)).run()
+        else
+          transaction
+            .insert(configs)
+            .values({ key, value })
+            .onConflictDoUpdate({
+              target: configs.key,
+              set: { value, updatedAt: new Date().toISOString() },
+            })
+            .run()
+      }
+    })
   }
 
   /** 删除配置 */

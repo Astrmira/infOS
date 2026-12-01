@@ -86,11 +86,15 @@
   "tools": [
     {
       "name": "browser_open_url",
-      "description": "在 infOS 内置浏览器中打开网站，或预览当前工作区生成的 HTML/Three.js 页面。url 可传 HTTP/HTTPS 网址、HTML 相对或绝对路径、workspace: 或 attachment: 引用；本地文件通过受权预览入口打开，不启动系统应用、不抢占桌面鼠标键盘。打开后可使用 browser_screenshot 检查真实渲染。",
+      "description": "在内置浏览器打开网站或预览工作区 HTML/Three.js 页面。url 接受 HTTP/HTTPS、HTML 相对或绝对路径、workspace: 或 attachment: 引用；本地文件通过授权预览入口打开。可用 browser_screenshot 检查渲染，浏览器操作不占用桌面鼠标键盘。",
       "display": { "label": "打开网页", "icon": "globe", "color": "sky", "style": "browser" },
       "parameters": {
         "type": "object",
         "properties": {
+          "preview": {
+            "type": "boolean",
+            "description": "可选：true 请求展开只读旁观小窗，false 保持后台。小窗不改变真实浏览器视口；用户手动收起后不会被反复展开。"
+          },
           "url": {
             "type": "string",
             "description": "网站网址，或工作区 HTML 路径，例如 index.html、workspace:demo/index.html；也支持 attachment: 引用。"
@@ -181,25 +185,61 @@
           "safeSearch": { "type": "string", "enum": ["strict", "moderate", "off"] },
           "maxResults": { "type": "number", "description": "最大结果数，1-30" },
           "timeRange": { "type": "string", "description": "搜索时间范围参数" },
-          "bypassCache": { "type": "boolean", "description": "是否绕过短期缓存" }
+          "bypassCache": { "type": "boolean", "description": "是否绕过短期缓存" },
+          "preview": {
+            "type": "boolean",
+            "description": "可选：true 请求展开只读旁观小窗，false 保持后台。"
+          }
         }
       }
     },
     {
       "name": "browser_screenshot",
-      "description": "仅截取内置浏览器窗口内容。仅在当前模型具备视觉能力或可用视觉转述模型时注册。",
+      "description": "截取当前网页视口或参考截图中的选区，返回 screenshotId 和坐标信息。",
       "display": { "label": "浏览器截图", "icon": "camera", "color": "sky", "style": "browser" },
-      "parameters": { "type": "object", "properties": {} }
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "screenshotId": {
+            "type": "string",
+            "description": "使用 region 时必填，引用本页参考截图的 screenshotId"
+          },
+          "region": {
+            "type": "object",
+            "description": "参考截图中的像素矩形；页面滚动、缩放或切换后需重新截图。支持继续在局部图中选区",
+            "properties": {
+              "x": { "type": "number", "minimum": 0 },
+              "y": { "type": "number", "minimum": 0 },
+              "width": { "type": "number", "exclusiveMinimum": 0 },
+              "height": { "type": "number", "exclusiveMinimum": 0 }
+            },
+            "required": ["x", "y", "width", "height"],
+            "additionalProperties": false
+          },
+          "maxWidth": {
+            "type": "integer",
+            "minimum": 320,
+            "maximum": 2560,
+            "description": "可选输出最大宽度；默认保留视口采集清晰度"
+          }
+        }
+      }
     },
     {
       "name": "browser_page_image",
-      "description": "按Grounded页面视图中的IMG短ID或元素句柄截取单个正文图片/视频画面。受视觉模型能力门控。",
+      "description": "按页面快照中的 IMG 短 ID 或元素句柄截取正文图片或视频画面。",
       "display": { "label": "读取网页图片", "icon": "image", "color": "sky", "style": "browser" },
       "parameters": {
         "type": "object",
         "properties": {
           "imageId": { "type": "string", "description": "例如IMG1" },
-          "handle": { "type": "string", "description": "元素句柄" }
+          "handle": { "type": "string", "description": "元素句柄" },
+          "maxWidth": {
+            "type": "integer",
+            "minimum": 320,
+            "maximum": 2560,
+            "description": "可选输出最大宽度，截图仍返回 screenshotId 和坐标信息"
+          }
         }
       }
     },
@@ -240,7 +280,7 @@
     },
     {
       "name": "browser_interact",
-      "description": "执行可信原生鼠标键盘、表单选择和勾选操作，并返回验证结果。",
+      "description": "执行鼠标键盘、表单选择和勾选操作。click/hover 使用元素句柄，或用 screenshotId 与局部截图像素坐标 x/y 定位；两种定位方式互斥。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -250,6 +290,12 @@
           },
           "target": { "type": "string" },
           "handle": { "type": "string" },
+          "screenshotId": {
+            "type": "string",
+            "description": "click/hover 坐标操作必填；引用当前页面最近的有效截图"
+          },
+          "x": { "type": "number", "minimum": 0, "description": "参考截图中的 X 像素坐标" },
+          "y": { "type": "number", "minimum": 0, "description": "参考截图中的 Y 像素坐标" },
           "keys": { "type": "string" },
           "value": { "type": "string" },
           "text": { "type": "string" },
@@ -279,7 +325,7 @@
     },
     {
       "name": "browser_dialog",
-      "description": "接受或拒绝当前 JavaScript Dialog，可为 prompt 提供受审计文本。",
+      "description": "处理页面 JavaScript 对话框：接受、拒绝或填写 prompt 文本。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -379,7 +425,15 @@
     {
       "name": "browser_status",
       "description": "读取 Electron Browser Runtime、隔离 Profile 和标签页状态。",
-      "parameters": { "type": "object", "properties": {} }
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "preview": {
+            "type": "boolean",
+            "description": "可选：true 请求展开只读旁观小窗，false 收起；不改变浏览器和任务状态。"
+          }
+        }
+      }
     }
   ]
 }

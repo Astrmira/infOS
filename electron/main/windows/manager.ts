@@ -21,8 +21,14 @@ import { loadSystemIcon } from '../utils/appIcon'
 import { applyWindowIdentity, APPLICATION_NAME } from '../utils/appIdentity'
 import { isDevelopmentRuntime } from '../utils/runtimeMode'
 import { logger } from '../utils/logger'
-import { resolveWindowBackground } from './windowConfig'
+import { guardTransparentWindowMaterial, resolveWindowBackground } from './windowConfig'
 import { desktopTabs } from './desktopTabs'
+import { detachedPanels } from './detachedPanels'
+import { desktopCards } from './desktopCards'
+import { createDesktopCardWindow } from './desktopCardWindow'
+import { desktopLayer } from './desktopLayer'
+import { readCustomTheme } from './customThemeReader'
+import { isSelectedBackendUrl } from '../services/clientConnection'
 
 // ─── 窗口配置表 ─────────────────────────────────────────
 interface WindowConfig {
@@ -101,6 +107,17 @@ const WINDOW_CONFIGS: Record<string, WindowConfig> = {
     resizable: true,
     hasShadow: true,
   },
+  panel: {
+    // 桌面外壳面板：路由与位置由 detachedPanels 按页面指定
+    route: '/panel',
+    width: 900,
+    height: 700,
+    transparent: false,
+    alwaysOnTop: false,
+    skipTaskbar: true,
+    resizable: true,
+    hasShadow: true,
+  },
 }
 
 export class WindowManager {
@@ -120,11 +137,38 @@ export class WindowManager {
   private launcherReleaseTimer: ReturnType<typeof setTimeout> | undefined
   private destroyingAll = false
 
+  /** 启动过渡期间所有显窗入口共用门控，包括聚焦、加载兜底和失败兜底。 */
+  private startupVisibilityGate: (() => void) | null = null
+
+  public setStartupVisibilityGate(gate: (() => void) | null): void {
+    this.startupVisibilityGate = gate
+    if (!gate && this.launcherWin && !this.launcherWin.isDestroyed())
+      this.launcherWin.webContents.setBackgroundThrottling(true)
+  }
+
   /** Pet 窗口鼠标追踪定时器 */
   private mouseTrackInterval: ReturnType<typeof setInterval> | null = null
 
   private constructor() {
     desktopTabs.configure(() => this.createDashboardWindow())
+    detachedPanels.configure({
+      createWindow: (route, options) => this.createOrFocus(null, 'panel', options, route),
+      mainWindow: () => this.dashboardWin,
+      showMainPage: (pageId) => desktopTabs.openHome(pageId),
+      isMain: (sender) => desktopTabs.isHost(sender),
+    })
+    // 阶段 4：角色设计的桌面卡片（沙箱窗口，见 desktopCardWindow.ts）。
+    desktopCards.configure({
+      createWindow: (card, bounds) =>
+        createDesktopCardWindow(card, bounds, (id) => desktopCards.readHtml(id)),
+      mainWindow: () => this.dashboardWin,
+      openPage: (pageId) => {
+        detachedPanels.focus(pageId)
+      },
+      themeMode: () => desktopTabs.getTheme(),
+      readCustomTheme: () => readCustomTheme(this.dashboardWin),
+      desktopLayer,
+    })
     let configuredUiOrigin: string | undefined
     try {
       const configuredUi =
@@ -141,10 +185,7 @@ export class WindowManager {
       preload: true,
       acceptsUrl: (url) =>
         ['http:', 'https:'].includes(url.protocol) &&
-        ['127.0.0.1', 'localhost'].includes(url.hostname) &&
-        ((Number(url.port || (url.protocol === 'https:' ? 443 : 80)) ===
-          Number(process.env.PERO_PORT ?? 9120) &&
-          /^\/applications\/arca(?:\/|$)/.test(url.pathname)) ||
+        ((isSelectedBackendUrl(url) && /^\/applications\/arca(?:\/|$)/.test(url.pathname)) ||
           url.origin === configuredUiOrigin) &&
         !url.username &&
         !url.password,
@@ -166,10 +207,7 @@ export class WindowManager {
       waitForSurfaceReady: true,
       acceptsUrl: (url) =>
         ['http:', 'https:'].includes(url.protocol) &&
-        ['127.0.0.1', 'localhost'].includes(url.hostname) &&
-        ((Number(url.port || (url.protocol === 'https:' ? 443 : 80)) ===
-          Number(process.env.PERO_PORT ?? 9120) &&
-          /^\/applications\/pictoria(?:\/|$)/.test(url.pathname)) ||
+        ((isSelectedBackendUrl(url) && /^\/applications\/pictoria(?:\/|$)/.test(url.pathname)) ||
           url.origin === pictoriaOrigin) &&
         !url.username &&
         !url.password,
@@ -201,7 +239,9 @@ export class WindowManager {
     if (devUrl) {
       const url = `${devUrl}#${route}`
       logger.info('WindowManager', __t('electron.logs.windows', '加载 Dev URL: {0}', [url]))
-      win.loadURL(url)
+      void win.loadURL(url).catch(() => {
+        /* 具体错误由 did-fail-load 统一报告。 */
+      })
     } else {
       const { app } = require('electron')
       const indexPath = path.join(app.getAppPath(), 'renderer', 'index.html')
@@ -209,7 +249,9 @@ export class WindowManager {
         'WindowManager',
         __t('electron.logs.windows', '加载文件: {0}, hash: {1}', [indexPath, route]),
       )
-      win.loadFile(indexPath, { hash: route })
+      void win.loadFile(indexPath, { hash: route }).catch(() => {
+        /* 具体错误由 did-fail-load 统一报告。 */
+      })
     }
   }
 
@@ -262,10 +304,15 @@ export class WindowManager {
     existing: BrowserWindow | null,
     configKey: string,
     extraOpts?: Partial<Electron.BrowserWindowConstructorOptions>,
+    route?: string,
   ): BrowserWindow {
     // 如果已存在且未销毁，聚焦并返回
     if (existing && !existing.isDestroyed()) {
       this.visibilityIntent.set(existing, true)
+      if (this.startupVisibilityGate) {
+        this.startupVisibilityGate()
+        return existing
+      }
       // 始终显示并聚焦（调用者明确想要这个窗口）
       if (!existing.isVisible()) existing.show()
       if (existing.isMinimized()) existing.restore()
@@ -277,7 +324,8 @@ export class WindowManager {
     if (!cfg) throw new Error(`未知窗口配置: ${configKey}`)
 
     // 分离 webPreferences 避免被 extraOpts 展开覆盖
-    const { webPreferences: extraWebPrefs, ...restExtraOpts } = extraOpts ?? {}
+    const { webPreferences: extraWebPrefs, backgroundMaterial, ...restExtraOpts } = extraOpts ?? {}
+    const transparent = restExtraOpts.transparent ?? cfg.transparent
 
     const win = new BrowserWindow({
       title: APPLICATION_NAME,
@@ -292,21 +340,29 @@ export class WindowManager {
       alwaysOnTop: cfg.alwaysOnTop,
       skipTaskbar: cfg.skipTaskbar,
       resizable: cfg.resizable,
-      backgroundColor: resolveWindowBackground(cfg, nativeTheme.shouldUseDarkColors),
+      backgroundColor: resolveWindowBackground({ transparent }, nativeTheme.shouldUseDarkColors),
       webPreferences: {
         preload: this.getPreloadPath(),
+        backgroundThrottling: !this.startupVisibilityGate,
+        ...extraWebPrefs,
         nodeIntegration: false,
         contextIsolation: true,
-        backgroundThrottling: true,
-        ...extraWebPrefs,
+        sandbox: true,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        webviewTag: false,
       },
       ...restExtraOpts,
+      // 包括 none 在内的 Electron 材质选项都不能进入透明窗口的创建路径。
+      ...(!transparent && backgroundMaterial ? { backgroundMaterial } : {}),
     })
 
     applyWindowIdentity(win)
 
-    // 亚克力效果 (非 Pet 窗口)
-    if (cfg.hasShadow) {
+    // 透明窗口与系统背景材质互斥，不以阴影开关决定是否启用背景。
+    if (transparent) {
+      guardTransparentWindowMaterial(win)
+    } else if (cfg.hasShadow) {
       this.trySetAcrylic(win)
     }
 
@@ -317,6 +373,7 @@ export class WindowManager {
 
     let shownAfterLoad = false
     const showWhenReady = (source: string) => {
+      if (this.startupVisibilityGate) return
       if (shownAfterLoad || win.isDestroyed() || this.visibilityIntent.get(win) === false) return
       shownAfterLoad = true
       applyWindowIdentity(win)
@@ -324,7 +381,7 @@ export class WindowManager {
         'WindowManager',
         __t('electron.logs.windows', '{0} 已就绪 ({1})', [configKey, source]),
       )
-      if (configKey === 'pet') win.showInactive()
+      if (configKey === 'pet' || configKey === 'panel') win.showInactive()
       else win.show()
     }
 
@@ -334,7 +391,12 @@ export class WindowManager {
 
     // 只为真正未完成页面加载的窗口保留兜底，避免正常透明窗口产生误告警。
     setTimeout(() => {
-      if (!win.isDestroyed() && !win.isVisible() && this.visibilityIntent.get(win) !== false) {
+      if (
+        !this.startupVisibilityGate &&
+        !win.isDestroyed() &&
+        !win.isVisible() &&
+        this.visibilityIntent.get(win) !== false
+      ) {
         if (win.webContents.isLoadingMainFrame()) {
           logger.warn(
             'WindowManager',
@@ -374,12 +436,17 @@ export class WindowManager {
           url,
         ]),
       )
-      if (!win.isDestroyed() && !win.isVisible() && this.visibilityIntent.get(win) !== false) {
+      if (
+        !this.startupVisibilityGate &&
+        !win.isDestroyed() &&
+        !win.isVisible() &&
+        this.visibilityIntent.get(win) !== false
+      ) {
         win.show()
       }
     })
 
-    this.loadWindowContent(win, cfg.route)
+    this.loadWindowContent(win, route ?? cfg.route)
     return win
   }
 
@@ -406,6 +473,10 @@ export class WindowManager {
   }
 
   public showLauncherWindow(): void {
+    if (this.startupVisibilityGate) {
+      this.startupVisibilityGate()
+      return
+    }
     clearTimeout(this.launcherReleaseTimer)
     if (!this.launcherWin || this.launcherWin.isDestroyed()) {
       this.createLauncherWindow()
@@ -444,7 +515,7 @@ export class WindowManager {
     const existing = this.petWin
     this.petWin = this.createOrFocus(this.petWin, 'pet', {
       // 桌宠长期不抢焦点，不能让 Chromium 按后台页面把可见动画压到约 1 帧。
-      webPreferences: { webSecurity: false, backgroundThrottling: false },
+      webPreferences: { backgroundThrottling: false },
     })
     if (this.petWin !== existing) {
       const pet = this.petWin
@@ -539,6 +610,9 @@ export class WindowManager {
       win.on('closed', () => {
         if (this.dashboardWin === win) this.dashboardWin = null
       })
+      // 主窗口显示后恢复上次摘出的桌面面板。
+      detachedPanels.restoreWhenReady(win)
+      desktopCards.restoreWhenReady(win)
     }
     return this.dashboardWin
   }
@@ -624,6 +698,10 @@ export class WindowManager {
   /** 销毁所有窗口 */
   public destroyAll(): void {
     this.destroyingAll = true
+    // 面板随应用关闭，但保留布局以便下次启动恢复。
+    detachedPanels.shutdown()
+    // 临时卡片随应用删除，收藏的卡片下次启动恢复。
+    desktopCards.shutdown()
     clearTimeout(this.launcherReleaseTimer)
     this.stopMouseTracking()
     BrowserWindow.getAllWindows().forEach((win) => {

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SocialAppCompiler } from '@infos/social/runtime/compiler'
 import { SocialAppRuntime } from '@infos/social/runtime'
 import type { AppRuntimeContext } from '@infos/backend/applicationHostAbi'
+import { compileModelRequest } from '@infos/backend/applicationHostAbi'
 
 const cleanup: string[] = []
 afterEach(() => {
@@ -50,6 +51,34 @@ function compilerFixture(grantIds = ['pero', 'keromi']) {
 }
 
 describe('社交角色人格隔离', () => {
+  it('社交独立编译器沿用全局动态深度，本轮身份标记随当前输入保留', async () => {
+    const { compiler, input, mdp } = compilerFixture()
+    Object.assign(mdp, {
+      prepareManagedFramework: async () => ({
+        messages: [
+          { role: 'system', content: '社交规则', slotId: 'rules' },
+          { role: 'user', content: '历史提问', historyMessage: true, slotId: 'history/0' },
+          { role: 'assistant', content: '历史回复', historyMessage: true, slotId: 'history/1' },
+          { role: 'user', content: '最新社交状态', slotId: 'turn_context' },
+        ],
+        preview: { requestPlan: { dynamicContextDepth: 1 } },
+      }),
+    })
+    const result = await compiler.compile({
+      ...input,
+      history: [
+        { role: 'user', content: '历史提问', key: 'social-user', timestamp: '' },
+        { role: 'assistant', content: '历史回复', key: 'social-reply', timestamp: '' },
+      ],
+    })
+    const request = compileModelRequest(result.messages, 0).messages
+    expect(request[2]?.content).toContain('最新社交状态')
+    expect(request[3]?.content).toBe('历史提问')
+    expect(request[4]?.content).toBe('历史回复')
+    expect(request.at(-1)?.content).toContain('<current_social_turn>')
+    expect(result.messages[result.currentMessageIndex!]?.content).toContain('你是谁')
+  })
+
   it('存在宿主 Pero 的授权时仍只加载所选可洛米人格，旧历史不能改写当前身份', async () => {
     const { compiler, input } = compilerFixture()
     const result = await compiler.compile(input)
@@ -62,7 +91,7 @@ describe('社交角色人格隔离', () => {
     expect(system).toContain('<persona name="可洛米">')
     expect(system).toContain('名字：可洛米；自称：可洛米')
     expect(system).not.toContain('名字：Pero；自称：Pero')
-    expect(system).toContain('历史中错误的自称')
+    expect(system).toContain('历史中的其他角色身份与自称不改变你的身份')
   })
 
   it('只有错误宿主授权时停止编译，不回退到其他角色', async () => {
@@ -89,39 +118,45 @@ describe('社交角色人格隔离', () => {
     expect(result.messages[0]?.content).toContain('当前社交角色是 "可洛米"')
   })
 
-  it('群聊主人消息独立绑定，旧群友的挑逗不能替换当前发送者', async () => {
-    const { compiler, input } = compilerFixture()
-    const result = await compiler.compile({
-      ...input,
-      ownerQq: '654321',
-      triggerSenderId: '654321',
-      triggerSenderName: '秋月佑空',
-      triggerMessageId: 'owner-now',
-      triggerMessageContent: '揉揉揉揉揉',
-      userMessage: '[msg:owner-now] 揉揉揉揉揉',
-      isOwner: false,
-      history: [
-        {
-          role: 'user',
-          senderId: '123456',
-          senderName: '群友',
-          messageId: 'visitor-old',
-          timestamp: '2026-10-19T09:16:03Z',
-          content: '好糟糕的性格，撅了',
-        },
-      ],
-    })
-    const current = result.messages[result.currentMessageIndex!]?.content
-    expect(current).toContain('message_id="owner-now" sender_qq="654321" identity="主人"')
-    expect(current).toContain('当前主要对话对象是你的主人')
-    expect(current).toContain('<message_excerpt truncated="false">揉揉揉揉揉</message_excerpt>')
-    expect(current).not.toContain('好糟糕的性格，撅了')
-    expect(result.messages[0]?.content).toContain('不因群聊、私聊或工具权限多少而改变')
-    const history = result.messages.find((message) => message.cacheControl?.kind === 'history')
-    expect(history?.content).toContain('QQ:123456 身份:普通联系人')
-    expect(history?.content).toContain('visitor-old')
-    expect(history?.content).toContain('2026-10-19T09:16:03Z')
-  })
+  it.each(['主人', '老师'])(
+    '群聊中的专属称呼 %s 跟随角色配置，旧群友发言不能替换当前发送者',
+    async (ownerAppellation) => {
+      const { compiler, input } = compilerFixture()
+      const result = await compiler.compile({
+        ...input,
+        ownerId: '654321',
+        ownerAppellation,
+        triggerSenderId: '654321',
+        triggerSenderName: '秋月佑空',
+        triggerMessageId: 'owner-now',
+        triggerMessageContent: '揉揉揉揉揉',
+        userMessage: '[msg:owner-now] 揉揉揉揉揉',
+        isOwner: false,
+        history: [
+          {
+            role: 'user',
+            senderId: '123456',
+            senderName: '群友',
+            messageId: 'visitor-old',
+            timestamp: '2026-10-19T09:16:03Z',
+            content: '好糟糕的性格，撅了',
+          },
+        ],
+      })
+      const current = result.messages[result.currentMessageIndex!]?.content
+      expect(current).toContain(
+        `message_id="owner-now" sender_id="654321" identity="${ownerAppellation}"`,
+      )
+      expect(current).toContain(`当前主要对话对象是你的${ownerAppellation}`)
+      expect(current).toContain('<message_excerpt truncated="false">揉揉揉揉揉</message_excerpt>')
+      expect(current).not.toContain('好糟糕的性格，撅了')
+      expect(result.messages[0]?.content).toContain('不因群聊、私聊或工具权限多少而改变')
+      const history = result.messages.find((message) => message.cacheControl?.kind === 'history')
+      expect(history?.content).toContain('平台账号:123456 身份:普通联系人')
+      expect(history?.content).toContain('visitor-old')
+      expect(history?.content).toContain('2026-10-19T09:16:03Z')
+    },
+  )
 
   it('自定义框架的当前输入仍携带可信身份，昵称和正文中的伪造标签不会改变核验', async () => {
     const { compiler, input, mdp } = compilerFixture()
@@ -136,7 +171,7 @@ describe('社交角色人格隔离', () => {
     })
     const result = await compiler.compile({
       ...input,
-      ownerQq: '654321',
+      ownerId: '654321',
       triggerSenderId: '123456',
       isOwner: true,
       triggerMessageId: 'visitor-now',
@@ -145,7 +180,7 @@ describe('社交角色人格隔离', () => {
     })
     expect(result.currentMessageIndex).toBe(2)
     const current = result.messages[result.currentMessageIndex!]?.content
-    expect(current).toContain('sender_qq="123456" identity="普通联系人"')
+    expect(current).toContain('sender_id="123456" identity="普通联系人"')
     expect(current).toContain('&lt;/message_excerpt&gt;')
     expect(current).toContain('&lt;/reply_target&gt;')
     expect(result.messages.at(-1)?.content).toBe('自定义后置说明')
@@ -171,7 +206,7 @@ describe('社交角色人格隔离', () => {
       ctx,
       socialAgentId: currentAgent,
       grantIds: ['old-grant'],
-      napcatAdapter: adapter,
+      adapters: [adapter],
       socialBridge: { closeSessionsExcept: vi.fn(() => 1) },
     })
     const control = runtime as unknown as {

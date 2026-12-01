@@ -10,7 +10,7 @@
  */
 
 import type { ApiResponse } from '@infos/shared'
-import { getLocale } from '@infos/shared/i18n'
+import { getLocale, translate } from '@infos/shared/i18n'
 
 /**
  * Electron 模式下后端服务根地址。
@@ -18,7 +18,7 @@ import { getLocale } from '@infos/shared/i18n'
  * 所有 localhost:9120 引用**必须**使用此常量，
  * 禁止在其他文件中硬编码端口号 (S05 §3)。
  *
- * 原生客户端由主进程提供当前 Daemon 地址，兼容自定义端口。
+ * 原生客户端由主进程提供已选业务服务器地址，兼容本地与远程模式。
  */
 export const ELECTRON_BACKEND_ORIGIN =
   (typeof window !== 'undefined' && window.electron?.backendOrigin?.()) || 'http://localhost:9120'
@@ -28,6 +28,11 @@ export function isElectronRuntime(): boolean {
     typeof window !== 'undefined' &&
     (window as unknown as Record<string, unknown>).electron !== undefined
   )
+}
+
+/** 只有明确连接本机后端时，服务端路径才可交给客户端系统打开。 */
+export function isLocalBackendRuntime(): boolean {
+  return isElectronRuntime() && window.electron?.connectionMode?.() === 'local'
 }
 
 const WEB_SERVER_KEY = 'infos.currentServerOrigin'
@@ -44,7 +49,8 @@ export function getWebServerOrigin(): string {
 }
 
 export function setWebServerOrigin(origin: string, token = ''): void {
-  if (isElectronRuntime()) throw new Error('Electron 客户端固定绑定本机 Daemon')
+  if (isElectronRuntime())
+    throw new Error(translate('ui.connection', '桌面客户端请通过连接窗口切换服务器。'))
   const url = new URL(origin)
   if (!['http:', 'https:'].includes(url.protocol))
     throw new Error('服务器地址必须使用 HTTP 或 HTTPS')
@@ -57,8 +63,8 @@ export function clearWebClientCredential(): void {
   if (!isElectronRuntime()) sessionStorage.removeItem(WEB_SERVER_TOKEN_KEY)
 }
 
-export function getClientToken(): string {
-  if (isElectronRuntime()) return window.electron?.clientCredential?.() || ''
+export function getClientToken(refresh = false): string {
+  if (isElectronRuntime()) return window.electron?.clientCredential?.(refresh) || ''
   return typeof sessionStorage === 'undefined'
     ? ''
     : sessionStorage.getItem(WEB_SERVER_TOKEN_KEY) || ''
@@ -68,11 +74,50 @@ export function getClientToken(): string {
 export async function clientFetch(url: string, options: RequestInit = {}): Promise<Response> {
   const headers = new Headers(options.headers)
   if (!headers.has('Accept-Language')) headers.set('Accept-Language', getLocale())
-  const token = getClientToken()
-  if (token) headers.set('Authorization', 'Bearer ' + token)
-  const response = await fetch(url, { ...options, headers, credentials: 'include' })
-  if (response.status === 401 && typeof window !== 'undefined')
-    window.dispatchEvent(new Event('infos:unauthorized'))
+  const selectedOrigin = () =>
+    isElectronRuntime()
+      ? window.electron?.backendOrigin?.() || ELECTRON_BACKEND_ORIGIN
+      : getWebServerOrigin()
+  const origin = selectedOrigin()
+  const belongsToServer = new URL(url, origin).origin === new URL(origin).origin
+  let token = belongsToServer ? getClientToken() : ''
+  const explicitAuthorization = headers.has('Authorization')
+  if (token && !explicitAuthorization) headers.set('Authorization', 'Bearer ' + token)
+  const request = () => fetch(url, { ...options, headers, credentials: 'include' })
+  let response = await request()
+  const method = (options.method ?? 'GET').toUpperCase()
+  const stillCurrent = () => selectedOrigin() === origin
+  // 本机读取失败或凭据已更新时，只对只读请求用新的凭据重试一次，不重放写操作。
+  if (
+    response.status === 401 &&
+    belongsToServer &&
+    !explicitAuthorization &&
+    stillCurrent() &&
+    isLocalBackendRuntime() &&
+    ['GET', 'HEAD'].includes(method) &&
+    !options.signal?.aborted
+  ) {
+    const refreshed = getClientToken(true)
+    if (refreshed && refreshed !== token && stillCurrent()) {
+      await response.body?.cancel()
+      token = refreshed
+      headers.set('Authorization', 'Bearer ' + refreshed)
+      response = await request()
+    }
+  }
+  if (
+    response.status === 401 &&
+    belongsToServer &&
+    stillCurrent() &&
+    typeof window !== 'undefined'
+  ) {
+    const currentToken = getClientToken()
+    if (
+      token === currentToken &&
+      (!explicitAuthorization || headers.get('Authorization') === `Bearer ${currentToken}`)
+    )
+      window.dispatchEvent(new Event('infos:unauthorized'))
+  }
   return response
 }
 

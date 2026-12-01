@@ -29,6 +29,7 @@
  * @usage <PixelIcon name="heart" size="md" />
  */
 import { computed } from 'vue'
+import { windowIconPaths } from './windowIconPaths'
 
 interface Props {
   /** 图标名 */
@@ -82,6 +83,7 @@ const iconFill = computed(() => (FILLED_ICONS.has(props.name) ? 'currentColor' :
 // 图标路径字典 (24×24 viewBox, 线性风格)
 // ─────────────────────────────────────────────
 const icons: Record<string, string> = {
+  ...windowIconPaths,
   // ── 导航 & 布局 ──
   home: 'M3 9.5L12 3l9 6.5V20a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9.5z M9 22V12h6v10',
   menu: 'M4 6h16 M4 12h16 M4 18h16',
@@ -94,14 +96,13 @@ const icons: Record<string, string> = {
   // ── 状态 & 形状 ──
   heart:
     'M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z',
-  star: 'M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z',
+  skill: 'M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4L12 2z',
   sparkle:
     'M12 3v2 M12 19v2 M5.64 5.64l1.41 1.41 M16.95 16.95l1.41 1.41 M3 12h2 M19 12h2 M5.64 18.36l1.41-1.41 M16.95 7.05l1.41-1.41',
   sun: 'M12 4V2 M12 22v-2 M4 12H2 M22 12h-2 M5.64 5.64L4.22 4.22 M19.78 19.78l-1.42-1.42 M18.36 5.64l1.42-1.42 M4.22 19.78l1.42-1.42 M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10z',
   moon: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z',
   circle: 'M12 22c5.52 0 10-4.48 10-10S17.52 2 12 2 2 6.48 2 12s4.48 10 10 10z',
   check: 'M20 6L9 17l-5-5',
-  close: 'M18 6L6 18 M6 6l12 12',
   plus: 'M12 5v14 M5 12h14',
   minus: 'M5 12h14',
   info: 'M12 22c5.52 0 10-4.48 10-10S17.52 2 12 2 2 6.48 2 12s4.48 10 10 10z M12 16v-4 M12 8h.01',
@@ -139,6 +140,10 @@ const icons: Record<string, string> = {
   'volume-off': 'M11 5L6 9H2v6h4l5 4V5z M17 9l6 6 M23 9l-6 6',
   mic: 'M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z M19 10v2a7 7 0 0 1-14 0v-2 M12 19v4 M8 23h8',
   volume: 'M11 5L6 9H2v6h4l5 4V5z M19.07 4.93a10 10 0 0 1 0 14.14 M15.54 8.46a5 5 0 0 1 0 7.07',
+  'volume-2': 'M11 5L6 9H2v6h4l5 4V5z M19.07 4.93a10 10 0 0 1 0 14.14 M15.54 8.46a5 5 0 0 1 0 7.07',
+  bell: 'M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9 M13.73 21a2 2 0 0 1-3.46 0',
+  ticket:
+    'M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z M13 5v2 M13 17v2 M13 11v2',
   headphones:
     'M3 18v-6a9 9 0 0 1 18 0v6 M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3v5z M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3v5z',
 
@@ -147,6 +152,7 @@ const icons: Record<string, string> = {
   folder: 'M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v11z',
   save: 'M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z M17 21v-8H7v8 M7 3v5h8',
   download: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5 M12 15V3',
+  upload: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 8l5-5 5 5 M12 3v12',
   trash:
     'M3 6h18 M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6 M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2 M10 11v6 M14 11v6',
   archive: 'M21 8v13H3V8 M1 3h22v5H1V3z M10 12h4',
@@ -175,6 +181,7 @@ const icons: Record<string, string> = {
   minimize: 'M3 8h5V3 M16 3v5h5 M8 21v-5H3 M21 16h-5v5',
   'external-link': 'M15 3h6v6 M10 14L21 3 M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5',
   copy: 'M20 9H11a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-9a2 2 0 0 0-2-2z M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1',
+  'git-branch': 'M6 7a2 2 0 1 0 0-4 2 2 0 0 0 0 4 M6 21a2 2 0 1 0 0-4 2 2 0 0 0 0 4 M18 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4 M6 7v10 M6 14h5a7 7 0 0 0 7-4',
   refresh:
     'M23 4v6h-6 M1 20v-6h6 M3.51 9a9 9 0 0 1 14.85-3.36L23 10 M1 14l4.64 4.36A9 9 0 0 0 20.49 15',
   loader:

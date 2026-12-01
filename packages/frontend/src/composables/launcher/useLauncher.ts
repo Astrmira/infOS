@@ -15,26 +15,32 @@ import { t as __t } from '../../i18n/index'
 import { ref, computed } from 'vue'
 import { systemApi } from '../../api/modules/systemApi'
 import { configApi } from '../../api/modules/configApi'
-import { modelApi } from '../../api/modules/modelApi'
-import { memoryApi } from '../../api/modules/memoryApi'
-import { agentApi } from '../../api/modules/agentApi'
 import { invoke, isElectron } from '../../utils/ipcAdapter'
 import { logger } from '../../lib/logger'
 import { completeOnboarding, loadOnboardingFlow, queueDesktopOnboarding } from './onboardingFlow'
+import { createLaunchDiagnostic, type LaunchDiagnostic } from '../../lib/launcherDiagnostics'
+import { runLauncherCheck, type CheckItem } from './launcherChecks'
 
 export type LaunchPhase = 'connecting' | 'checking' | 'ready' | 'entering' | 'done'
 
-export interface CheckItem {
-  id: string
-  label: string
-  status: 'pending' | 'running' | 'ok' | 'warn' | 'error'
-  message?: string
-}
+export type { CheckItem } from './launcherChecks'
 
 export function useLauncher() {
   const phase = ref<LaunchPhase>('connecting')
   const progress = ref(0)
-  const errorMessage = ref('')
+  const diagnostic = ref<LaunchDiagnostic | null>(null)
+  // 用户提示只来自固定词条，原始异常与日志只存放在独立诊断数据中。
+  const errorMessage = computed(() => {
+    if (!diagnostic.value) return ''
+    return diagnostic.value.stage === 'agreement'
+      ? __t('ui.launcher', '暂时无法保存协议状态')
+      : __t('ui.launcher', '暂时无法启动')
+  })
+  const errorHint = computed(() =>
+    diagnostic.value?.stage === 'agreement'
+      ? __t('ui.launcher', '请稍后重试，或查看诊断信息。')
+      : __t('ui.launcher', '本次启动未完成。你可以重试，或查看诊断信息。'),
+  )
 
   /** 启动进度文字 (entering 阶段专用) */
   const enteringText = ref('正在启动...')
@@ -122,14 +128,14 @@ export function useLauncher() {
       await configApi.set('eula_accepted', 'true')
       showEula.value = false
       eulaChecked.value = true
-      errorMessage.value = ''
+      diagnostic.value = null
 
       // 检查引导状态 — EULA 通过后才可能触发引导
       await checkOnboardingStatus()
       await runChecks()
     } catch (e) {
       logger.error('Launcher', __t('logs.frontend.launcher', '保存 EULA 状态失败'), e)
-      errorMessage.value = '保存用户协议状态失败，请确认后端服务已启动后重试'
+      diagnostic.value = createLaunchDiagnostic('agreement', e)
     }
   }
 
@@ -181,98 +187,6 @@ export function useLauncher() {
     }
   }
 
-  // ── 各项检查的具体实现 ──
-
-  /** 检查后端服务是否可达 */
-  async function checkBackend(item: CheckItem): Promise<void> {
-    try {
-      const res = await systemApi.health()
-      if (res.data?.status === 'ok') {
-        item.status = 'ok'
-        item.message = '正常'
-      } else {
-        item.status = 'ok'
-        item.message = '已连接'
-      }
-    } catch {
-      item.status = 'error'
-      item.message = '无法连接后端服务'
-    }
-  }
-
-  /** 检查数据库连接（通过 batch 接口探测，避免 404 WARN 日志） */
-  async function checkDatabase(item: CheckItem): Promise<void> {
-    try {
-      // 用 batch 接口：即使 key 不存在也返回 200，不会触发后端 WARN
-      await configApi.batch(['system.initialized'])
-      item.status = 'ok'
-      item.message = '正常'
-    } catch {
-      item.status = 'error'
-      item.message = '数据库连接失败'
-    }
-  }
-
-  /** 检查是否至少有一个模型配置 */
-  async function checkModel(item: CheckItem): Promise<void> {
-    try {
-      const res = await modelApi.list()
-      const count = res.data?.length ?? 0
-      if (count > 0) {
-        item.status = 'ok'
-        item.message = `${count} 个模型`
-      } else {
-        // 新用户未配置模型是正常的，不需要警告
-        item.status = 'ok'
-        item.message = '待配置'
-      }
-    } catch {
-      item.status = 'ok'
-      item.message = '待配置'
-    }
-  }
-
-  /** 检查记忆系统（通过尝试查询） */
-  async function checkMemory(item: CheckItem): Promise<void> {
-    try {
-      await memoryApi.archive({ pageSize: 1 })
-      item.status = 'ok'
-      item.message = '正常'
-    } catch {
-      item.status = 'warn'
-      item.message = '记忆系统未就绪'
-    }
-  }
-
-  /** 检查 Agent 系统 */
-  async function checkAgents(item: CheckItem): Promise<void> {
-    try {
-      const res = await agentApi.list()
-      const count = res.data?.length ?? 0
-      if (count > 0) {
-        item.status = 'ok'
-        item.message = `${count} 个 Agent`
-      } else {
-        // 新用户无 Agent 是正常的
-        item.status = 'ok'
-        item.message = '待初始化'
-      }
-    } catch {
-      item.status = 'ok'
-      item.message = '待初始化'
-    }
-  }
-
-  // ── 检查执行器映射 ──
-
-  const CHECK_HANDLERS: Record<string, (item: CheckItem) => Promise<void>> = {
-    backend: checkBackend,
-    database: checkDatabase,
-    model: checkModel,
-    memory: checkMemory,
-    extension: checkAgents,
-  }
-
   /** 逐项执行检查 */
   async function runChecks(): Promise<void> {
     phase.value = 'checking'
@@ -281,18 +195,18 @@ export function useLauncher() {
       const item = checks.value[i]!
       item.status = 'running'
 
-      const handler = CHECK_HANDLERS[item.id]
-      if (handler) {
-        await handler(item)
-      } else {
-        item.status = 'ok'
-        item.message = '跳过'
-      }
+      await runLauncherCheck(item)
 
       progress.value = Math.round(((i + 1) / checks.value.length) * 100)
     }
 
     phase.value = hasError.value ? 'checking' : 'ready'
+    if (hasError.value) {
+      diagnostic.value = createLaunchDiagnostic(
+        'backend',
+        checks.value.find((item) => item.status === 'error')?.message,
+      )
+    }
 
     // 就绪后，如果引导未完成，自动触发引导
     if (phase.value === 'ready' && !onboardingCompleted.value && eulaChecked.value) {
@@ -301,10 +215,29 @@ export function useLauncher() {
   }
 
   /** 开始启动流程 */
+  let launchInProgress = false
   async function startLaunch(): Promise<void> {
+    if (launchInProgress) return
+    launchInProgress = true
+    try {
+      await performLaunch()
+    } catch (error) {
+      diagnostic.value = createLaunchDiagnostic('backend', error)
+      const backendCheck = checks.value.find((item) => item.id === 'backend')
+      if (backendCheck) {
+        backendCheck.status = 'error'
+        backendCheck.message = __t('ui.launcher', '启动失败，请查看诊断详情')
+      }
+      phase.value = 'checking'
+    } finally {
+      launchInProgress = false
+    }
+  }
+
+  async function performLaunch(): Promise<void> {
     phase.value = 'connecting'
     progress.value = 0
-    errorMessage.value = ''
+    diagnostic.value = null
     showEula.value = false
     checks.value.forEach((c) => {
       c.status = 'pending'
@@ -313,31 +246,42 @@ export function useLauncher() {
 
     // Electron 主进程会随应用自动拉起后端；启动器先等待后端，再读取 EULA/角色等热更新配置
     if (isElectron()) {
-      const backendReady = await waitForBackend(30000)
+      const backendCheck = checks.value.find((item) => item.id === 'backend')
+      if (backendCheck) backendCheck.status = 'running'
+      // 与主进程初始化共用同一次启动；用户重试时真正重新拉起已退出的后端。
+      const started = (await invoke('start-backend')) as {
+        ready?: boolean
+        attempted?: boolean
+      } | null
+      const backendReady = started?.attempted ? started.ready === true : await waitForBackend(30000)
       if (!backendReady) {
-        let detail = '后端服务启动超时'
+        const fallback = __t('ui.launcher', '后端服务启动超时')
+        let detail = createLaunchDiagnostic('backend', fallback)
         try {
           const status = (await invoke('get-backend-logs')) as {
             error?: string
             logTail?: string
             logPath?: string
           }
-          const logTail = status.logTail?.trim()
-          detail = [status.error, logTail, status.logPath ? `日志：${status.logPath}` : undefined]
-            .filter(Boolean)
-            .join('\n')
+          detail = createLaunchDiagnostic(
+            'backend',
+            status.error || fallback,
+            status.logTail,
+            status.logPath,
+          )
         } catch {
           // 主进程诊断不可用时保留超时提示。
         }
-        errorMessage.value = detail
+        diagnostic.value = detail
         const backendCheck = checks.value.find((c) => c.id === 'backend')
         if (backendCheck) {
           backendCheck.status = 'error'
-          backendCheck.message = detail
+          backendCheck.message = __t('ui.launcher', '启动失败，请查看诊断详情')
         }
         phase.value = 'checking'
         return
       }
+      if (backendCheck) backendCheck.status = 'ok'
     }
 
     await checkEulaStatus()
@@ -397,7 +341,7 @@ export function useLauncher() {
     } catch (e) {
       logger.error('Launcher', __t('logs.frontend.launcher', '启动流程出错'), e)
       enteringText.value = '启动出错，请重试'
-      errorMessage.value = `启动失败: ${e}`
+      diagnostic.value = createLaunchDiagnostic('launch', e)
       // 恢复就绪状态，允许用户重试。
       phase.value = 'ready'
       await invoke('window-show')
@@ -451,6 +395,8 @@ export function useLauncher() {
     phase,
     progress,
     errorMessage,
+    errorHint,
+    diagnostic,
     checks,
     allChecksOk,
     hasError,

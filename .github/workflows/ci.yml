@@ -19,6 +19,30 @@ permissions:
   contents: read
 
 jobs:
+  security:
+    name: Runtime & Dependency Security
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: 核对安全基线与开发发行版本一致性
+        run: pnpm security:runtime
+      - name: 审计全部依赖的高危与严重漏洞
+        run: pnpm security:audit
+      - name: 保存原始审计与本地回补证据
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: dependency-security-evidence
+          path: TEMP/security-audit/
+          if-no-files-found: ignore
+
   # ── 阶段 1: 代码规范检查（仅提示，不阻断测试、构建与发布）──
   lint:
     name: Lint & Format (Non-blocking)
@@ -31,7 +55,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version-file: .node-version
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
@@ -48,11 +72,15 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-2022]
+        include:
+          - os: ubuntu-latest
+            maxWorkers: 4
+          - os: windows-2022
+            maxWorkers: 2
     steps:
       - uses: actions/checkout@v6
 
@@ -60,13 +88,21 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version-file: .node-version
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
 
+      - uses: actions/cache@v4
+        with:
+          path: dist-daemon/bin
+          key: tdb-migrator-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/prepare-trivium-migrator.mjs') }}
+
+      - name: Prepare TriviumDB migration tool
+        run: node scripts/prepare-trivium-migrator.mjs
+
       - name: Vitest
-        run: pnpm test:run --maxWorkers=4
+        run: pnpm test:run --maxWorkers=${{ matrix.maxWorkers }}
 
   # ── 阶段 3: 类型检查 + 构建验证 ──
   build:
@@ -80,7 +116,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version-file: .node-version
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
@@ -112,20 +148,17 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version-file: .node-version
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
-
-      - name: 静态验证 Docker 与发布接线
-        run: pnpm docker:smoke
 
       - name: 生成隔离容器的烟测凭据
         run: |
           node -e 'const fs = require("node:fs"); const { randomBytes } = require("node:crypto"); const token = randomBytes(32).toString("hex"); console.log("::add-mask::" + token); fs.appendFileSync(process.env.GITHUB_ENV, "INFOS_API_TOKEN=" + token + "\n");'
 
       - name: 验证 Compose 配置
-        run: docker compose config --quiet
+        run: pnpm docker:validate
 
       - name: 构建完整镜像
         run: docker compose build
@@ -141,7 +174,7 @@ jobs:
           curl --fail http://localhost:3000/applications/pictoria/
 
       - name: 验证子应用启动、传输与停止
-        run: node scripts/docker-runtime-smoke.mjs http://localhost:3000
+        run: pnpm docker:smoke http://localhost:3000
 
       - name: 输出容器日志
         if: failure()

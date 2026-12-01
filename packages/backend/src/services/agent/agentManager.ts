@@ -31,15 +31,25 @@ import type { PathResolver } from '../../core/pathResolver'
 import type { AgentPublicProfile } from '@infos/shared'
 import type { ConfigRepository } from '../../repositories/config.repo'
 import type { PetStateService } from './petStateService'
+import { installAgentCard } from './agentCardInstall'
 import { createLogger } from '../../lib/logger'
 
 const logger = createLogger('AgentManager')
 
 /** 旧版官方头像指纹，仅识别未被用户更换的默认资源副本。 */
-const LEGACY_BUILTIN_AVATAR_SHA256: Readonly<Record<string, string>> = {
-  pero: '23bc63e925972e716098d69fc529e58653e83d69cc7ab2e9a2412005f3cdb22e',
-  nana: '78583973e0532d3943833803de713c8e0866f0303f120f1fef30d353fd9f2d8c',
-  tsukinaga: 'af312b624567d25a93ed802cbf8ab99619d55ecfb6b12b521aaf45912559a8f1',
+const LEGACY_BUILTIN_AVATAR_SHA256: Readonly<Record<string, readonly string[]>> = {
+  pero: [
+    '23bc63e925972e716098d69fc529e58653e83d69cc7ab2e9a2412005f3cdb22e',
+    'b892ac785eed8997c7ccef8c6c2bbf593d0952a698c19270046a014494b78d31',
+  ],
+  nana: [
+    '78583973e0532d3943833803de713c8e0866f0303f120f1fef30d353fd9f2d8c',
+    '59456d85570dacf73f10e8d219ded2244c12289b6546551741caf55f30a6037d',
+  ],
+  tsukinaga: [
+    'af312b624567d25a93ed802cbf8ab99619d55ecfb6b12b521aaf45912559a8f1',
+    '5033ff41e1c6c983db2b4241825aa050a9c56675731c4cf47801ebf907038416',
+  ],
 }
 
 /**
@@ -133,7 +143,6 @@ export interface AgentProfile {
    * 各角色的称呼独立配置，渲染提示词/台词时按该 Agent 的称呼占位。
    */
   ownerAppellation: string
-  // AIOS: workPersona 已移除（work 模式废弃），Social 由子 Agent 处理
   /** 社交模式特征标签 */
   socialTraits: string[]
   /** 社交绑定 (QQ ID 等) */
@@ -163,6 +172,12 @@ export interface AgentProfile {
 // ─────────────────────────────────────────────
 
 export class AgentManager {
+  private onRegistration?: (agentId: string) => void
+
+  setRegistrationHandler(handler: (agentId: string) => void): void {
+    this.onRegistration = handler
+    for (const id of this.agents.keys()) handler(id)
+  }
   /** 所有已加载的 Agent */
   private agents = new Map<string, AgentProfile>()
 
@@ -178,7 +193,7 @@ export class AgentManager {
   /** 已启用的 Agent ID 集合 */
   enabledAgents = new Set<string>()
 
-  /** 会话角色状态服务，用于合并当前会话的动态台词。 */
+  /** 角色共享状态服务，用于合并有效期内的动态台词。 */
   private petStateService?: PetStateService
 
   constructor(
@@ -193,6 +208,26 @@ export class AgentManager {
     this.petStateService = service
   }
 
+  /** 角色目录加载完成后的回调，用于导入角色资源包内嵌的世界书。 */
+  private agentsLoadedListener?: (agents: Array<{ id: string; directory: string }>) => void
+
+  /** 注册后立即以当前角色执行一次，此后每次重载角色目录都会再次通知。 */
+  setAgentsLoadedListener(
+    listener: (agents: Array<{ id: string; directory: string }>) => void,
+  ): void {
+    this.agentsLoadedListener = listener
+    this.notifyAgentsLoaded()
+  }
+
+  private notifyAgentsLoaded(): void {
+    this.agentsLoadedListener?.(
+      [...this.agents.values()].map((profile) => ({
+        id: profile.id,
+        directory: path.dirname(profile.configPath),
+      })),
+    )
+  }
+
   /** 扫描并加载所有 Agent 配置 */
   reloadAgents(): void {
     this.agents.clear()
@@ -202,6 +237,7 @@ export class AgentManager {
     if (existsSync(builtinDir)) this.scanAgents(builtinDir)
 
     // 2. Workshop Agent（订阅包可采用 agents/、assets/agents/ 或 item 根布局）
+    // 角色清单与人设是声明式资源，恢复模式只暂停第三方运行代码，不隐藏角色资料。
     const workshopRoots =
       (this.pathResolver as PathResolver & { getRoots?: (prefix: string) => string[] }).getRoots?.(
         '@workshop',
@@ -240,6 +276,7 @@ export class AgentManager {
     }
 
     logger.info(__t('logs.agent', '已加载 {0} 个 Agent', [this.agents.size]))
+    this.notifyAgentsLoaded()
   }
 
   /** 将当前生效的官方或用户角色导出为客户端可落盘的版本化资源包。 */
@@ -290,6 +327,34 @@ export class AgentManager {
   /** 获取 Agent */
   getAgent(agentId: string): AgentProfile | undefined {
     return this.agents.get(agentId.toLowerCase())
+  }
+
+  /** 损坏或未加载的用户目录也占用 ID，导入不得静默覆盖其中的资源。 */
+  hasAgentPackage(id: string): boolean {
+    return (
+      this.agents.has(id) || existsSync(path.join(this.pathResolver.resolve('@data/agents'), id))
+    )
+  }
+
+  /** 在同盘暂存资源并保留原目录；同步回调失败时恢复磁盘和内存，不触发旧包自动导书。 */
+  installCard<T>(id: string, files: Map<string, Buffer>, complete: () => T): T {
+    return installAgentCard(
+      {
+        agentsRoot: this.pathResolver.resolve('@data/agents'),
+        dataRoot: this.pathResolver.resolve('@data'),
+        agents: this.agents,
+        enabledAgents: () => this.enabledAgents,
+        loadAgentConfig: (agentId, agentDir, configPath) =>
+          this.loadAgentConfig(agentId, agentDir, configPath),
+      },
+      id,
+      files,
+      () => {
+        const result = complete()
+        this.onRegistration?.(id)
+        return result
+      },
+    )
   }
 
   /**
@@ -421,6 +486,7 @@ export class AgentManager {
     // 同步内存 profile（加载路径统一走 loadAgentConfig 的同一套规则）
     const updated = this.loadAgentConfig(id, agentDir, configPath)
     this.agents.set(id, updated)
+    this.onRegistration?.(id)
 
     logger.info(__t('logs.agent', '已更新 Agent 配置: {0}', [id]))
     return updated
@@ -467,6 +533,7 @@ export class AgentManager {
       : path.join(targetDir, 'config.json')
     const updated = this.loadAgentConfig(id, targetDir, configPath)
     this.agents.set(id, updated)
+    this.onRegistration?.(id)
 
     return targetDir
   }
@@ -690,7 +757,6 @@ export class AgentManager {
     mkdirSync(agentDir, { recursive: true })
 
     // 写入 agent.json
-    // AIOS: work 模式已废弃（由 subagent 应用处理），Social 由子 Agent 处理
     const config = {
       name: opts.name,
       description: opts.description ?? '',
@@ -725,6 +791,7 @@ export class AgentManager {
     // 加载到内存
     const profile = this.loadAgentConfig(agentId, agentDir, configPath)
     this.agents.set(agentId, profile)
+    this.onRegistration?.(agentId)
     this.enabledAgents.add(agentId)
 
     logger.info(__t('logs.agent', '创建自定义 Agent: {0} ({1})', [opts.name, agentId]))
@@ -800,6 +867,7 @@ export class AgentManager {
     try {
       const profile = this.loadAgentConfig(id, agentDir, configPath)
       this.agents.set(profile.id, profile)
+      this.onRegistration?.(profile.id)
       this.ensureWorkspaceDir(profile.id)
       logger.debug(__t('logs.agent', '已加载 Agent: {0} ({1})', [profile.name, profile.id]))
     } catch (err) {
@@ -886,8 +954,6 @@ export class AgentManager {
     const raw = readFileSync(configPath, 'utf-8')
     const config = JSON.parse(raw) as Record<string, unknown>
 
-    // AIOS: workPersona/socialPersona 加载已移除（work 模式废弃，Social 由子 Agent 处理）
-
     // 特征
     const traits = (config.traits ?? {}) as Record<string, string[]>
     const socialTraits = traits.social ?? (config.social_traits as string[]) ?? []
@@ -939,8 +1005,8 @@ export class AgentManager {
       if (!existsSync(filePath)) continue
 
       const id = path.basename(agentDir).toLowerCase()
-      const legacyHash = LEGACY_BUILTIN_AVATAR_SHA256[id]
-      if (legacyHash) {
+      const legacyHashes = LEGACY_BUILTIN_AVATAR_SHA256[id]
+      if (legacyHashes) {
         const builtinAvatar = path.join(
           this.pathResolver.resolve('@app/backend/src/assets/agents'),
           id,
@@ -950,7 +1016,7 @@ export class AgentManager {
         if (
           filePath !== builtinAvatar &&
           existsSync(builtinAvatar) &&
-          createHash('sha256').update(readFileSync(filePath)).digest('hex') === legacyHash
+          legacyHashes.includes(createHash('sha256').update(readFileSync(filePath)).digest('hex'))
         ) {
           return builtinAvatar
         }
@@ -985,15 +1051,8 @@ export class AgentManager {
       const stat = statSync(agent.avatarPath)
       if (!stat.isFile()) return undefined
       const url = `/agents/${encodeURIComponent(agent.id)}/avatar`
-      const builtinAvatar = path.join(
-        this.pathResolver.resolve('@app/backend/src/assets/agents'),
-        agent.id,
-        'avatar.png',
-      )
-      // 默认资源更新后切换地址，避免浏览器继续复用旧头像的一小时缓存。
-      return agent.avatarPath === builtinAvatar
-        ? `${url}?v=${stat.size.toString(36)}-${Math.trunc(stat.mtimeMs).toString(36)}`
-        : url
+      // 覆盖角色卡或更新资源后切换地址，避免浏览器复用旧头像的一小时缓存。
+      return `${url}?v=${stat.size.toString(36)}-${stat.mtimeMs.toString(36)}`
     } catch {
       return undefined
     }

@@ -1,4 +1,5 @@
 import { getClientCredential } from '../utils/clientCredential'
+import { getBackendOrigin, fetchBackend } from './clientConnection'
 import { ipcMain } from 'electron'
 import { desktopTabs } from '../windows/desktopTabs'
 
@@ -26,13 +27,13 @@ export function registerArcaSurface(): void {
       method = 'POST'
     } else throw new Error('协作操作未开放')
     if (body && body.length > 32000) throw new Error('协作请求过大')
-    const origin = `http://127.0.0.1:${Number(process.env.PERO_PORT ?? 9120)}`
+    const origin = getBackendOrigin()
     const token = getClientCredential()
     const headers = {
       'content-type': 'application/json',
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     }
-    const response = await fetch(`${origin}/api/applications/arca/collaboration${route}`, {
+    const response = await fetchBackend(`${origin}/api/applications/arca/collaboration${route}`, {
       method,
       body,
       headers,
@@ -48,7 +49,7 @@ export function registerArcaSurface(): void {
         (status.agents ?? []).map(async (agent) => {
           if (!agent.avatarUrl) return
           try {
-            const avatar = await fetch(
+            const avatar = await fetchBackend(
               `${origin}/api/agents/${encodeURIComponent(agent.id)}/avatar`,
               { headers, signal: AbortSignal.timeout(8000), redirect: 'error' },
             )

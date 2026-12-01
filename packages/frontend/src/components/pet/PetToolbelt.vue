@@ -9,6 +9,10 @@ import type BedrockAvatar from '../avatar/BedrockAvatar.vue'
 import PetHudIcon from './PetHudIcon.vue'
 import PetAppearancePanel from './PetAppearancePanel.vue'
 import PetConversationPicker from './PetConversationPicker.vue'
+import UserAvatar from '../user/UserAvatar.vue'
+import { useUserAvatar } from '../../composables/ui/useUserAvatar'
+
+const userAvatar = useUserAvatar()
 
 const props = defineProps<{
   panel: PetPanel
@@ -16,6 +20,7 @@ const props = defineProps<{
   agentId?: string
   threadId?: string | null
   threadTitle?: string
+  threadKind?: 'main' | 'side'
   switching?: boolean
   message: string
   thinking?: boolean
@@ -112,7 +117,12 @@ watch(
   { flush: 'post' },
 )
 function focusInput() {
-  if (props.panel === 'chat') inputElement.value?.focus()
+  if (props.panel !== 'chat') return
+  // 光点展开后退出交互区域；输入暂不可用时把焦点交给面板内的可用按钮。
+  const target = inputElement.value?.disabled
+    ? content.value?.querySelector<HTMLButtonElement>('button:not(:disabled)')
+    : inputElement.value
+  target?.focus({ preventScroll: true })
 }
 function sendOnEnter(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229) return
@@ -191,6 +201,7 @@ onMounted(() => {
                 :pet-name="petName"
                 :thread-id="threadId"
                 :thread-title="threadTitle"
+                :thread-kind="threadKind"
                 :switching="switching"
                 @select-agent="(id, complete) => emit('select-agent', id, complete)"
                 @select-thread="(id, complete) => emit('select-thread', id, complete)"
@@ -198,6 +209,10 @@ onMounted(() => {
                 @focus-input="nextTick(focusInput)"
               />
               <p class="muted">{{ __t('ui.pet', '完整回复与历史记录在主应用中阅读') }}</p>
+              <div class="pet-user-identity">
+                <UserAvatar :size="24" />
+                <span>{{ userAvatar.name.value }}</span>
+              </div>
               <textarea
                 ref="inputElement"
                 :value="message"
@@ -309,6 +324,10 @@ onMounted(() => {
               <button type="button" class="menu-item" @click="emit('open-section', 'voice_config')">
                 <PetHudIcon name="mic" size="sm" />
                 {{ __t('ui.pet', '语音与快捷键') }}
+              </button>
+              <button type="button" class="menu-item" @click="emit('open-section', 'cards')">
+                <PetHudIcon name="sparkle" size="sm" />
+                {{ __t('ui.pet', '桌面卡片') }}
               </button>
               <slot name="window-settings" />
             </template>

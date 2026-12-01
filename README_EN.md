@@ -11,13 +11,13 @@
   <h3>Let AI become a truly warm companion</h3>
   <p>A digital home for personality, memory, and action. A companion to talk with — and bring your ideas to life.</p>
   <p>
-    <a href="https://github.com/YoKONCy/infOS/releases/latest"><img src="https://img.shields.io/github/v/release/YoKONCy/infOS?style=flat-square&amp;label=Release&amp;labelColor=252737&amp;color=9b87cf" alt="Latest release" /></a>
-    <a href="https://github.com/YoKONCy/infOS/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/YoKONCy/infOS/ci.yml?branch=main&amp;style=flat-square&amp;logo=githubactions&amp;logoColor=white&amp;label=CI&amp;labelColor=252737" alt="CI workflow status" /></a>
-    <a href="./LICENSE"><img src="https://img.shields.io/github/license/YoKONCy/infOS?style=flat-square&amp;label=License&amp;labelColor=252737&amp;color=789cce" alt="Apache-2.0 license" /></a>
-    <a href="https://github.com/YoKONCy/infOS/releases"><img src="https://img.shields.io/github/downloads/YoKONCy/infOS/total?style=flat-square&amp;label=Downloads&amp;labelColor=252737&amp;color=c78faf" alt="Total release downloads" /></a>
-    <a href="https://github.com/YoKONCy/infOS/stargazers"><img src="https://img.shields.io/github/stars/YoKONCy/infOS?style=flat-square&amp;logo=github&amp;labelColor=252737&amp;color=b5a0da" alt="GitHub Stars" /></a>
+    <a href="https://github.com/Astrmira/infOS/releases/latest"><img src="https://img.shields.io/github/v/release/Astrmira/infOS?style=flat-square&amp;label=Release&amp;labelColor=252737&amp;color=9b87cf" alt="Latest release" /></a>
+    <a href="https://github.com/Astrmira/infOS/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Astrmira/infOS/ci.yml?branch=main&amp;style=flat-square&amp;logo=githubactions&amp;logoColor=white&amp;label=CI&amp;labelColor=252737" alt="CI workflow status" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/github/license/Astrmira/infOS?style=flat-square&amp;label=License&amp;labelColor=252737&amp;color=789cce" alt="Apache-2.0 license" /></a>
+    <a href="https://github.com/Astrmira/infOS/releases"><img src="https://img.shields.io/github/downloads/Astrmira/infOS/total?style=flat-square&amp;label=Downloads&amp;labelColor=252737&amp;color=c78faf" alt="Total release downloads" /></a>
+    <a href="https://github.com/Astrmira/infOS/stargazers"><img src="https://img.shields.io/github/stars/Astrmira/infOS?style=flat-square&amp;logo=github&amp;labelColor=252737&amp;color=b5a0da" alt="GitHub Stars" /></a>
   </p>
-  <p><a href="#quick-start"><b>Download</b></a>　 /　 <a href="https://www.perofamily.top"><b>Documentation</b></a>　 /　 <a href="#sub-apps"><b>Explore sub-apps</b></a>　 /　 <a href="https://github.com/YoKONCy/infOS/issues"><b>Feedback</b></a></p>
+  <p><a href="#quick-start"><b>Download</b></a>　 /　 <a href="https://wiki.perofamily.top"><b>Documentation</b></a>　 /　 <a href="#sub-apps"><b>Explore sub-apps</b></a>　 /　 <a href="https://github.com/Astrmira/infOS/issues"><b>Feedback</b></a></p>
 </div>
 
 <br />
@@ -86,7 +86,7 @@ In the current AI explosion era, we've seen too many powerful tools — they are
 - **Proactive Care**: No longer just "ask and answer". It can understand your state and offer a caring word at the right moment.
 - **Evolution**: It makes mistakes, but it also reflects. Through the NIT tool protocol and the Reflection self-introspection system, it learns how to understand you better with each interaction.
 
-PeroperoChat is more than a desktop pet app — it's **Pero's "soul container"**; **infOS** is the intelligent runtime kernel that carries it, an AI workstation centered around a "Principal Agent". It has been fully rewritten from Python to a **TypeScript full-stack architecture** (Hono + Vue 3 + Electron), with core high-performance operators implemented in **Rust**: conversations are carried by the Thread model, context is assembled by a read-only compiler, and memories pass through "candidate → gate → canonical memory" — so every bit of warmth rests on clear, auditable engineering.
+PeroperoChat is more than a desktop pet app — it's **Pero's "soul container"**; **infOS** is the intelligent runtime kernel that carries it, an AI workstation centered around a "Principal Agent". It has been fully rewritten from Python to a **TypeScript full-stack architecture** (Hono + Vue 3 + Electron), with native storage and retrieval integrated through the upstream **TriviumDB** npm package: conversations are carried by the Thread model, context is assembled by a read-only compiler, and memories pass through "candidate → gate → canonical memory" — so every bit of warmth rests on clear, auditable engineering.
 
 <br/>
 
@@ -106,13 +106,12 @@ PeroperoChat is more than a desktop pet app — it's **Pero's "soul container"**
 
 ### 🏗️ Infrastructure
 
-The foundation that lets an AI companion **actually run**: Electron for the desktop shell, a Node service (Hono) for the backend, and Rust for the performance-critical pieces. Together they form a runtime that can be deployed independently, audited, and extended — an "AI operating system" foundation.
+The foundation that lets an AI companion **actually run**: Electron for the desktop shell, a Node service (Hono) for the backend, and the upstream TriviumDB package for native storage and retrieval. Together they form a runtime that can be deployed independently, audited, and extended — an "AI operating system" foundation.
 
 <p>
   <img src="https://img.shields.io/badge/TypeScript-3178c6?style=flat-square&amp;logo=typescript&amp;logoColor=white" alt="TypeScript" />
   <img src="https://img.shields.io/badge/Vue_3-4b8978?style=flat-square&amp;logo=vuedotjs&amp;logoColor=white" alt="Vue 3" />
   <img src="https://img.shields.io/badge/Electron-657e96?style=flat-square&amp;logo=electron&amp;logoColor=white" alt="Electron" />
-  <img src="https://img.shields.io/badge/Rust-936d85?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Rust" />
   <img src="https://img.shields.io/badge/Node.js-668c6a?style=flat-square&amp;logo=nodedotjs&amp;logoColor=white" alt="Node.js" />
   <img src="https://img.shields.io/badge/Docker-648fc4?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker" />
   <img src="https://img.shields.io/badge/SQLite-637a9c?style=flat-square&amp;logo=sqlite&amp;logoColor=white" alt="SQLite" />
@@ -147,7 +146,7 @@ Put the three together and you get **infOS**: solid infrastructure carrying a wa
 - **🎮 Immersive 3D Interaction**: Pero isn't a static image — it's a 3D character with skeletal animation (built on the Bedrock 3D engine). You can drag it, poke it, and it reacts physically; transparent rendering makes it feel like it's floating above your desktop window.
 - **🎭 Multi-character Coexistence & Custom Personas**: Want several companions at once? No problem. Each persona file declares a character's personality, which tools it can use, and what it's good at — multiple distinct AI companions can live on your desktop at the same time.
 - **🏠 Multi-character Stronghold Rooms**: Put several companions in one "room". Each has its own memory and permissions, yet they can naturally chat with each other — a direct, intuitive expression of "one principal Agent manages the whole, and rooms never overstep each other".
-- **🗂️ Saves & Workshop**: Characters, models, and extensions can all be saved, subscribed to, and shared via Steam Cloud and the Workshop, with sources split into **Official / Workshop / Local** tiers. Install and use; switch devices without losing anything.
+- **🗂️ Resources & saves**: Use official and local resources, and discover Steam Workshop models in the desktop client. Steam local mode saves full snapshots automatically and again before exit, retaining local checkpoints for retries. Recovery across devices preserves local data and handles conflicts.
 - **🎨 Pixel + Glass Design Language**: Pixel-art icons + frosted-glass texture, softened with gentle shadows and micro-animations for a light, breathing feel. The whole UI is kept consistent by a custom component library (PButton, PCard, PModal, etc.).
 
 <br />
@@ -188,7 +187,7 @@ Put the three together and you get **infOS**: solid infrastructure carrying a wa
 
 > For developers — this is the "how it works under the hood" part, so there are more technical terms, but each one comes with a plain-language explanation.
 
-- **⚡ Millisecond Associative Memory**: Recalling relevant things from a huge memory store, in milliseconds. It uses a proprietary retrieval algorithm (PEDSA) with the core code written in Rust (the TriviumDB engine), and hits roughly **2.95ms** in a benchmark with 100 million noise entries. During retrieval it also combines semantic decomposition, graph diffusion, and diversity sampling, so results are both accurate and non-redundant.
+- **⚡ Associative Memory**: Text, vector, and graph retrieval use the upstream TriviumDB npm package. infOS maintains event notes, provenance, retrieval orchestration, and data consistency; native engine source and its build toolchain are maintained upstream.
 - **🧠 Principal Agent + Thread Model**: Six things — identity, memory, workspace, context, conversation (Thread), and capabilities — are managed together for each companion. One conversation is one Thread, and the channel (`desktop` desktop / `group` stronghold) decides what context it uses, what it remembers, and what it can do ("companion" has been retired into a request-level `ambient` scope, no longer a persistent channel). Whoever is in which window or room stays there; nothing bleeds across.
 - **✍️ Read-only Context Compiler**: The prompt fed to the AI isn't assembled ad hoc by the frontend — the backend "compiles" it. History is never duplicated, and every piece of information can answer "why is this in this round's prompt", making it easy to inspect and audit.
 - **📜 NIT Tool Protocol**: A small "scripting language" for AI, letting it orchestrate multi-step operations like a mini program (with conditionals, loops, parallelism, and error handling), then execute them through standard tool calls.
@@ -219,9 +218,9 @@ flowchart TD
             API["Hono REST API (:9120)"]
             Agent["Agent Service + ReAct Loop"]
 
-            subgraph "Memory Core"
-                TDB["TriviumDB (Rust N-API)"]
-                NIT["NIT Runtime (Rust N-API)"]
+            subgraph "Storage & Tool Runtime"
+                TDB["TriviumDB (upstream native dependency)"]
+                NIT["NIT Runtime (TypeScript)"]
             end
 
             API --> Agent
@@ -309,7 +308,8 @@ infOS/
 │   │       ├── components/        # 🧱 UI component library (Chat / Avatar / Stronghold / pixel/)
 │   │       ├── stores/            # 📦 Pinia global state
 │   │       └── api/               # 📡 Transport layer (IPC / REST auto-switch)
-│   └── wiki/                      # 📖 VitePress documentation site
+│   ├── wiki/                      # 📖 VitePress documentation site
+│   └── site/                      # 🌸 PeroperoChat official website
 │
 ├── electron/                      # 🖥️ Electron shell (main process/preload)
 ├── docker/                        # 🐳 Dockerfile (backend + frontend)
@@ -324,7 +324,7 @@ infOS/
 | :------------------ | :--------------- | :-------------------------------------------------- |
 | **Backend**         | Hono             | Lightweight, native TypeScript, Web-standard API    |
 | **Data access**     | Drizzle          | Reads like SQL, first-class SQLite support          |
-| **Vector + Graph**  | TriviumDB (Rust) | Proprietary engine: vector + graph + relations in one |
+| **Vector + Graph** | TriviumDB npm package | Upstream native engine; TS integration and data compatibility maintained here |
 | **Frontend**        | Vue 3 + Pinia    | Reactive + composable style, clear state management |
 | **Communication**   | JSON over WS     | Lightweight JSON over WebSocket (Protobuf is a future-extension option) |
 | **Desktop Shell**   | Electron         | 3D rendering + system-level interaction             |
@@ -345,7 +345,7 @@ infOS/
 
 PeroperoChat's companionship is powered by the infOS memory engine — the project's most critical technology. This engine isn't simply "store and retrieve"; it's a full **Perceive → Store → Associate → Retrieve → Reflect** loop: record what happened, recall related memories when needed, and tidy itself up afterward.
 
-All algorithms and performance are carried by the proprietary **TriviumDB** engine (a Rust "vector + graph" database). The rebuilt long-term memory is no longer a "summary node" but an **Agent's subjective event notes (EventNote) about real interactions with the user**: the system timeline is the authoritative backbone, and every note carries **Provenance** — answering where it came from, why it matters, and whether it has been superseded.
+Vector and graph storage use the upstream **TriviumDB** npm package; TypeScript services maintain retrieval orchestration and memory lifecycles. The rebuilt long-term memory is no longer a "summary node" but an **Agent's subjective event notes (EventNote) about real interactions with the user**: the system timeline is the authoritative backbone, and every note carries **Provenance** — answering where it came from, why it matters, and whether it has been superseded.
 
 ### The Life of a Memory
 
@@ -364,9 +364,7 @@ All algorithms and performance are carried by the proprietary **TriviumDB** engi
                                             ├─ SA-PPR diffusion          node count/token budget enforced
                                             ├─ FISTA residual search
                                             ├─ DPP diversity
-                                            ├─ ContextRNN bias
-                                            ├─ Leiden community boost
-                                            └─ Online feedback learning
+                                            └─ Leiden community boost
                          │                         │
                          └────────────┬────────────┘
                                       ▼
@@ -406,75 +404,42 @@ infOS separates “automatic memory recall” from “Agent-initiated graph quer
 
 | Mode | Entry | Retrieval | Guarantee |
 | :--- | :--- | :--- | :--- |
-| **Automatic RAG** | Context compilation for each turn | Vector + BM25 by default; optional SA-PPR advanced pipeline in Overview settings | Always adds the physical timeline tail and each hit's direct predecessor without consuming `top_k` |
+| **Automatic RAG** | Context compilation for each turn | Vector + BM25 by default; optional SA-PPR pipeline under Core Memory → RAG Configuration → Advanced Retrieval | Always adds the physical timeline tail and each hit's direct predecessor without consuming `top_k` |
 | **Active graph query** | `query_event_notes` tool | Deterministic BFS | Strict direction, edge-label, maximum-depth, maximum-node, and return-token budgets; unaffected by the SA-PPR switch |
 
-Advanced automatic RAG calls TriviumDB `searchAdvanced()`. `Enable SA-PPR advanced pipeline` is the master switch. When it is off, both frontend and backend force FISTA, DPP, ContextRNN, Leiden, and the feedback loop off.
+Advanced automatic RAG calls TriviumDB `searchAdvanced()`. `Enable SA-PPR advanced pipeline` is the master switch, with separate switches for FISTA, DPP, and Leiden.
 
-| Module | Purpose | Configuration relationship |
-| :--- | :--- | :--- |
-| SA-PPR | Diffuse from vector anchors through event relations to recall graph-related but semantically distant events | Master switch; diffusion depth, teleport probability, and minimum score are configurable |
-| FISTA | Recover weak residual signals unexplained by the base candidates | Depends on SA-PPR; independently switchable |
-| DPP | Reduce semantic redundancy among final candidates | Depends on SA-PPR; independently switchable |
-| ContextRNN | Generate an Embedding-sized `diffusionBias` from the current dialog trajectory | Depends on SA-PPR; independently switchable |
-| Leiden | Discover event communities and boost them using the Query or ContextRNN direction | Depends on SA-PPR; independently switchable |
-| Feedback loop | After a reply is successfully persisted, train minGRU and output weights from implicit memory-use signals | Depends on SA-PPR; independently switchable |
+| Module | Responsibility | Configuration |
+| --- | --- | --- |
+| SA-PPR | Retrieve through the event graph using the current query vector | Advanced pipeline master switch |
+| FISTA | Supplement weaker associations from residual signals | Requires SA-PPR; independently switchable |
+| DPP | Reduce semantic repetition among retrieved results | Requires SA-PPR; independently switchable |
+| Leiden | Discover event communities and weight them using the current query vector | Requires SA-PPR; independently switchable |
 
 <details>
-<summary><b>Go deeper: ContextRNN, Leiden, and the retrieval feedback loop</b></summary>
+<summary><b>Go deeper — query-driven advanced retrieval</b></summary>
 
-### Three Cognitive Components of Advanced Automatic RAG
-
-Each component handles one thing: **ContextRNN** senses "what we're talking about now", **Leiden clustering** automatically groups memories by topic, and the **feedback loop** corrects itself afterward.
-
-#### A. ContextRNN — Dialog Trajectory Awareness (minGRU)
-
-It acts as a continuously updated dialog-direction sensor. When SA-PPR and ContextRNN are enabled, each automatic RAG query updates a lightweight **minGRU** hidden state (256 dimensions), then projects it into a diffusion bias matching the current Embedding dimension:
-
-```
-  z_t = σ(W_z @ x_t)                    Gate
-  h̃_t = W_h @ x_t                      Candidate state
-  h_{t+1} = (1 - z_t) ⊙ h_t + z_t ⊙ h̃_t   State update
-```
-
-- **Generate diffusion bias**: `diffusionBias = W_out × h_t`, passed to TriviumDB to steer SA-PPR diffusion
-- **Dynamic input dimension**: Projection matrices follow the current Memory Store Embedding dimension instead of assuming 1536
-- **State persistence**: Checkpoint every minute and save hidden states plus online-learned weights on shutdown
-- **Implementation**: Retrieval-domain TypeScript minGRU + `ContextRnn`
-
-#### B. Leiden Clustering — Automatic Community Discovery
-
-Automatic RAG can call TriviumDB `leidenCluster()` to discover event communities. It measures each centroid against the Query/ContextRNN direction and uses that affinity as an advanced-candidate ranking boost. When ContextRNN is disabled, Leiden still works independently with the Query Embedding.
-
-#### C. Retrieval Feedback Loop — Implicit Signal Collection
-
-Feedback applies only to advanced automatic-RAG hits for the current Pair. Traces are isolated by Pair ID so concurrent Threads cannot overwrite each other. After the Assistant reply is successfully persisted, the system derives implicit positive or negative feedback from whether event topics/participants appear in the reply, then updates minGRU and the output matrix online. Ephemeral turns do not train, and training failures never fail an already completed reply.
-
-#### Advanced Automatic-RAG Real-time Flow
+Leiden clustering uses TriviumDB `leidenCluster()` to obtain event communities and their centroids. Affinity between the current query vector and those centroids contributes to candidate ranking. Each query reads the current retrieval configuration. Retrieval revisions invalidate in-flight results when memories are deleted or restored.
 
 ```text
-  User input ──→ Query Embedding
-                 ├─ Optional ContextRNN update and diffusionBias
-                 ├─ TriviumDB searchAdvanced
-                 │  ├─ Vector/text anchoring
-                 │  ├─ Optional FISTA
-                 │  ├─ SA-PPR graph diffusion
-                 │  └─ Optional DPP
-                 ├─ Optional Leiden community boost
-                 ├─ Select top_k
-                 ├─ Add timeline tail and direct predecessors
-                 └─ Prompt injection → LLM → optional Pair-level feedback training
+Current query → Embedding → searchAdvanced()
+                              ├─ SA-PPR graph diffusion
+                              ├─ Optional FISTA residual expansion
+                              └─ Optional DPP diversity selection
+                            → Optional Leiden community weighting
+                            → Timeline supplements and token-budget selection
+                            → ContextCompiler assembly
 ```
 
-> This flow belongs only to automatic RAG. `query_event_notes` always uses deterministic BFS and never passes through ContextRNN, SA-PPR, Leiden, FISTA, DPP, or feedback training.
+The `query_event_notes` tool performs deterministic BFS graph queries with edge-type, direction, and output-budget controls.
 
 </details>
 
 ### 3. TriviumDB Engine Layer
 
-All vectors, graphs, and retrieval algorithms are unified under **TriviumDB** (the proprietary Rust engine):
+Vector and graph indexes use the upstream **TriviumDB** npm package; infOS maintains application retrieval and data lifecycles:
 
-- **Vector + graph unified storage**: A `.tdb` file stores both the "similarity index" (HNSW) and the "relationship graph", so a single file can be fully migrated
+- **Vector + graph storage**: TriviumDB provides vector and relation indexes. Migration requires a consistent snapshot of the complete file group; copying only the `.tdb` main file is insufficient
 - **Native dual-layer graph**: One "temporal chain graph" (ordered by time) + one "entity concept graph" (ordered by concept relations), both written through the same interface
 - **Memory isolation & diary interop**: Each companion has its own event-memory store (`memory.tdb`); the social runtime can read that Agent's daily notes (`dailynotes/*.md`) through the host diary port, sharing the same diary with desktop
 
@@ -606,7 +571,7 @@ infOS provides a one-command Docker Compose deployment backed by prebuilt GHCR i
 
 ```bash
 # Download the deployment file from the latest Release
-curl -LO https://github.com/YoKONCy/infOS/releases/latest/download/docker-compose.yml
+curl -LO https://github.com/Astrmira/infOS/releases/latest/download/docker-compose.yml
 
 # Pull and start the pinned Backend + Frontend images
 docker compose up -d
@@ -624,8 +589,8 @@ docker compose up -d
 
 | Container | Image | Default ports |
 | :--- | :--- | :--- |
-| `backend` | `ghcr.io/yokoncy/infos-backend:<version>` | `:9120` (API), `:9121` (capability channel) |
-| `frontend` | `ghcr.io/yokoncy/infos-frontend:<version>` | `:3000` (Web) |
+| `backend` | `ghcr.io/astrmira/infos-backend:<version>` | `:9120` (API), `:9121` (capability channel) |
+| `frontend` | `ghcr.io/astrmira/infos-frontend:<version>` | `:3000` (Web) |
 
 Data is persisted in the `infos-data` and `infos-workspaces` Docker volumes. You may set `INFOS_WEB_PORT`, `INFOS_PORT`, `INFOS_CAPABILITY_PORT`, `INFOS_LOG_LEVEL`, and `INFOS_API_TOKEN` before startup. The repository-root `docker-compose.yml` remains available for developers who want to build local images from source.
 
@@ -641,11 +606,11 @@ Data is persisted in the `infos-data` and `infos-workspaces` Docker volumes. You
       <sub>08 / HELLO, COMPANION</sub>
       <h3>Choose a companion. Start your story.</h3>
       <ol>
-        <li>Download the latest <a href="https://github.com/YoKONCy/infOS/releases/latest">Windows release</a>.</li>
+        <li>Download the latest <a href="https://github.com/Astrmira/infOS/releases/latest">Windows release</a>.</li>
         <li>Install to a path without CJK characters.</li>
         <li>Run <b>萌动链接：PeroperoChat！.exe</b>, then choose a companion and launch mode in the launcher.</li>
       </ol>
-      <p><a href="https://github.com/YoKONCy/infOS/releases/latest"><b>Get the latest release →</b></a></p>
+      <p><a href="https://github.com/Astrmira/infOS/releases/latest"><b>Get the latest release →</b></a></p>
     </td>
     <td width="66%" valign="top"><a href=".github/assets/showcase-launcher.png"><img src=".github/assets/showcase-launcher.png" width="100%" alt="Light infOS launcher showing companion selection and service checks" /></a></td>
   </tr>
@@ -663,7 +628,7 @@ Data is persisted in the `infos-data` and `infos-workspaces` Docker volumes. You
 #### Step 1: Clone the repository
 
 ```bash
-git clone https://github.com/YoKONCy/infOS.git
+git clone https://github.com/Astrmira/infOS.git
 cd infOS
 ```
 
@@ -732,7 +697,7 @@ Create an empty `.portable` file in the same directory as the `.exe`. The app wi
 
 ## 11 · Love & Community
 
-<p><a href="./LICENSE"><img src="https://img.shields.io/badge/Open_Source-Apache_2.0-9b87cf?style=flat-square&amp;labelColor=252737" alt="Apache-2.0 open source project" /></a>　<a href="https://github.com/YoKONCy/infOS/pulls">Contribute code</a> · <a href="https://github.com/YoKONCy/infOS/issues">Share ideas</a> · <a href="https://www.perofamily.top">Improve the docs</a></p>
+<p><a href="./LICENSE"><img src="https://img.shields.io/badge/Open_Source-Apache_2.0-9b87cf?style=flat-square&amp;labelColor=252737" alt="Apache-2.0 open source project" /></a>　<a href="https://github.com/Astrmira/infOS/pulls">Contribute code</a> · <a href="https://github.com/Astrmira/infOS/issues">Share ideas</a> · <a href="https://wiki.perofamily.top">Improve the docs</a></p>
 
 **infOS and PeroperoChat are completely non-profit open source projects.**
 
@@ -753,8 +718,8 @@ We are a group of developers who love AI, anime culture, and technology. We buil
 
 One person's idea can be a starting point; a community's participation carries it further. Whether you develop, design, create, or simply want to share your experience, you are welcome to help shape the future of infOS and its desktop companions.
 
-<a href="https://github.com/YoKONCy/infOS/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=YoKONCy/infOS" alt="infOS GitHub contributors, updated automatically from contribution records" />
+<a href="https://github.com/Astrmira/infOS/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=Astrmira/infOS" alt="infOS GitHub contributors, updated automatically from contribution records" />
 </a>
 
 <sub>This display updates automatically from GitHub contribution records. Click the avatars to see the full list. We also thank everyone contributing ideas, testing, documentation, and creative work, and look forward to welcoming more contributors.</sub>
@@ -773,16 +738,16 @@ Thank you to the following model creators for giving virtual companions expressi
 
 ### Watch it grow with us
 
-<a href="https://star-history.com/#YoKONCy/infOS&amp;Date">
+<a href="https://star-history.com/#Astrmira/infOS&amp;Date">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=YoKONCy/infOS&amp;type=Date&amp;theme=dark" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=YoKONCy/infOS&amp;type=Date" />
-    <img src="https://api.star-history.com/svg?repos=YoKONCy/infOS&amp;type=Date" width="100%" alt="infOS GitHub star history" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Astrmira/infOS&amp;type=Date&amp;theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Astrmira/infOS&amp;type=Date" />
+    <img src="https://api.star-history.com/svg?repos=Astrmira/infOS&amp;type=Date" width="100%" alt="infOS GitHub star history" />
   </picture>
 </a>
 
 <p align="center"><b>Solid infrastructure. A warm digital life.</b><br /><sub>Infrastructure · Infomorph · Infinity</sub></p>
-<p align="center"><a href="#top">Back to top ↑</a> · <a href="https://github.com/YoKONCy/infOS/releases/latest">Download infOS</a> · <a href="https://store.steampowered.com/app/4457100">Meet PeroperoChat on Steam</a></p>
+<p align="center"><a href="#top">Back to top ↑</a> · <a href="https://github.com/Astrmira/infOS/releases/latest">Download infOS</a> · <a href="https://store.steampowered.com/app/4457100">Meet PeroperoChat on Steam</a></p>
 
 <!--
   🐾 "Meow! If you found this, you're officially a friend of Pero."

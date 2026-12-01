@@ -9,12 +9,30 @@ import type { ChatDelta, ChatMessage } from '@infos/backend/services/llm/types'
 import type { ModelConfig } from '@infos/backend/services/llm/llmService'
 import { LlmService } from '@infos/backend/services/llm/llmService'
 import { readToolObservation } from '@infos/backend/services/execution/toolObservation'
+import { ConversationSurfaceProjector } from '@infos/backend/projections/conversationSurfaceProjector'
 
 const modelConfig: ModelConfig = {
+  assistantPrefill: 'supported',
   provider: 'openai',
   modelId: 'test-model',
   apiKey: 'test-key',
 }
+
+// 桌面应用工具按需展开；以下记录模拟此前已成功展开，保留接管与审批测试的原始目标。
+const expandedDesktopHistory: ChatMessage[] = [
+  {
+    role: 'assistant',
+    content: null,
+    toolCalls: [
+      {
+        id: 'desktop-expand',
+        type: 'function',
+        function: { name: 'expand_advanced_tools', arguments: '{}' },
+      },
+    ],
+  },
+  { role: 'tool', toolCallId: 'desktop-expand', content: '已展开', toolExecutionFailed: false },
+]
 
 async function* streamFrom(chunks: ChatDelta[]) {
   for (const chunk of chunks) {
@@ -41,6 +59,476 @@ async function collectLoop(params: Parameters<typeof runReActLoop>[0]) {
 }
 
 describe('runReActLoop', () => {
+  it('自然答复交付前收到补话，模型按实际顺序合答，旧草稿只留在过程里', async () => {
+    const requests: ChatMessage[][] = []
+    const inbox: ChatMessage[] = []
+    const chatStream = (_: ModelConfig, messages: ChatMessage[]) => {
+      requests.push(structuredClone(messages))
+      if (requests.length === 1) inbox.push({ role: 'user', content: '我换个时间，明天再去' })
+      return streamFrom([{ choices: [{ delta: { content: requests.length === 1 ? '那今天去。' : '好，改到明天。' },
+        finishReason: 'stop' }] }])
+    }
+    const { result } = await collectLoop({ llmService: { chatStream } as never, modelConfig,
+      tools: undefined, toolExecutor: undefined,
+      source: 'desktop', agentId: 'pero', messages: [{ role: 'user', content: '今天去' }],
+      readSupplements: async () => inbox.splice(0),
+    })
+    expect(requests).toHaveLength(2)
+    expect(requests[1]!.filter((m) => m.role === 'user').map((m) => m.content)).toEqual(['今天去', '我换个时间，明天再去'])
+    expect(result.contentBlocks.filter((b) => b.kind === 'narration')).toMatchObject([
+      { content: '那今天去。', phase: 'progress' }, { content: '好，改到明天。', phase: 'final' },
+    ])
+  })
+  it('工具执行期间收到补话，完整的工具回传位于补话之前', async () => {
+    const requests: ChatMessage[][] = []
+    const inbox: ChatMessage[] = []
+    const chatStream = (_: ModelConfig, messages: ChatMessage[]) => {
+      requests.push(structuredClone(messages))
+      return requests.length === 1
+        ? streamFrom([{ choices: [{ delta: { toolCalls: [{ index: 0, id: 'read', type: 'function',
+          function: { name: 'read_file', arguments: '{"file_path":"清单.md"}' } }] }, finishReason: 'tool_calls' }] }])
+        : streamFrom([{ choices: [{ delta: { content: '共有三项。' }, finishReason: 'stop' }] }])
+    }
+    await collectLoop({ llmService: { chatStream } as never, modelConfig, source: 'desktop', agentId: 'pero',
+      messages: [{ role: 'user', content: '读一下清单' }], readSupplements: async () => inbox.splice(0),
+      tools: [{ name: 'read_file', description: '读取文件', parameters: { type: 'object' } }],
+      toolExecutor: { execute: async () => {
+        inbox.push({ role: 'user', content: '只告诉我项数' })
+        return { output: '甲、乙、丙', isError: false, shouldTerminate: false, durationMs: 1 }
+      } },
+    })
+    expect(requests).toHaveLength(2)
+    expect(requests[1]!.slice(-3)).toMatchObject([
+      { role: 'assistant', toolCalls: [{ id: 'read' }] }, { role: 'tool', toolCallId: 'read' },
+      { role: 'user', content: '只告诉我项数' },
+    ])
+  })
+  it('极简侧会话首轮提供心流与完成工具，可直接交付回复并结束', async () => {
+    const args = { reply: '今天也想陪你聊聊。' }
+    const menus: string[][] = []
+    const chatStream = vi.fn((
+      _model: ModelConfig,
+      _messages: ChatMessage[],
+      options?: { tools?: Array<{ function: { name: string } }> },
+    ) => {
+      menus.push(options?.tools?.map((tool) => tool.function.name) ?? [])
+      return streamFrom([{ choices: [{ delta: {
+        toolCalls: [{ index: 0, id: 'minimal-finish', type: 'function',
+          function: { name: 'finish_task', arguments: JSON.stringify(args) } }],
+      }, finishReason: 'tool_calls' }] }])
+    })
+    const execute = vi.fn().mockResolvedValue({
+      output: JSON.stringify({ finished: true, reply: args.reply }),
+      durationMs: 1, isError: false, shouldTerminate: true,
+    })
+
+    const { result } = await collectLoop({
+      llmService: { chatStream } as never, modelConfig,
+      messages: [{ role: 'user', content: '聊聊天吧' }],
+      tools: ['update_flow_state', 'finish_task'].map((name) => ({
+        name, description: '对话工具', parameters: { type: 'object' },
+      })),
+      toolExecutor: { execute }, source: 'desktop', agentId: 'pero',
+      threadContext: { threadId: 'minimal-side', interactionMode: 'minimal' },
+    })
+
+    expect(menus).toHaveLength(1)
+    expect(menus[0]!.slice().sort()).toEqual(['finish_task', 'update_flow_state'])
+    expect(execute).toHaveBeenCalledWith('finish_task', args, 'desktop',
+      expect.objectContaining({ threadId: 'minimal-side', interactionMode: 'minimal' }))
+    expect(result.toolCalls.map((call) => ({ name: call.name, isError: call.isError })))
+      .toEqual([{ name: 'finish_task', isError: false }])
+    expect(result.contentBlocks).toContainEqual(expect.objectContaining({
+      kind: 'narration', phase: 'final', content: args.reply,
+    }))
+  })
+
+  it('据点可在首个模型请求中直接休息，执行结束工具收到等待意图', async () => {
+    const args = { reply: '', next_activity: { kind: 'rest' } }
+    const chatStream = vi.fn(() => streamFrom([{ choices: [{ delta: {
+      toolCalls: [{ index: 0, id: 'rest-now', type: 'function', function: { name: 'finish_task', arguments: JSON.stringify(args) } }],
+    }, finishReason: 'tool_calls' }] }]))
+    const execute = vi.fn().mockResolvedValue({ output: '{"finished":true,"reply":""}', durationMs: 1, isError: false, shouldTerminate: true })
+    const { result } = await collectLoop({
+      llmService: { chatStream } as never, modelConfig,
+      messages: [{ role: 'user', content: '当前没有新的事情需要处理' }],
+      tools: [{ name: 'finish_task', description: '结束当前执行', parameters: { type: 'object' } }],
+      toolExecutor: { execute }, source: 'group', agentId: 'pero',
+      threadContext: { threadId: 'main-pero', channel: 'group', interactionMode: 'work', sceneRoomId: 'living' },
+    })
+    expect(execute).toHaveBeenCalledWith('finish_task', args, 'group', expect.objectContaining({ threadId: 'main-pero', sceneRoomId: 'living' }))
+    expect(result.toolCalls.map((call) => ({ name: call.name, isError: call.isError }))).toEqual([{ name: 'finish_task', isError: false }])
+    expect(chatStream).toHaveBeenCalledTimes(1)
+  })
+  it('清理工具批次结束后重建下一次请求，正式消息和新记事本继续可用', async () => {
+    const base: ChatMessage[] = [
+      { role: 'system', content: '固定角色设定' },
+      { role: 'assistant', content: '此前正式发言' },
+      { role: 'user', content: '工作结束，继续聊天', cacheControl: { kind: 'current' } },
+    ]
+    const previous: ChatMessage[] = [
+      { role: 'assistant', content: null, cacheControl: { kind: 'history', workContext: true }, toolCalls: [
+        { id: 'previous-read', type: 'function', function: { name: 'read_file', arguments: '{"file_path":"old.md"}' } },
+      ] },
+      { role: 'tool', toolCallId: 'previous-read', content: '旧会话中的工作过程', cacheControl: { kind: 'history', workContext: true } },
+    ]
+    const requests: ChatMessage[][] = []
+    const chatStream = vi.fn((_model: ModelConfig, messages: ChatMessage[]) => {
+      requests.push(structuredClone(messages))
+      const call = requests.length === 1
+        ? { id: 'read-now', name: 'read_file', args: { file_path: 'current.md' } }
+        : { id: 'clear-now', name: 'clear_work_context', args: {} }
+      return requests.length < 3
+        ? streamFrom([{ choices: [{ delta: { toolCalls: [{ index: 0, id: call.id, type: 'function',
+            function: { name: call.name, arguments: JSON.stringify(call.args) } }] }, finishReason: 'tool_calls' }] }])
+        : streamFrom([{ choices: [{ delta: { content: '我们继续聊吧。' }, finishReason: 'stop' }] }])
+    })
+    const { result } = await collectLoop({
+      llmService: { chatStream } as never,
+      modelConfig, workContextBase: base,
+      messages: [base[0]!, ...previous, base[1]!, base[2]!],
+      tools: [{ name: 'read_file', description: '读取', parameters: {} },
+        { name: 'clear_work_context', description: '清理', parameters: {} }],
+      toolExecutor: { execute: vi.fn(async (name) => name === 'clear_work_context'
+        ? { output: '{"cleared":true}', durationMs: 1, isError: false, shouldTerminate: false,
+            metadata: { workContextCleared: true, notebookContext: '主文件新要点' } }
+        : { output: '本次执行中较早读取的正文', durationMs: 1, isError: false, shouldTerminate: false }) },
+      source: 'desktop', agentId: 'pero',
+      threadContext: { threadId: 'clear-live', interactionMode: 'work' },
+    })
+    expect(requests).toHaveLength(3)
+    const next = requests[2]!
+    expect(JSON.stringify(next)).not.toContain('旧会话中的工作过程')
+    expect(JSON.stringify(next)).not.toContain('本次执行中较早读取的正文')
+    expect(next).toContainEqual(expect.objectContaining({ role: 'assistant', content: '此前正式发言' }))
+    expect(next).toContainEqual(expect.objectContaining({ role: 'user', content: '工作结束，继续聊天' }))
+    expect(next).toContainEqual(expect.objectContaining({ content: '主文件新要点' }))
+    expect(next.find((message) => message.toolCalls?.some((call) => call.id === 'clear-now'))?.role).toBe('assistant')
+    expect(next.find((message) => message.toolCallId === 'clear-now')?.role).toBe('tool')
+    expect(result.toolCalls.map((call) => call.name)).toEqual(['read_file', 'clear_work_context'])
+    expect(result.messages.at(-1)?.content).toBe('我们继续聊吧。')
+  })
+
+  it('提前拒绝 finish_task 时先确认草稿再回传失败，最终投影保留调用记录', async () => {
+    const args = { reply: '完成', summary: '尚未执行' }
+    const execute = vi.fn()
+    const chatStream = vi
+      .fn()
+      .mockReturnValueOnce(
+        streamFrom([
+          {
+            choices: [
+              {
+                delta: {
+                  toolCalls: [
+                    {
+                      index: 0,
+                      id: 'early-finish',
+                      type: 'function',
+                      function: { name: 'finish_task', arguments: JSON.stringify(args) },
+                    },
+                  ],
+                },
+                finishReason: 'tool_calls',
+              },
+            ],
+          },
+        ]),
+      )
+      .mockReturnValueOnce(
+        streamFrom([{ choices: [{ delta: { content: '自然回复' }, finishReason: 'stop' }] }]),
+      )
+    const { yields, result } = await collectLoop({
+      llmService: { chatStream } as never,
+      modelConfig,
+      messages: [{ role: 'user', content: '你好' }],
+      tools: [{ name: 'finish_task', description: '完成', parameters: {} }],
+      toolExecutor: { execute },
+      source: 'desktop',
+      agentId: 'pero',
+      threadContext: { threadId: 'early', interactionMode: 'work' },
+    })
+    const events = yields.filter((item) => typeof item !== 'string')
+    const ready = events.findIndex((item) => item.event === 'tool_call_ready')
+    const returned = events.findIndex((item) => item.event === 'tool_result')
+    expect(ready).toBeGreaterThan(-1)
+    expect(ready).toBeLessThan(returned)
+    expect(events[ready]).toMatchObject({
+      data: {
+        draftId: 'tool-draft-1-0',
+        callId: 'early-finish',
+        name: 'finish_task',
+        args,
+      },
+    })
+    expect(events[returned]).toMatchObject({
+      data: { callId: 'early-finish', isError: true, durationMs: 0 },
+    })
+    expect(execute).not.toHaveBeenCalled()
+    expect(chatStream).toHaveBeenCalledTimes(2)
+    expect(result.contentBlocks[0]).toMatchObject({
+      kind: 'tool',
+      callId: 'early-finish',
+      name: 'finish_task',
+      args: JSON.stringify(args),
+      isError: true,
+      durationMs: 0,
+      sequence: 1,
+      turn: 1,
+    })
+    expect(result.messages).toContainEqual(
+      expect.objectContaining({
+        role: 'tool',
+        toolCallId: 'early-finish',
+        content: expect.stringContaining('尚未开放'),
+      }),
+    )
+    const surface = new ConversationSurfaceProjector().projectMessage(
+      {
+        messageId: '1',
+        threadId: 'early',
+        role: 'assistant',
+        content: '自然回复',
+        revision: 1,
+        status: 'completed',
+        attachments: [],
+        contentBlocks: result.contentBlocks,
+        toolCalls: result.toolCalls,
+      } as never,
+      'pero',
+    )
+    expect(surface.nodes).toContainEqual(
+      expect.objectContaining({
+        kind: 'tool-call',
+        props: expect.objectContaining({ callId: 'early-finish', state: 'failed' }),
+      }),
+    )
+    expect(surface.nodes).toContainEqual(
+      expect.objectContaining({
+        kind: 'tool-result',
+        props: expect.objectContaining({ callId: 'early-finish', isError: true }),
+      }),
+    )
+  })
+  it.each(['code_search', 'run_script'])(
+    '%s 搜索列表在实时和最终视图保留，模型审计不复制正文',
+    async (name) => {
+      const matches = Array.from({ length: 12 }, (_, index) => ({
+        file: `/project/${index}.ts`,
+        line: 3,
+        column: 7,
+        content: '搜索命中正文',
+      }))
+      const output = JSON.stringify({
+        matches,
+        total: 12,
+        fileCount: 12,
+        searchRoot: '/project',
+        respectGitIgnore: true,
+      })
+      const chatStream = vi
+        .fn()
+        .mockImplementationOnce(() =>
+          streamFrom([
+            {
+              choices: [
+                {
+                  delta: {
+                    toolCalls: [
+                      { index: 0, id: 'search-outer', function: { name, arguments: '{}' } },
+                    ],
+                  },
+                  finishReason: 'tool_calls',
+                },
+              ],
+            },
+          ]),
+        )
+        .mockImplementationOnce(() =>
+          streamFrom([{ choices: [{ delta: { content: '完成' }, finishReason: 'stop' }] }]),
+        )
+      const { result, yields } = await collectLoop({
+        llmService: { chatStream } as never,
+        modelConfig,
+        source: 'desktop',
+        messages: [{ role: 'user', content: '搜索代码' }],
+        tools: [{ name, description: '搜索', parameters: {} }],
+        toolExecutor: {
+          execute: async (_name, _args, _source, runtime) => {
+            if (name === 'run_script')
+              await runtime?.onToolObserved?.({
+                name: 'code_search',
+                args: {},
+                callId: 'search-child',
+                output,
+                isError: false,
+              })
+            return {
+              output: name === 'code_search' ? output : '完成',
+              isError: false,
+              durationMs: 1,
+              shouldTerminate: false,
+            }
+          },
+        },
+      })
+      const live = yields.find(
+        (value) =>
+          typeof value === 'object' &&
+          value.event === 'tool_result' &&
+          (value.data as { name?: string }).name === 'code_search',
+      )
+      expect(live).toBeDefined()
+      const block = result.contentBlocks.find(
+        (value) => value.kind === 'tool' && value.name === 'code_search',
+      )
+      expect(block?.kind).toBe('tool')
+      if (typeof live !== 'object' || live.event !== 'tool_result' || block?.kind !== 'tool')
+        throw new Error('缺少搜索视图')
+      expect(JSON.parse((live.data as { result: string }).result).matches).toHaveLength(12)
+      expect(JSON.parse(block.result!).matches).toHaveLength(12)
+      expect(JSON.parse(block.result!).searchRoot).toBe('/project')
+      expect(result.toolCalls.find((value) => value.name === 'code_search')?.result).not.toContain(
+        '搜索命中正文',
+      )
+    },
+  )
+
+  it.each([
+    { assistantPrefill: '', mode: 'once' as const },
+    { assistantPrefill: '我先查看。', mode: 'once' as const },
+    { assistantPrefill: '我先查看。', mode: 'continuous' as const },
+  ])(
+    '编译预填充保持工具配对与完整历史：$mode / $assistantPrefill',
+    async ({ assistantPrefill, mode }) => {
+      const requests: ChatMessage[][] = []
+      const snapshots: unknown[] = []
+      const prepareToolDefinitions = vi.fn(async (definitions) => definitions)
+      const chatStream = vi.fn((_config, messages: ChatMessage[]) => {
+        requests.push(structuredClone(messages))
+        return requests.length === 1
+          ? streamFrom([
+              {
+                choices: [
+                  {
+                    delta: {
+                      toolCalls: [
+                        {
+                          index: 0,
+                          id: 'prefill-tool',
+                          type: 'function',
+                          function: { name: 'lookup', arguments: '{}' },
+                        },
+                      ],
+                    },
+                    finishReason: 'tool_calls',
+                  },
+                ],
+              },
+            ])
+          : streamFrom([{ choices: [{ delta: { content: '查到了。' }, finishReason: 'stop' }] }])
+      })
+      const history: ChatMessage[] = [
+        { role: 'system', content: '固定规则' },
+        { role: 'user', content: '查询一下' },
+      ]
+      const { yields, result } = await collectLoop({
+        llmService: { chatStream } as never,
+        modelConfig,
+        messages: history,
+        promptPlan: assistantPrefill
+          ? {
+              assistantPrefill: {
+                content: assistantPrefill,
+                mode,
+                source: 'system.assistantPrefill',
+              },
+            }
+          : {},
+        onRequestCompiled: (request) => snapshots.push(structuredClone(request)),
+        prepareToolDefinitions,
+        tools: [{ name: 'lookup', description: '查询', parameters: { type: 'object' } }],
+        toolExecutor: {
+          execute: vi.fn().mockResolvedValue({
+            output: '查询结果',
+            durationMs: 1,
+            isError: false,
+            shouldTerminate: false,
+          }),
+        },
+        source: 'desktop',
+        config: { maxTurns: 2 },
+      })
+      expect(requests[0]!.slice(0, 2)).toEqual([
+        { role: 'system', content: '固定规则' },
+        { role: 'user', content: '查询一下' },
+      ])
+      expect(requests[0]!.at(-1)).toEqual(
+        assistantPrefill
+          ? { role: 'assistant', content: assistantPrefill, promptSegment: 'assistant_prefill' }
+          : { role: 'user', content: '查询一下' },
+      )
+      expect(requests[1]!.at(-1)?.role).toBe(
+        assistantPrefill ? 'assistant' : 'tool',
+      )
+      expect(requests[1]!.filter((message) => message.role === 'tool')).toHaveLength(1)
+      const replies = result.messages.filter((message) => message.role === 'assistant')
+      expect(replies).toHaveLength(2)
+      expect(replies[0]).toMatchObject({
+        content: null,
+        toolCalls: [{ id: 'prefill-tool' }],
+      })
+      expect(replies[1]!.content).toBe(assistantPrefill + '查到了。')
+      expect(yields.filter((item) => typeof item === 'string').join('')).toBe(
+        assistantPrefill + '查到了。',
+      )
+      expect(result.rawText).not.toContain('我先查看。')
+      expect(prepareToolDefinitions).toHaveBeenCalledTimes(1)
+      expect(snapshots).toHaveLength(2)
+      expect(snapshots[0]).toMatchObject({ turn: 1, messages: requests[0] })
+      expect(
+        history.filter((message) => message.promptSegment === 'assistant_prefill'),
+      ).toHaveLength(0)
+    },
+  )
+
+  it('接口拒绝预填充时保留原始异常，不发布预填充作为伪造答复', async () => {
+    const failure = new Error('模型接口不支持预填充')
+    const generator = runReActLoop({
+      llmService: {
+        chatStream: vi.fn(() =>
+          (async function* () {
+            yield* []
+            throw failure
+          })(),
+        ),
+        estimateInputTokens: vi.fn(() => 20),
+      } as never,
+      modelConfig,
+      messages: [{ role: 'user', content: '你好' }],
+      promptPlan: {
+        assistantPrefill: {
+          content: '我已经完成。',
+          mode: 'continuous',
+          source: 'system.assistantPrefill',
+        },
+      },
+      tools: [],
+      toolExecutor: undefined,
+      source: 'desktop',
+    })
+    const narration: string[] = []
+    let caught: unknown
+    try {
+      for await (const event of generator)
+        if (event.event === 'narration_delta') narration.push(event.data.delta)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBe(failure)
+    expect(narration).toEqual([])
+  })
+
   it.each([false, true])(
     'NIT 子调用进入实时事件和持久时间线，取消结果缺失时收口：%s',
     async (missingReceipt) => {
@@ -252,6 +740,7 @@ describe('runReActLoop', () => {
   })
 
   it('上游明确拒绝输入容量时自动缩窗重试，不重放历史工具', async () => {
+    const requestIds: Array<number | undefined> = []
     const chatStream = vi
       .fn()
       .mockReturnValueOnce(
@@ -282,8 +771,10 @@ describe('runReActLoop', () => {
       toolExecutor: { execute },
       source: 'desktop',
       maxInputTokens: 2200,
+      onRequestCompiled: (snapshot) => requestIds.push(snapshot.requestId),
     })
     expect(chatStream).toHaveBeenCalledTimes(2)
+    expect(requestIds).toEqual([1, 2])
     expect(execute).not.toHaveBeenCalled()
     expect(result.messages.at(-1)?.content).toBe('继续完成')
   })
@@ -407,9 +898,13 @@ describe('runReActLoop', () => {
     const { result, yields } = await collectLoop({
       llmService: { chatStream } as never,
       modelConfig,
-      messages: [{ role: 'user', content: '继续任务' }],
+      messages: [...expandedDesktopHistory, { role: 'user', content: '继续任务' }],
       source: 'desktop',
-      tools: [{ name: 'open_application', description: '打开应用', parameters: {} }],
+      tools: ['expand_advanced_tools', 'open_application'].map((name) => ({
+        name,
+        description: name,
+        parameters: {},
+      })),
       toolExecutor: {
         execute: vi.fn().mockResolvedValue({
           output: JSON.stringify({
@@ -469,9 +964,9 @@ describe('runReActLoop', () => {
     const { result, yields } = await collectLoop({
       llmService: { chatStream } as never,
       modelConfig,
-      messages: [{ role: 'user', content: '操作桌面' }],
+      messages: [...expandedDesktopHistory, { role: 'user', content: '操作桌面' }],
       source: 'desktop',
-      tools: ['open_application', 'write_file'].map((name) => ({
+      tools: ['expand_advanced_tools', 'open_application', 'write_file'].map((name) => ({
         name,
         description: name,
         parameters: {},
@@ -863,6 +1358,76 @@ describe('runReActLoop', () => {
       second.result.contentBlocks.find((block) => block.kind === 'native_reasoning')?.blockId,
     ).not.toBe(blocks[0]!.blockId)
   })
+  it.each(['vision', 'relay', 'unavailable'] as const)(
+    '造型草稿检查按 %s 能力交给模型，原图留在执行内',
+    async (mode) => {
+      const output = JSON.stringify({ source: 'fox.ts', columns: 1, frames: [{ view: 'side' }] })
+      const dataUri = 'data:image/png;base64,cHJpdmF0ZS1kcmFmdA=='
+      const summary = '尾巴与后腿分离'
+      const requests: ChatMessage[][] = []
+      const checkpoints: string[] = []
+      const observations: string[] = []
+      const onImageTranscription = vi.fn()
+      const inspect = {
+        index: 0,
+        id: 'draft',
+        function: {
+          name: 'make_avatar_model',
+          arguments: '{"action":"inspect","source":"fox.ts"}',
+        },
+      }
+      const { yields, result } = await collectLoop({
+        llmService: {
+          chatStream: (_config: ModelConfig, messages: ChatMessage[]) => {
+            requests.push(structuredClone(messages))
+            return streamFrom(
+              requests.length === 1
+                ? [{ choices: [{ delta: { toolCalls: [inspect] } }] }]
+                : [{ choices: [{ delta: { content: '收到' }, finishReason: 'stop' }] }],
+            )
+          },
+        } as never,
+        modelConfig: { ...modelConfig, enableVision: mode === 'vision' },
+        messages: [{ role: 'user', content: '检查草稿' }],
+        tools: [{ name: 'make_avatar_model', description: '制作造型', parameters: {} }],
+        toolExecutor: {
+          execute: async () => ({
+            output,
+            durationMs: 1,
+            isError: false,
+            shouldTerminate: false,
+            metadata: {
+              avatarInspection: true,
+              image: { dataUri, sourceRef: 'fox.ts', name: 'side' },
+            },
+          }),
+        },
+        source: 'desktop',
+        transcribeImages:
+          mode === 'relay' ? async () => ({ summary, modelId: 'vision' }) : undefined,
+        onImageTranscription,
+        onToolObserved: async (observation) => {
+          observations.push(JSON.stringify(observation))
+        },
+        onCheckpoint: async (state) => {
+          checkpoints.push(JSON.stringify(state))
+        },
+      })
+      expect(requests).toHaveLength(2)
+      const nextRequest = JSON.stringify(requests[1])
+      if (mode === 'vision') expect(nextRequest).toContain(dataUri)
+      if (mode === 'relay') expect(nextRequest).toContain(summary)
+      expect(result.toolCalls[0]?.isError).toBe(mode === 'unavailable')
+      expect(checkpoints.length).toBeGreaterThan(0)
+      expect(observations.length).toBeGreaterThan(0)
+      expect(
+        JSON.stringify({ checkpoints, observations, yields, calls: result.toolCalls }),
+      ).not.toContain(dataUri)
+      expect(JSON.stringify({ yields, calls: result.toolCalls })).not.toContain(summary)
+      expect(onImageTranscription).not.toHaveBeenCalled()
+    },
+  )
+
   it.each(['vision', 'relay'] as const)(
     '批量读图的 %s 路径交付全部图片且不泄漏二进制',
     async (mode) => {
@@ -2103,8 +2668,13 @@ describe('runReActLoop', () => {
     await collectLoop({
       llmService: llmService as never,
       modelConfig,
-      messages: [{ role: 'user', content: '打开计算器' }],
+      messages: [...expandedDesktopHistory, { role: 'user', content: '打开计算器' }],
       tools: [
+        {
+          name: 'expand_advanced_tools',
+          description: '展开高级工具',
+          parameters: { type: 'object' },
+        },
         { name: 'open_application', description: '打开应用', parameters: { type: 'object' } },
       ],
       toolExecutor,
@@ -2772,64 +3342,6 @@ describe('runReActLoop', () => {
     )
   })
 
-  it('load_skill成功后应刷新下一轮工具定义', async () => {
-    const observedTools: string[][] = []
-    const llmService = {
-      chatStream: vi.fn((_config, _messages, options) => {
-        observedTools.push(
-          (options?.tools ?? []).map((tool: { function: { name: string } }) => tool.function.name),
-        )
-        return observedTools.length === 1
-          ? streamFrom([
-              {
-                choices: [
-                  {
-                    delta: {
-                      content: undefined,
-                      toolCalls: [
-                        {
-                          index: 0,
-                          id: 'skill-1',
-                          type: 'function',
-                          function: { name: 'load_skill', arguments: '{"skill_id":"demo"}' },
-                        },
-                      ],
-                    },
-                  },
-                ],
-              },
-            ])
-          : streamFrom([{ choices: [{ delta: { content: '已加载' } }] }])
-      }),
-    }
-    const toolExecutor = {
-      execute: vi.fn().mockResolvedValue({
-        output: 'Skill内容',
-        durationMs: 1,
-        isError: false,
-        shouldTerminate: false,
-      }),
-    }
-
-    await collectLoop({
-      llmService: llmService as never,
-      modelConfig,
-      messages: [{ role: 'user', content: '加载技能' }],
-      tools: [{ name: 'load_skill', description: '加载', parameters: { type: 'object' } }],
-      refreshToolDefinitions: () => [
-        { name: 'load_skill', description: '加载', parameters: { type: 'object' } },
-        { name: 'new_tool', description: '新工具', parameters: { type: 'object' } },
-      ],
-      toolExecutor: toolExecutor as never,
-      source: 'desktop',
-      sessionId: 's1',
-      agentId: 'pero',
-    })
-
-    expect(observedTools[0]).toEqual(['load_skill'])
-    expect(observedTools[1]).toContain('new_tool')
-  })
-
   it('首轮幻觉调用finish_task时应拒绝执行并要求自然回复', async () => {
     const llmService = {
       chatStream: vi
@@ -2882,7 +3394,7 @@ describe('runReActLoop', () => {
     expect(result.toolCalls).toEqual([
       expect.objectContaining({
         name: 'finish_task',
-        args: {},
+        args: { summary: '完成' },
         isError: true,
       }),
     ])

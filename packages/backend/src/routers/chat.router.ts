@@ -29,13 +29,16 @@ import { validate as zValidator } from '../lib/validation'
 import { z } from 'zod'
 import { streamSSE } from 'hono/streaming'
 import { runChatStream } from '../services/conversation/chatStreamRunner'
+import { environmentEventsSchema } from '../services/conversation/environmentContext'
 import type { AppContext } from '../container'
 import { AppError } from '../lib/appError'
+import { ipcPayloadBytes } from '../lib/metrics'
 import { disposeExecutionOwner } from '../tools/productivityRuntimeHolder'
-import { resolveToolUserDescription, resolveToolUserLabel } from '../tools/toolUserLabels'
+import { toolListPresentation } from '../tools/toolUserLabels'
 import { isAdvancedTool } from '../tools/advancedTools'
 import { isSystemProtocolTool } from '../tools/systemProtocolTools'
 import { isToolAllowedInInteractionMode } from '../tools/interactionMode'
+import { publicWorkMetadata } from '../services/context/workContext'
 import type { ThreadChannel } from '@infos/shared'
 import { REASONING_EFFORT_VALUES } from '@infos/shared'
 
@@ -56,6 +59,8 @@ const chatRequestSchema = z.object({
   attachmentIds: z.array(z.string().uuid()).max(5).optional(),
   /** 图片识别方式：原生视觉或专用多模态转述。 */
   imageMode: z.enum(['auto', 'native', 'relay']).optional(),
+  /** 桌面客户端记下的环境事件：仅注入本轮模型上下文，不写入用户消息正文。 */
+  environmentEvents: environmentEventsSchema.optional(),
   /** 工作区隐式上下文：仅注入模型上下文，不写入用户消息正文。 */
   workspaceContext: z
     .object({
@@ -96,9 +101,17 @@ const renameThreadSchema = z.object({
   title: z.string().max(100),
 })
 
+const forkThreadSchema = z.object({
+  messageId: z.number().int().positive(),
+})
+
 /** 编辑消息请求 */
 const threadToolsSchema = z.object({
   disabledTools: z.array(z.string().min(1)).max(500),
+})
+
+const threadSkillsSchema = z.object({
+  enabledSkills: z.array(z.string().min(1).max(255)).max(500),
 })
 
 const threadExecutionModeSchema = z
@@ -119,6 +132,7 @@ const rewindSchema = z
     messageId: z.number().int().positive().optional(),
     wholeThread: z.boolean().optional(),
     preserveInputAttachments: z.boolean().optional(),
+    restoreFiles: z.boolean().optional(),
   })
   .refine((value) => value.wholeThread === true || value.messageId !== undefined, {
     message: __t('server.routers', '必须指定 messageId 或 wholeThread=true'),
@@ -135,6 +149,10 @@ const editMessageSchema = z.object({
 
 export function createChatRouter(ctx: AppContext) {
   const router = new Hono()
+  const achievementSubject = (request: Request, generationType?: string) =>
+    !generationType || generationType === 'normal'
+      ? ctx.clientAccess?.authenticate(request)?.id
+      : undefined
   const historyMutation: MiddlewareHandler = async (c, next) => {
     const threadId = c.req.param('id')
     if (!threadId) throw new AppError('INVALID_PARAMETER', { message: '缺少会话标识' })
@@ -147,14 +165,30 @@ export function createChatRouter(ctx: AppContext) {
   }
 
   const queueIdentity = async (threadId: string) => {
+    ctx.conversationQueue.assertHistoryStable(threadId)
     const thread = await ctx.threadService.getThread(threadId)
     if (!thread || thread.channel !== 'desktop' || thread.status !== 'active')
       throw new AppError('NOT_FOUND', { message: '目标对话不存在' })
     return thread
   }
+  router.post('/threads/:id/regenerate', zValidator('json', z.object({
+    messageId: z.number().int().positive(),
+    revision: z.number().int().positive(),
+    clientMessageId: z.string().uuid(),
+  })), async (c) => {
+    const threadId = c.req.param('id')
+    await queueIdentity(threadId)
+    await assertThreadMutable(threadId)
+    const input = c.req.valid('json')
+    const data = await ctx.conversationQueue.regenerate(input.clientMessageId, threadId, input.messageId, input.revision)
+    return c.json({ code: 'OK', data })
+  })
   router.get('/queue/:threadId', async (c) => {
-    await queueIdentity(c.req.param('threadId'))
-    return c.json({ code: 'OK', data: ctx.conversationQueue.snapshot(c.req.param('threadId')) })
+    const thread = await queueIdentity(c.req.param('threadId'))
+    const queue = ctx.conversationQueue.snapshot(thread.id)
+    const running = queue.items.find(item => item.state === 'running')
+    const terminalOperationId = ctx.conversationProjection.currentQueueTerminal(thread, running?.id)
+    return c.json({ code: 'OK', data: { ...queue, terminalOperationId } })
   })
   router.get('/queue/:threadId/live', async (c) => {
     await queueIdentity(c.req.param('threadId'))
@@ -162,14 +196,20 @@ export function createChatRouter(ctx: AppContext) {
   })
   router.post(
     '/queue/:threadId',
-    zValidator('json', chatRequestSchema.extend({ clientMessageId: z.string().uuid() })),
+    zValidator('json', chatRequestSchema.extend({
+      clientMessageId: z.string().uuid(),
+      delivery: z.literal('next_turn').optional(),
+    })),
     async (c) => {
       const { clientMessageId, ...input } = c.req.valid('json')
       if (input.threadId !== c.req.param('threadId'))
         throw new AppError('CONFLICT', { message: '队列目标会话不一致' })
       return c.json({
         code: 'OK',
-        data: await ctx.conversationQueue.enqueue(clientMessageId, input),
+        data: await ctx.conversationQueue.enqueue(clientMessageId, {
+          ...input,
+          achievementSubjectId: achievementSubject(c.req.raw, input.generationType),
+        }),
       })
     },
   )
@@ -255,17 +295,21 @@ export function createChatRouter(ctx: AppContext) {
     if (body.agentId && body.agentId !== thread.agentId)
       throw new AppError('CONFLICT', { message: '角色与目标会话不匹配' })
     ctx.runtimeStateService.registerTask(threadId, thread.agentId)
+    const ownedSignal = ctx.runtimeStateService.getAbortSignal(threadId)
     let succeeded = false
     try {
       const result = await ctx.conversationTurnService.executeTurn({
+        achievementSubjectId: achievementSubject(c.req.raw, body.generationType),
         threadId,
         agentId: thread.agentId,
+        expectedGeneration: thread.generation,
         signal: ctx.runtimeStateService.getAbortSignal(threadId),
         content,
         attachmentIds: body.attachmentIds,
         imageMode: body.imageMode,
         generationType: body.generationType,
         workspaceContext: body.workspaceContext,
+        environmentEvents: body.environmentEvents,
       })
 
       const messageId = result.assistantMessage?.id
@@ -290,10 +334,12 @@ export function createChatRouter(ctx: AppContext) {
         },
       })
     } finally {
-      try {
-        ctx.conversationQueue.afterTurn(threadId, { success: succeeded })
-      } finally {
-        ctx.runtimeStateService.unregisterTask(threadId)
+      if (ctx.runtimeStateService.getAbortSignal(threadId) === ownedSignal) {
+        try {
+          ctx.conversationQueue.afterTurn(threadId, { success: succeeded })
+        } finally {
+          ctx.runtimeStateService.unregisterTask(threadId, ownedSignal)
+        }
       }
     }
   })
@@ -305,6 +351,7 @@ export function createChatRouter(ctx: AppContext) {
    */
   router.post('/stream', zValidator('json', chatRequestSchema), async (c) => {
     const body = c.req.valid('json')
+    ctx.conversationQueue.assertHistoryStable(body.threadId)
     const thread = await ctx.threadService.getThread(body.threadId)
     if (!thread) throw new AppError('NOT_FOUND', { message: '目标会话不存在' })
     if (body.agentId && body.agentId !== thread.agentId)
@@ -320,13 +367,16 @@ export function createChatRouter(ctx: AppContext) {
       stream.onAbort(() => {
         detached = true
       })
-      const writeEvent = async (event: { event: string; data: string }) => {
+      const writeEvent = async (event: { event: string; data: object }) => {
         if (detached || stream.aborted) return
+        const data = JSON.stringify(event.data)
+        if (event.event === 'surface')
+          ipcPayloadBytes.observe({ carrier: 'surface', direction: 'outbound' }, Buffer.byteLength(data))
         let timer: ReturnType<typeof setTimeout> | undefined
         writing = true
         try {
           await Promise.race([
-            stream.writeSSE(event).catch(() => {
+            stream.writeSSE({ event: event.event, data }).catch(() => {
               detached = true
             }),
             new Promise<void>((resolve) => {
@@ -342,11 +392,19 @@ export function createChatRouter(ctx: AppContext) {
         }
       }
       const heartbeat = setInterval(() => {
-        if (!writing) void writeEvent({ event: 'heartbeat', data: '{}' })
+        if (!writing) void writeEvent({ event: 'heartbeat', data: {} })
       }, 15_000)
       heartbeat.unref?.()
       try {
-        await runChatStream(ctx, body, writeEvent)
+        await runChatStream(
+          ctx,
+          {
+            ...body,
+            expectedGeneration: thread.generation,
+            achievementSubjectId: achievementSubject(c.req.raw, body.generationType),
+          },
+          writeEvent,
+        )
       } finally {
         clearInterval(heartbeat)
       }
@@ -381,6 +439,8 @@ export function createChatRouter(ctx: AppContext) {
     const pageSize = Math.min(100, Math.max(1, Number(c.req.query('pageSize') ?? 20)))
 
     const knownAgentIds = ctx.agentManager.listAgents().map((agent) => agent.id)
+    for (const id of agentId ? [agentId] : knownAgentIds)
+      if (ctx.agentManager.getAgent(id)) await ctx.threadService.getMainThread(id)
     if (agentId && !ctx.agentManager.getAgent(agentId)) {
       throw new AppError('NOT_FOUND', { message: `角色不存在: ${agentId}` })
     }
@@ -428,37 +488,43 @@ export function createChatRouter(ctx: AppContext) {
   }
 
   /** 计算 Thread 可配置工具：Registry 通道声明 ∩ Agent/Channel 能力矩阵。 */
-  async function resolveThreadTools(threadId: string) {
+  async function resolveThreadTools(threadId: string, acceptLanguage?: string) {
     const thread = await ctx.threadService.getThread(threadId)
     if (!thread) throw new AppError('NOT_FOUND', { message: `Thread 不存在: ${threadId}` })
     const registryTools = ctx.toolRegistry
       .getDefinitions(thread.channel)
+      .filter((tool) => tool.name !== 'runtime_debug')
       .filter((tool) => !ctx.applicationRealms.isPrivateTool(tool.name))
-    const allowed = ctx.capabilityGate.resolve(thread.agentId, thread.channel).allowedTools
+    const capability = ctx.capabilityGate.resolve(
+      thread.agentId,
+      thread.channel,
+      thread.id,
+    )
+    const allowed = capability.allowedTools
+    const selectedSkills = new Set(thread.enabledSkills ?? [])
+    const hasSkills = capability.enabledSkills?.some((skill) => selectedSkills.has(skill.id)) ?? false
     const disabled = new Set(thread.disabledTools.filter((name) => !isSystemProtocolTool(name)))
     const tools = registryTools
       .filter(
         (tool) =>
           !isAdvancedTool(tool.name) && (isSystemProtocolTool(tool.name) || allowed.has(tool.name)),
       )
+      .filter((tool) => hasSkills || !['skill_list_resources', 'skill_read_resource'].includes(tool.name))
       .map((tool) => ({
         name: tool.name,
         packageId: tool.packageId,
-        label: resolveToolUserLabel(tool.name, tool.display?.label),
-        description: resolveToolUserDescription(
-          tool.name,
-          tool.display?.description,
-          tool.description,
-        ),
-        display: tool.display ?? undefined,
+        ...toolListPresentation(tool, acceptLanguage),
         enabled:
-          isToolAllowedInInteractionMode(tool.name, thread.interactionMode, ctx.toolRegistry) &&
+          isToolAllowedInInteractionMode(
+            tool.name, thread.interactionMode, ctx.toolRegistry, thread.threadKind,
+          ) &&
           (isSystemProtocolTool(tool.name) || !disabled.has(tool.name)),
         userEnabled: isSystemProtocolTool(tool.name) || !disabled.has(tool.name),
         modeAllowed: isToolAllowedInInteractionMode(
           tool.name,
           thread.interactionMode,
           ctx.toolRegistry,
+          thread.threadKind,
         ),
         locked: isSystemProtocolTool(tool.name),
       }))
@@ -544,9 +610,50 @@ export function createChatRouter(ctx: AppContext) {
     },
   )
 
+  async function resolveThreadSkills(threadId: string) {
+    const thread = await ctx.threadService.getThread(threadId)
+    if (!thread || thread.channel !== 'desktop' || thread.purpose !== 'conversation')
+      throw new AppError('NOT_FOUND', { message: '聊天会话不存在' })
+    const selected = new Set(thread.enabledSkills ?? [])
+    const skills = ctx.capabilityGate.resolve(thread.agentId, thread.channel, thread.id)
+      .enabledSkills.map((skill) => ({
+        id: skill.id,
+        name: skill.name,
+        description: skill.description,
+        enabled: selected.has(skill.id),
+      }))
+    return {
+      threadId,
+      enabledSkills: skills.filter((skill) => skill.enabled).map((skill) => skill.id),
+      skills,
+    }
+  }
+
+  router.get('/threads/:id/skills', async (c) =>
+    c.json({ code: 'OK', data: await resolveThreadSkills(c.req.param('id')) }),
+  )
+
+  router.put('/threads/:id/skills', zValidator('json', threadSkillsSchema), async (c) => {
+    const threadId = c.req.param('id')
+    await assertThreadMutable(threadId)
+    const available = new Set((await resolveThreadSkills(threadId)).skills.map((skill) => skill.id))
+    const enabledSkills = [...new Set(c.req.valid('json').enabledSkills)]
+    const invalid = enabledSkills.filter((id) => !available.has(id))
+    if (invalid.length)
+      throw new AppError('INVALID_PARAMETER', {
+        message: __t('server.routers', '本会话不可使用这些 Skills：{0}', [invalid.join(', ')]),
+      })
+    await ctx.threadService.updateEnabledSkills(threadId, enabledSkills)
+    return c.json({
+      code: 'OK',
+      message: __t('server.routers', '已保存'),
+      data: await resolveThreadSkills(threadId),
+    })
+  })
+
   /** GET /threads/:id/tools — 仅返回当前 Channel 合法且可由会话控制的工具。 */
   router.get('/threads/:id/tools', async (c) => {
-    const { thread, tools } = await resolveThreadTools(c.req.param('id'))
+    const { thread, tools } = await resolveThreadTools(c.req.param('id'), c.req.header('Accept-Language'))
     return c.json({
       code: 'OK',
       message: __t('server.routers', '获取成功'),
@@ -573,8 +680,9 @@ export function createChatRouter(ctx: AppContext) {
       }
       await assertThreadMutable(threadId)
       const { interactionMode } = c.req.valid('json')
+      if (interactionMode !== 'work') await ctx.runtimeDebug.close(threadId)
       await ctx.threadService.updateInteractionMode(threadId, interactionMode)
-      const { thread: updated, tools } = await resolveThreadTools(threadId)
+      const { thread: updated, tools } = await resolveThreadTools(threadId, c.req.header('Accept-Language'))
       return c.json({
         code: 'OK',
         message: __t('server.routers', '会话模式已保存'),
@@ -619,7 +727,7 @@ export function createChatRouter(ctx: AppContext) {
     if (ctx.runtimeStateService.listActiveTasks().some((task) => task.threadId === threadId)) {
       throw new AppError('INVALID_PARAMETER', { message: '会话正在生成中，请停止后再修改工具配置' })
     }
-    const { thread, tools } = await resolveThreadTools(threadId)
+    const { thread, tools } = await resolveThreadTools(threadId, c.req.header('Accept-Language'))
     const configurable = new Set([...tools.map((tool) => tool.name), ...thread.disabledTools])
     const requestedDisabled = [...new Set(c.req.valid('json').disabledTools)]
     const advancedTools = requestedDisabled.filter(isAdvancedTool)
@@ -642,7 +750,7 @@ export function createChatRouter(ctx: AppContext) {
       })
     }
     await ctx.threadService.updateDisabledTools(threadId, disabledTools)
-    const { thread: updatedThread, tools: updatedTools } = await resolveThreadTools(threadId)
+    const { thread: updatedThread, tools: updatedTools } = await resolveThreadTools(threadId, c.req.header('Accept-Language'))
     return c.json({
       code: 'OK',
       message: __t('server.routers', '本会话工具配置已保存'),
@@ -663,6 +771,13 @@ export function createChatRouter(ctx: AppContext) {
    * 查询参数：page, pageSize（消息分页）
    */
   router.get('/threads/:id', async (c) => {
+    const debug = c.req.query('debug') === '1'
+    // 请求副本含私有上下文，沿用客户端访问管理的管理员权限边界，缺少鉴权服务也拒绝。
+    if (debug && !ctx.clientAccess?.authenticate(c.req.raw)?.admin)
+      return c.json(
+        { code: 'FORBIDDEN', message: __t('server.routers', '仅管理员可读取模型请求调试副本') },
+        403,
+      )
     const threadId = c.req.param('id')
     const page = Math.max(1, Number(c.req.query('page') ?? 1))
     const pageSize = Math.min(200, Math.max(1, Number(c.req.query('pageSize') ?? 100)))
@@ -677,6 +792,17 @@ export function createChatRouter(ctx: AppContext) {
       page,
       pageSize,
     })
+    if (debug) {
+      const raw = await ctx.threadRepo.listActiveMessages({ threadId, page, pageSize })
+      const debugMetadata = new Map(
+        raw.items.map((row) => [
+          row.id,
+          publicWorkMetadata(row.metadataJson ?? '{}', { debug: true }),
+        ]),
+      )
+      for (const message of messages.items)
+        message.metadataJson = debugMetadata.get(message.id) ?? message.metadataJson
+    }
 
     const attachmentMap = await ctx.attachmentService.listForMessages(
       messages.items.map((message) => message.id),
@@ -723,11 +849,39 @@ export function createChatRouter(ctx: AppContext) {
   router.post('/threads/latest', async (c) => {
     const body = await c.req.json().catch(() => ({}) as Record<string, unknown>)
     const agentId = ((body as Record<string, unknown>).agentId as string) ?? 'pero'
+    if (!ctx.agentManager.getAgent(agentId)) throw new AppError('NOT_FOUND', { message: `角色不存在: ${agentId}` })
     const channel = 'desktop'
 
     const thread = await ctx.threadService.getOrCreateLatest(agentId, channel, 'conversation')
     return c.json({ code: 'OK', message: __t('server.routers', '获取成功'), data: { thread } })
   })
+
+  router.post('/threads/:id/reset', historyMutation, async (c) => {
+    const threadId = c.req.param('id')
+    const current = await ctx.threadService.getThread(threadId)
+    if (!current?.canReset) throw new AppError('FORBIDDEN', { message: '仅主会话支持清空重置' })
+    ctx.runtimeStateService.cancelTask(threadId)
+    const cancellation = __t('errors.backend', '会话已重置，本次执行已过期')
+    ctx.approvalService.cancelThread(threadId, cancellation)
+    ctx.agentInputService.cancelThread(threadId, cancellation)
+    for (const execution of ctx.kernelScheduler.list())
+      if (execution.descriptor.threadId === threadId)
+        await ctx.kernelScheduler.cancel(execution.descriptor.executionId)
+    const thread = await ctx.threadService.resetMainThread(threadId)
+    ctx.runtimeStateService.unregisterTask(threadId)
+    ctx.conversationQueue.historyChanged(threadId, false, true)
+    ctx.conversationQueue.setLive(threadId)
+    await ctx.runtimeDebug.close(threadId)
+    ctx.toolContextService.deleteThread(threadId)
+    ctx.conversationProjection.invalidate(threadId)
+    await ctx.gatewayHub.pushBusiness('thread_reset', { threadId, agentId: thread.agentId, generation: thread.generation },
+      { type: 'all_principal_clients', principalId: thread.agentId }).catch(() => {})
+    return c.json({ code: 'OK', data: { thread } })
+  })
+
+  router.get('/threads/:id/experiences', async (c) => c.json({
+    code: 'OK', data: { items: await ctx.threadService.listExperiences(c.req.param('id')) },
+  }))
 
   /** PATCH /api/threads/:id — 修改会话标题。 */
   router.patch('/threads/:id', zValidator('json', renameThreadSchema), async (c) => {
@@ -737,13 +891,27 @@ export function createChatRouter(ctx: AppContext) {
     return c.json({ code: 'OK', message: __t('server.routers', '会话标题已更新') })
   })
 
+  /** POST /threads/:id/fork — 复制完整历史前缀与当前会话设置、状态，来源保持原样。 */
+  router.post('/threads/:id/fork', zValidator('json', forkThreadSchema), async (c) => {
+    const signal = c.req.raw.signal
+    let id: string
+    try {
+      id = await ctx.threadForkService.fork(c.req.param('id'), c.req.valid('json').messageId, signal)
+    } catch (error) {
+      if (signal.aborted) return new Response(null, { status: 499 })
+      throw error
+    }
+    const thread = await ctx.threadService.getThread(id)
+    return c.json({ code: 'CREATED', data: { thread } }, 201)
+  })
+
   /** POST /threads/:id/rewind-preview — 返回删除及文件回滚清单，不产生副作用。 */
   router.post('/threads/:id/rewind-preview', zValidator('json', rewindSchema), async (c) => {
     const threadId = c.req.param('id')
     const body = c.req.valid('json')
     const preview = body.wholeThread
       ? await ctx.threadService.previewThreadRewind(threadId)
-      : await ctx.threadService.previewMessageRewind(threadId, body.messageId!)
+      : await ctx.threadService.previewMessageRewind(threadId, body.messageId!, { regenerate: body.preserveInputAttachments, restoreFiles: body.restoreFiles })
     return c.json({ code: 'OK', message: __t('server.routers', '预检成功'), data: preview })
   })
 
@@ -754,12 +922,11 @@ export function createChatRouter(ctx: AppContext) {
     historyMutation,
     async (c) => {
       const threadId = c.req.param('id')
-      ctx.conversationQueue.pause(threadId, true)
       await assertThreadMutable(threadId)
       const body = c.req.valid('json')
       const preview = body.wholeThread
         ? await ctx.threadService.previewThreadRewind(threadId)
-        : await ctx.threadService.previewMessageRewind(threadId, body.messageId!)
+        : await ctx.threadService.previewMessageRewind(threadId, body.messageId!, { regenerate: body.preserveInputAttachments, restoreFiles: body.restoreFiles })
       const result = body.wholeThread
         ? await ctx.threadService.rewindThread(threadId)
         : await ctx.threadService.rewindMessage(
@@ -767,9 +934,12 @@ export function createChatRouter(ctx: AppContext) {
             body.messageId!,
             'user',
             body.preserveInputAttachments,
+            body.restoreFiles,
           )
-      ctx.conversationQueue.historyChanged(threadId, body.wholeThread, true)
+      ctx.conversationQueue.historyChanged(threadId, body.wholeThread,
+        (await ctx.threadService.getThread(threadId))?.threadKind !== 'main')
       if (body.wholeThread) {
+        await ctx.runtimeDebug.close(threadId)
         await ctx.flowStateService.deleteThread(threadId)
         ctx.toolContextService.deleteThread(threadId)
       } else {
@@ -798,9 +968,9 @@ export function createChatRouter(ctx: AppContext) {
   /** DELETE /api/threads/:id — 删除会话历史，保留全部文件。 */
   router.delete('/threads/:id', historyMutation, async (c) => {
     const threadId = c.req.param('id')
-    ctx.conversationQueue.pause(threadId, true)
     await assertThreadMutable(threadId)
     await ctx.threadService.rewindThread(threadId)
+    await ctx.runtimeDebug.close(threadId)
     await ctx.flowStateService.deleteThread(threadId)
     ctx.toolContextService.deleteThread(threadId)
     ctx.conversationProjection.invalidate(threadId)
@@ -821,7 +991,6 @@ export function createChatRouter(ctx: AppContext) {
     historyMutation,
     async (c) => {
       const threadId = c.req.param('id')
-      ctx.conversationQueue.pause(threadId, true)
       await assertThreadMutable(threadId)
       const msgId = Number(c.req.param('msgId'))
       if (!Number.isInteger(msgId) || msgId <= 0) {
@@ -851,11 +1020,26 @@ export function createChatRouter(ctx: AppContext) {
   )
 
   /**
-   * DELETE /api/threads/:id/messages/:msgId — 软删除单条消息
+   * 撤下主会话内独立呈现的执行记录。
    */
+  router.delete('/threads/:id/execution-records/:executionId', historyMutation, async (c) => {
+    const threadId = c.req.param('id')
+    await assertThreadMutable(threadId)
+    const thread = await ctx.threadService.getThread(threadId)
+    const executionId = c.req.param('executionId')
+    if (thread?.threadKind !== 'main' ||
+        !ctx.threadService.conversations.hideHistoryRecord(threadId, thread.generation, executionId))
+      throw new AppError('NOT_FOUND', { message: __t('server.conversation', '交流执行不存在') })
+    ctx.conversationQueue.historyChanged(threadId)
+    ctx.conversationProjection.invalidate(threadId)
+    const snapshot = await ctx.conversationProjection.getSnapshot(threadId)
+    return c.json({ code: 'OK', message: __t('server.routers', '消息已删除'), data: {
+      ...snapshot, deletedMessageIds: [...(snapshot.deletedMessageIds ?? []), `execution:${executionId}`],
+    } })
+  })
+
   router.delete('/threads/:id/messages/:msgId', historyMutation, async (c) => {
     const threadId = c.req.param('id')
-    ctx.conversationQueue.pause(threadId, true)
     await assertThreadMutable(threadId)
     const msgId = Number(c.req.param('msgId'))
     if (!Number.isInteger(msgId) || msgId <= 0) {
@@ -868,7 +1052,8 @@ export function createChatRouter(ctx: AppContext) {
     if (!success) {
       throw new AppError('NOT_FOUND', { message: '消息不存在' })
     }
-    ctx.conversationQueue.historyChanged(threadId, false, true)
+    ctx.conversationQueue.historyChanged(threadId, false,
+      (await ctx.threadService.getThread(threadId))?.threadKind !== 'main')
     ctx.conversationProjection.invalidate(c.req.param('id'))
     const data = await ctx.conversationProjection.getSnapshot(c.req.param('id'))
     return c.json({ code: 'OK', message: __t('server.routers', '消息已删除'), data })
@@ -886,10 +1071,10 @@ export function createChatRouter(ctx: AppContext) {
       })
     }
     const threadId = c.req.param('id')
-    ctx.conversationQueue.pause(threadId, true)
     await assertThreadMutable(threadId)
     const result = await ctx.threadService.rewindMessage(threadId, msgId)
-    ctx.conversationQueue.historyChanged(threadId, false, true)
+    ctx.conversationQueue.historyChanged(threadId, false,
+      (await ctx.threadService.getThread(threadId))?.threadKind !== 'main')
     if (result.preview.pairIds.length) {
       await ctx.flowStateService.rollbackPairs(threadId, result.preview.pairIds)
       ctx.toolContextService.deletePairs(threadId, result.preview.pairIds)
@@ -898,7 +1083,7 @@ export function createChatRouter(ctx: AppContext) {
     const projection = await ctx.conversationProjection.getSnapshot(threadId)
     return c.json({
       code: 'OK',
-      message: __t('server.routers', '已回滚 {0} 轮对话及关联文件', [result.preview.pairCount]),
+      message: __t('server.routers', result.preview.scope ? '已撤回 {0} 条消息' : '已回滚 {0} 轮对话及关联文件', [result.preview.pairCount]),
       data: {
         deletedCount: result.deletedMessageIds.length,
         preview: result.preview,

@@ -1,4 +1,3 @@
-import { t as __t } from '../i18n/index'
 /**
  * useAgentStore — Agent 全局状态
  *
@@ -9,7 +8,6 @@ import { ref, computed } from 'vue'
 import { agentApi } from '../api/modules/agentApi'
 import { runtimeApi } from '../api/modules/runtimeApi'
 import { invoke, isElectron, listen } from '../utils/ipcAdapter'
-import { useNotificationStore } from './useNotificationStore'
 import type { AgentListItem } from '../api/modules/agentApi'
 
 /**
@@ -115,16 +113,21 @@ export const useAgentStore = defineStore('agent', () => {
     if (fetchingAgents) await fetchingAgents
     if (agentId === activeAgentId.value) return
 
-    const target = agents.value.find((agent) => agent.id === agentId)
-    const windowId = getWindowId()
-    await runtimeApi.setWindowAgent(windowId, agentId)
+    const previousAgentId = activeAgentId.value
+    // 首帧乐观更新当前激活角色，窗口绑定与本地默认角色在后台并行同步，不再串联拉取整表
     activeAgentId.value = agentId
-    if (isElectron()) await invoke('set-client-default-agent', { agentId })
-    await fetchAgents()
-    useNotificationStore().toast(
-      __t('ui.useAgentStore', '当前角色已切换为 {0}', [target?.name ?? agentId]),
-      { type: 'success' },
-    )
+    const windowId = getWindowId()
+    try {
+      await Promise.all([
+        runtimeApi.setWindowAgent(windowId, agentId),
+        isElectron() ? invoke('set-client-default-agent', { agentId }) : Promise.resolve(),
+      ])
+    } catch (err) {
+      if (activeAgentId.value === agentId) {
+        activeAgentId.value = previousAgentId
+      }
+      throw err
+    }
   }
 
   return {

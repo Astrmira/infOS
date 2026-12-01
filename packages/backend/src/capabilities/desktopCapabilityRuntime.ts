@@ -4,6 +4,7 @@ import type { CapabilityHandleRegistry } from '../kernel/capabilityHandleRegistr
 import { LifecycleScope } from '../kernel/lifecycleScope'
 
 type DesktopOperation =
+  | 'runtimeDiagnostics'
   | 'control'
   | 'statusCard'
   | 'screenCapture'
@@ -16,6 +17,8 @@ type DesktopOperation =
   | 'mousePosition'
   | 'mouseAction'
   | 'keyboardAction'
+  | 'desktopDirect'
+  | 'homeRecycle'
 
 const REQUIREMENT: KernelCapabilityRequirement = {
   requirementId: 'kernel.desktop-tools',

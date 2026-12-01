@@ -27,11 +27,21 @@ import { closeDrizzleConnection } from './database/connection'
 import { logger, initLogFile, setLogLevel, parseLogLevel, getLogLevel } from './lib/logger'
 import { SERVER_HOST, SERVER_PORT, getDataDir } from './lib/env'
 import { DistributedSyncService } from './services/distributed/distributedSyncService'
+import { BackupService } from './services/backup/backupService'
+import { BACKUP_STATE, recoverBackupRestore } from './services/backup/backupStorage'
+import { readBackupRowFile } from './services/backup/backupArchive'
+import { DAEMON_STORE_UPGRADE, type ImportPolicy } from '@infos/shared'
+import { existsSync } from 'node:fs'
+import { readFile, rm } from 'node:fs/promises'
+import path from 'node:path'
 import { registerProcessGuards, onShutdown } from './lib/processGuards'
 import { setupGatewayWebSocket } from './services/gateway/wsUpgrade'
 import { initTelemetry, shutdownTelemetry } from './lib/telemetry'
-import { setLocale } from './lib/i18n'
+import { setLocale, getAutomaticLocale } from './lib/i18n'
 import { LANGUAGE_CONFIG_KEY } from '@infos/shared/i18n'
+import { acquireDaemonLease, retryStartupIo, verifyDataDirectory } from './lib/startupStorage'
+import { ResourceVersions } from '@infos/shared/resource-versions'
+import { migrateTriviumStores } from './repositories/triviumMigration'
 
 // ─────────────────────────────────────────────
 // 类型定义
@@ -81,26 +91,107 @@ export async function startServer(options: StartServerOptions): Promise<void> {
 
   // 0. 启动 Banner（最早输出，在任何初始化之前）
   printBanner()
+  // 在日志清理、同步快照和数据库初始化前互斥，拦住其他入口拉起的重复后端。
+  const lease = await acquireDaemonLease(getDataDir())
+  process.env.PERO_DATA_DIR = lease.dataDirectory
+  // 实例锁持有到进程真正退出，不能在业务清理尚未完成时放行下一实例。
+  process.once('exit', lease.release)
+  await verifyDataDirectory(lease.dataDirectory)
   // Telemetry 必须在创建 HTTP 应用与业务服务之前注册全局 Provider。
   initTelemetry()
 
   // 1. 初始化日志文件持久化（越早越好）
-  initLogFile()
+  try {
+    await retryStartupIo(() => initLogFile())
+  } catch (error) {
+    // 日志目录异常不应使业务服务退出；发行版仍由父进程收集标准输出。
+    logger.warn(__t('logs.startup.ts', '文件日志暂不可用，继续使用标准输出: {0}', [String(error)]))
+  }
 
   // 2. 注册进程守护（日志就绪后立即注册）
   registerProcessGuards()
 
   // 3. 在数据库打开前应用已校验的完整同步快照。
+  const onActivity = (active: boolean) => {
+    if (process.connected) process.send?.({ type: DAEMON_STORE_UPGRADE, active })
+  }
+  await recoverBackupRestore(getDataDir())
+  // 先完成中断的文件组切换，避免把半组新旧文件保存为恢复点。
+  await migrateTriviumStores(lease.dataDirectory, { recoverOnly: true, onActivity })
+  await BackupService.applyPending(getDataDir())
   await DistributedSyncService.applyPending(getDataDir())
+  await migrateTriviumStores(lease.dataDirectory, { onActivity })
+
+  // 完整数据同步完成后再切换资源，避免新版本被待应用的同步快照覆盖。
+  // 此时仍持有实例锁，数据库与第三方代码尚未加载。
+  const resourceVersions = new ResourceVersions(lease.dataDirectory)
+  const resourceBoot = await resourceVersions.beginBoot()
+  process.env.INFOS_RESOURCE_SAFE_MODE = resourceBoot.safeMode ? '1' : '0'
 
   // 4. 初始化 DI 容器（同步阶段）
   const config = createDefaultConfig()
   const ctx = await createAppContext(config)
-  setLocale(
-    (await ctx.configRepo.get(LANGUAGE_CONFIG_KEY)) ??
-      process.env.INFOS_LANGUAGE ??
-      process.env.LANG,
-  )
+  const reindexFile = path.join(getDataDir(), BACKUP_STATE, 'reindex.json')
+  if (existsSync(reindexFile)) {
+    const pending = JSON.parse(await readFile(reindexFile, 'utf8')) as {
+      agents: string[]
+      facts: boolean
+      knowledge: boolean
+      socialFile?: string
+      policy?: ImportPolicy
+      importId?: string
+    }
+    for (const agentId of pending.agents) {
+      await ctx.eventMemoryService.rebuildAgentStore(agentId, true)
+      ctx.storeRegistry.rebuildSocialStore(agentId)
+    }
+    if (pending.facts) await ctx.factsRepo.rebuildStore()
+    if (pending.knowledge) ctx.knowledgeService.index.rebuild()
+    if (
+      pending.socialFile &&
+      pending.policy &&
+      pending.importId &&
+      /^social-import-[a-f0-9-]{36}\.jsonl$/i.test(pending.socialFile)
+    ) {
+      const groups = new Map<
+        string,
+        Array<{ id: number; payload_json: string; edges_json: string }>
+      >()
+      for await (const row of readBackupRowFile(
+        path.join(getDataDir(), BACKUP_STATE, pending.socialFile),
+      )) {
+        const agentId = pending.policy.agentTargets[String(row.agent_id)] ?? String(row.agent_id)
+        const entries = groups.get(agentId) ?? []
+        entries.push({
+          id: Number(row.id),
+          payload_json: String(row.payload_json),
+          edges_json: String(row.edges_json),
+        })
+        groups.set(agentId, entries)
+      }
+      for (const [agentId, rows] of groups)
+        ctx.storeRegistry.importSocialBackup(
+          agentId,
+          rows,
+          pending.policy.conflict,
+          pending.importId,
+        )
+    }
+    await rm(reindexFile)
+    if (pending.socialFile && /^social-import-[a-f0-9-]{36}\.jsonl$/i.test(pending.socialFile))
+      await rm(path.join(getDataDir(), BACKUP_STATE, pending.socialFile), { force: true }).catch(
+        () => {},
+      )
+  }
+  setLocale((await ctx.configRepo.get(LANGUAGE_CONFIG_KEY)) ?? getAutomaticLocale())
+
+  if (resourceBoot.safeMode)
+    logger.warn(
+      __t(
+        'logs.startup.ts',
+        '已进入拓展恢复模式，第三方插件及 MCP 自动连接暂停；角色和技能资料仍正常加载。',
+      ),
+    )
 
   // 4. 异步初始化（工具注册 + 扩展加载 + 资产扫描）
   await initAppContext(ctx)
@@ -155,6 +246,8 @@ export async function startServer(options: StartServerOptions): Promise<void> {
       fetch: app.fetch,
       hostname: SERVER_HOST,
       port: SERVER_PORT,
+      // 大备份使用流式上传；接收总时限与 Docker 代理一致，头部超时仍由 Node 限制。
+      serverOptions: { requestTimeout: 60 * 60_000 },
     },
     (info) => {
       if (onHttpReady) {
@@ -178,7 +271,12 @@ export async function startServer(options: StartServerOptions): Promise<void> {
   ctx.gatewayHub.startHeartbeat()
 
   await ctx.clientAccess.attachListener(async (port) => {
-    const lan = serve({ fetch: app.fetch, hostname: '0.0.0.0', port }) as Server
+    const lan = serve({
+      fetch: app.fetch,
+      hostname: '0.0.0.0',
+      port,
+      serverOptions: { requestTimeout: 60 * 60_000 },
+    }) as Server
     await new Promise<void>((resolve, reject) => {
       if (lan.listening) return resolve()
       const onError = (error: Error) => {
@@ -232,6 +330,7 @@ export async function startServer(options: StartServerOptions): Promise<void> {
   // 10. 注册优雅退出回调
   onShutdown(async () => {
     logger.info(__t('logs.startup.ts', '{0} 正在关闭资源...', [processName]))
+    await ctx.backupService?.imports.shutdown()
     await ctx.clientAccess.dispose()
     try {
       await ctx.appManager.shutdown()
@@ -263,6 +362,7 @@ export async function startServer(options: StartServerOptions): Promise<void> {
       logger.warn(__t('logs.startup.ts', '数据库关闭失败: {0}', [err]))
     }
     logger.info(__t('logs.startup.ts', '{0} 资源清理完成', [processName]))
+    await resourceVersions.cleanShutdown(resourceBoot.id)
   })
 }
 

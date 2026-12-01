@@ -19,6 +19,9 @@ release-electron/
 .env.local
 .env.*.local
 
+# 本机临时审核凭据
+/NEWAPI.txt
+
 # 编辑器
 .vscode/
 !.vscode/settings.json
@@ -56,3 +59,13 @@ __pycache__/
 
 # 临时目录
 /TEMP/
+/.bak/
+/build/installer/generated/
+
+# 仅保留在本地的归档与待办文档
+/.docs/archived/
+/.docs/TODO-LIST/
+
+# 仅本地归档的角色美术与 Steam 宣传图
+/.github/character-art/
+/resources/steam/artwork/

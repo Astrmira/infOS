@@ -6,7 +6,8 @@ appId: com.infos.peroperochat
 productName: '萌动链接：PeroperoChat！'
 copyright: Copyright © 2024-2026 YoKONCy and infOS Contributors
 
-electronVersion: 40.2.1
+electronVersion: 44.9.3
+beforePack: scripts/electron-security-before-pack.cjs
 
 extraMetadata:
   main: main/index.js
@@ -42,6 +43,20 @@ asarUnpack:
 
 # 后端构建产物 + 运行时资源
 extraResources:
+  - from: THIRD_PARTY_NOTICES.md
+    to: THIRD_PARTY_NOTICES.md
+  # 本地壳层开屏不依赖前端与后端；所有发行形态共用此资源清单。
+  - from: electron/splash
+    to: splash
+    filter:
+      - index.html
+      - splash.css
+      - splash.js
+      - artwork.png
+      - penora-artwork.png
+      - penora-logo-patch.png
+      - penora-happy.woff2
+      - penora.css
   # 主应用 Web 入口独立供 Daemon 发布，不依赖 Electron 的 file 协议。
   - from: dist/renderer
     to: frontend
@@ -79,12 +94,18 @@ extraResources:
   # daemon 单文件 bundle（由 scripts/build-daemon-bundle.mjs 产出）
   - from: dist-daemon/daemon.mjs
     to: daemon/daemon.mjs
+  - from: dist-daemon/avatar-model-worker.mjs
+    to: daemon/avatar-model-worker.mjs
+  - from: dist-daemon/avatar-sdk
+    to: daemon/avatar-sdk
+  - from: dist-daemon/recovery.mjs
+    to: daemon/recovery.mjs
   # daemon 运行所需生产依赖（由 scripts/collect-daemon-deps.mjs 产出）
   - from: dist-daemon/node_modules
     to: node_modules
     filter:
       - '**/*'
-  # 当前构建平台/架构的内置 ripgrep，由依赖收集脚本生成。
+  # 收集当前平台的内置 ripgrep 与 TriviumDB 迁移器。
   - from: dist-daemon/bin
     to: bin
     filter:
@@ -116,7 +137,7 @@ afterPack: scripts/electron-after-pack.cjs
 # GitHub Releases 发布目标
 publish:
   - provider: github
-    owner: YoKONCy
+    owner: Astrmira
     repo: infOS
 
 # Windows 通用配置

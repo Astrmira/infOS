@@ -1,8 +1,37 @@
 import { describe, expect, it } from 'vitest'
-import { getBuiltinToolDefinitions } from '@infos/backend/tools'
+import { getBuiltinToolDefinitions, registerBuiltinTools } from '@infos/backend/tools'
 import { sanitizeToolParameters } from '@infos/backend/services/llm/sanitize'
+import { ToolRegistry } from '@infos/backend/services/agent/toolRegistry'
+import { RegistryToolExecutor } from '@infos/backend/services/agent/toolExecutor'
+import { isSystemProtocolTool } from '@infos/backend/tools/systemProtocolTools'
 
 describe('心流内置工具注册', () => {
+  it('应用侧宿主通信不进入主应用菜单，主 Agent 手工调用也不能执行', async () => {
+    expect(getBuiltinToolDefinitions().some((tool) => tool.name === 'communicate_with_host')).toBe(
+      false,
+    )
+    expect(isSystemProtocolTool('communicate_with_host')).toBe(false)
+    const registry = new ToolRegistry()
+    await registerBuiltinTools(registry)
+    expect(registry.getDefinitions().some((tool) => tool.name === 'communicate_with_host')).toBe(
+      false,
+    )
+    expect(registry.getHandler('communicate_with_host')).toBeUndefined()
+    const executor = new RegistryToolExecutor(registry)
+    await expect(
+      executor.execute(
+        'communicate_with_host',
+        { mode: 'consult', summary: '测试请求' },
+        'desktop',
+        {
+          agentId: 'pero',
+          threadId: 'host-communication-test',
+          interactionMode: 'work',
+        },
+      ),
+    ).resolves.toMatchObject({ isError: true, shouldTerminate: false })
+  })
+
   it('必须向 ToolRegistry 提供 update_flow_state 的 FC 定义', () => {
     const definition = getBuiltinToolDefinitions().find((tool) => tool.name === 'update_flow_state')
     expect(definition).toBeDefined()
@@ -70,6 +99,7 @@ describe('心流内置工具注册', () => {
       'contains',
     ])
     const inspect = (value: unknown, path: string): void => {
+      expect(value === true || value === false || (value !== null && typeof value === 'object'), path).toBe(true)
       if (Array.isArray(value)) {
         value.forEach((item, index) => inspect(item, `${path}[${index}]`))
         return
@@ -80,13 +110,67 @@ describe('心流内置工具注册', () => {
       if ('properties' in node) expect(node.type, `${path}.type`).toBe('object')
       for (const [key, child] of Object.entries(node)) {
         expect(unsupported.has(key), `${path}.${key}`).toBe(false)
-        inspect(child, `${path}.${key}`)
+        if (key === 'properties') {
+          for (const [name, schema] of Object.entries(child as Record<string, unknown>))
+            inspect(schema, `${path}.properties.${name}`)
+        } else if (key === 'items') inspect(child, `${path}.items`)
       }
     }
 
     for (const tool of getBuiltinToolDefinitions()) {
       inspect(sanitizeToolParameters(tool.parameters), tool.name)
     }
+  })
+
+  it('主线交流的等待事项保留数组结构，参数字典中每一项都是 Schema', () => {
+    const tool = getBuiltinToolDefinitions().find((definition) => definition.name === 'conversation')!
+    const parameters = sanitizeToolParameters(tool.parameters)
+    expect(new Set(Object.keys(parameters.properties as object))).toEqual(new Set([
+      'action', 'id', 'content', 'spoken_reply', 'responds_to', 'ids', 'items',
+    ]))
+    expect((parameters.properties as Record<string, unknown>).items).toMatchObject({
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          question: { type: 'string' },
+          continuation: { type: 'string' },
+          message_ids: { type: 'array', items: { type: 'integer' } },
+          expires_at: { type: 'string' },
+        },
+        required: ['id', 'question', 'continuation', 'message_ids'],
+      },
+    })
+  })
+
+  it('动态工具允许使用 Schema 关键字作为参数名，并保留枚举中的字面对象', () => {
+    const literal = { items: '原始值', oneOf: ['原始值'], properties: { const: 1 } }
+    expect(sanitizeToolParameters({
+      type: 'object',
+      properties: {
+        type: { type: 'string' },
+        items: { type: 'array', items: { type: 'string' } },
+        properties: {
+          type: 'object',
+          properties: { anyOf: { type: 'string' }, additionalProperties: { type: 'boolean' } },
+        },
+        enum: { enum: [literal] },
+        anyOf: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+      },
+    })).toEqual({
+      type: 'object',
+      properties: {
+        type: { type: 'string' },
+        items: { type: 'array', items: { type: 'string' } },
+        properties: {
+          type: 'object',
+          properties: { anyOf: { type: 'string' }, additionalProperties: { type: 'boolean' } },
+        },
+        enum: { enum: [literal] },
+        anyOf: { type: 'array', items: { type: 'string' } },
+      },
+    })
   })
 
   it('必须为动态工具组合Schema选择明确类型并移除不兼容关键字', () => {
@@ -108,11 +192,10 @@ describe('心流内置工具注册', () => {
     })
   })
 
-  it('必须注册全部EventNote与Facts工具定义', () => {
+  it('注册事件查询、上下文清理与事实工具', () => {
     const names = new Set(getBuiltinToolDefinitions().map((tool) => tool.name))
     for (const name of [
-      'write_event_note',
-      'revise_event_note',
+      'clear_work_context',
       'query_event_notes',
       'query_facts',
       'write_fact',
@@ -123,5 +206,7 @@ describe('心流内置工具注册', () => {
     ]) {
       expect(names.has(name), `${name} 未注册`).toBe(true)
     }
+    expect(names.has('write_event_note')).toBe(false)
+    expect(names.has('revise_event_note')).toBe(false)
   })
 })

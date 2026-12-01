@@ -5,6 +5,14 @@ import { t as __t } from './i18n'
  * 程序只管理节奏、批次和可靠性；是否回复始终由当前角色自己的 Agent 决定。
  */
 import type { InboundMessage } from './types'
+import {
+  DEFAULT_SOCIAL_SCHEDULER_CONFIG,
+  SOCIAL_INITIAL_REVIEW_DELAY_MS,
+  SOCIAL_DELEGATED_TURN_PREFIX,
+  type SocialGroupPolicy,
+  type SocialActivityMode,
+} from '@infos/shared'
+import { SocialActivityStore } from './socialActivityStore'
 import { createLogger, safeModelDiagnostic } from '@infos/backend/applicationHostAbi'
 import { socialFailure } from './socialRecovery'
 
@@ -40,8 +48,10 @@ export type SocialTurnOutcome =
       type: 'reply'
       content: string
       /** 工具已完成图片等附件投递，桥接层仅确认回合。 */ delivered?: boolean
+      endParticipation?: boolean
+      lowActivity?: boolean
     }
-  | { type: 'pass' }
+  | { type: 'pass'; endParticipation?: boolean; lowActivity?: boolean }
   | { type: 'wait'; wait: SocialWaitRequest }
   | {
       type: 'defer'
@@ -50,6 +60,11 @@ export type SocialTurnOutcome =
     }
 
 export interface SocialSession {
+  platform?: string
+  connectionId?: string
+  /** 私聊对端账号与会话 ID 分开保存。 */
+  peerId?: string
+  accountId: string
   channelId: string
   channelType: 'private' | 'group'
   agentId: string
@@ -62,6 +77,9 @@ export interface SocialSession {
   isMentioned: boolean
   flushTimer: ReturnType<typeof setTimeout> | null
   nextScanTime: number
+  /** 主动观察与重试、延后意图分别计时，按角色、账号和群聊隔离。 */
+  nextReviewTime: number
+  lastReviewTime?: number
   collectionStartedAt: number
   waitCount: number
   deferredIntent?: DeferredSocialIntent
@@ -116,16 +134,28 @@ export class SocialSessionManager {
   constructor(
     private readonly flushCallback: FlushCallback,
     config?: Partial<SessionManagerConfig>,
+    private readonly groupPolicy?: (session: SocialSession) => SocialGroupPolicy,
+    readonly activityStore = new SocialActivityStore(),
   ) {
     this.config = { ...DEFAULT_CONFIG, ...config }
   }
 
   getOrCreate(msg: InboundMessage): SocialSession {
-    const accountId = String((msg.rawEvent as Record<string, unknown> | undefined)?.self_id ?? '')
-    const key = this.sessionKey(msg.agentId, msg.channelType, msg.channelId, accountId)
+    const accountId = msg.accountId ?? ''
+    const key = this.sessionKey(
+      msg.agentId,
+      msg.channelType,
+      msg.channelId,
+      accountId,
+      msg.platform,
+    )
     let session = this.sessions.get(key)
     if (!session) {
       session = {
+        platform: msg.platform,
+        connectionId: msg.connectionId,
+        accountId,
+        peerId: msg.channelType === 'private' && msg.senderId !== 'self' ? msg.senderId : undefined,
         channelId: msg.channelId,
         channelType: msg.channelType,
         agentId: msg.agentId,
@@ -137,11 +167,17 @@ export class SocialSessionManager {
         lastMessageTime: Date.now(),
         isMentioned: false,
         flushTimer: null,
-        nextScanTime: Date.now() + 5 * 60_000,
+        nextScanTime: 0,
+        nextReviewTime: Date.now() + SOCIAL_INITIAL_REVIEW_DELAY_MS,
         collectionStartedAt: 0,
         waitCount: 0,
       }
       this.sessions.set(key, session)
+      if (session.channelType === 'group')
+        session.nextReviewTime = Math.max(
+          session.nextReviewTime,
+          this.getActivity(session).reviewNotBefore,
+        )
     }
     return session
   }
@@ -150,16 +186,53 @@ export class SocialSessionManager {
     return [...this.sessions.values()].sort((a, b) => b.lastMessageTime - a.lastMessageTime)
   }
 
-  closeSession(agentId: string, channelId: string): boolean {
-    let closed = false
-    for (const [key, session] of this.sessions) {
-      if (session.agentId !== agentId || session.channelId !== channelId) continue
-      this.clearTimer(session)
-      session.controller?.abort(new Error('社交任务已取消：会话关闭'))
-      this.sessions.delete(key)
-      closed = true
-    }
-    return closed
+  getActivity(session: SocialSession) {
+    return this.activityStore.get(session)
+  }
+
+  async setActivityMode(session: SocialSession, mode: SocialActivityMode): Promise<void> {
+    await this.activityStore.setMode(session, mode)
+    if (session.phase === 'running' || session.phase === 'retrying' || session.orchestrationTurnId)
+      this.cooldownReview(session)
+    else this.endParticipation(session)
+  }
+
+  async commitActivity(session: SocialSession, outcome: SocialTurnOutcome): Promise<void> {
+    if (session.turnId?.startsWith(SOCIAL_DELEGATED_TURN_PREFIX)) return
+    if (session.channelType !== 'group' || (outcome.type !== 'reply' && outcome.type !== 'pass'))
+      return
+    await this.activityStore.complete(session, outcome, session.turnId)
+  }
+
+  private directlyTriggered(message: InboundMessage): boolean {
+    const event = message.rawEvent as Record<string, unknown> | undefined
+    return (
+      message.isMentioned === true ||
+      message.channelType === 'private' ||
+      (event?._infosQueuedForReply === true && event?._infosContinuation !== true)
+    )
+  }
+
+  closeSession(
+    agentId: string,
+    channelId: string,
+    scope?: { platform: string; accountId: string; channelType: string },
+  ): boolean {
+    const matches = [...this.sessions].filter(
+      ([, session]) =>
+        session.agentId === agentId &&
+        session.channelId === channelId &&
+        (!scope ||
+          (session.platform === scope.platform &&
+            session.accountId === scope.accountId &&
+            session.channelType === scope.channelType)),
+    )
+    if (matches.length !== 1) return false
+    const [key, session] = matches[0]!
+    this.clearTimer(session)
+    session.controller?.abort(new Error('社交任务已取消：会话关闭'))
+    this.sessions.delete(key)
+    return true
   }
 
   closeSessionsExcept(predicate: (session: SocialSession) => boolean): number {
@@ -184,25 +257,16 @@ export class SocialSessionManager {
     const session = this.getOrCreate(msg)
     this.checkActiveExpiry(session)
     const now = Date.now()
-    const rawEvent = msg.rawEvent as Record<string, unknown> | undefined
-    const directlyTriggered =
-      rawEvent?._isMentioned === true ||
-      msg.isMentioned === true ||
-      msg.channelType === 'private' ||
-      (rawEvent?._infosQueuedForReply === true && rawEvent?._infosContinuation !== true)
+    const directlyTriggered = this.directlyTriggered(msg)
 
-    const msgId = rawEvent?.message_id
+    const msgId = msg.messageId
     if (
-      msgId !== undefined &&
+      Boolean(msgId) &&
       [
         ...session.pendingMessages,
         ...session.inFlightMessages,
         ...(session.retryMessages ?? []),
-      ].some(
-        (message) =>
-          String((message.rawEvent as Record<string, unknown> | undefined)?.message_id) ===
-          String(msgId),
-      )
+      ].some((message) => message.messageId === String(msgId))
     )
       return
     // 明确请求由持久队列保留；内存只保留下一批窗口，完成一批后再补入。
@@ -235,14 +299,15 @@ export class SocialSessionManager {
     const engagedContinuation = session.participation === 'engaged'
 
     // 普通大群消息只进入有界观察窗口，不按消息数或固定超时直接唤醒 Agent。
-    // 自主观察由 Scheduler 稀疏挑选候选会话，避免高流量群按批次线性调用 LLM。
+    // 自主观察按各群自己的时钟触发；观察容量必须覆盖实际配置的消息门槛。
     if (!directCollection && !engagedContinuation) {
       session.phase = 'ready'
-      if (session.pendingMessages.length > this.config.maxBufferSize) {
-        session.pendingMessages.splice(
-          0,
-          session.pendingMessages.length - this.config.maxBufferSize,
-        )
+      const capacity = Math.max(
+        this.config.maxBufferSize,
+        this.policy(session).minMessagesForReview,
+      )
+      if (session.pendingMessages.length > capacity) {
+        session.pendingMessages.splice(0, session.pendingMessages.length - capacity)
       }
       return
     }
@@ -284,7 +349,32 @@ export class SocialSessionManager {
     session.phase = 'cooldown'
     session.lastActiveTime = Date.now()
     session.isMentioned = false
-    session.nextScanTime = Date.now() + 2 * 60_000
+    session.nextScanTime = 0
+    this.cooldownReview(session)
+  }
+
+  private endParticipation(session: SocialSession): void {
+    this.clearTimer(session)
+    session.participation = 'idle'
+    session.phase = 'ready'
+    session.lastActiveTime = 0
+    session.nextScanTime = 0
+    // 当前回合结束期间排队的新提及仍是独立请求，不能随退出决定一起丢弃。
+    session.isMentioned = session.pendingMessages.some((message) => this.directlyTriggered(message))
+    this.cooldownReview(session)
+  }
+
+  private policy(session: SocialSession): SocialGroupPolicy {
+    return this.groupPolicy?.(session) ?? DEFAULT_SOCIAL_SCHEDULER_CONFIG
+  }
+
+  private cooldownReview(session: SocialSession): void {
+    if (session.channelType !== 'group') return
+    session.lastReviewTime = Date.now()
+    session.nextReviewTime = Math.max(
+      session.lastReviewTime + this.policy(session).reviewIntervalSeconds * 1000,
+      this.getActivity(session).reviewNotBefore,
+    )
   }
 
   checkActiveExpiry(session: SocialSession): void {
@@ -319,6 +409,10 @@ export class SocialSessionManager {
     this.clearTimer(session)
     if (session.phase === 'running' || session.phase === 'retrying' || session.orchestrationTurnId)
       return
+    if (session.channelType === 'group' && reason === 'proactive_review') {
+      const activity = this.getActivity(session)
+      if (activity.mode === 'mention_only' || Date.now() < activity.reviewNotBefore) return
+    }
     if (
       session.channelType === 'group' &&
       session.participation !== 'engaged' &&
@@ -336,9 +430,23 @@ export class SocialSessionManager {
     if (session.pendingMessages.length === 0 && !session.retryMessages?.length) return
 
     const recovering = Boolean(session.retryMessages?.length)
+    const batchSize =
+      reason === 'proactive_review'
+        ? Math.max(this.config.maxBufferSize, this.policy(session).minMessagesForReview)
+        : this.config.maxBufferSize
+    // 退出续聊后的新提及优先领取，避免普通消息积压把明确请求挤到下一轮。
+    const directIndex = session.pendingMessages.findIndex((message) =>
+      this.directlyTriggered(message),
+    )
+    const batchStart =
+      session.channelType === 'group' &&
+      session.participation !== 'engaged' &&
+      directIndex >= batchSize
+        ? directIndex
+        : 0
     const messages = recovering
       ? session.retryMessages!
-      : session.pendingMessages.splice(0, this.config.maxBufferSize)
+      : session.pendingMessages.splice(batchStart, batchSize)
     if (!recovering) session.retryCount = 0
     session.retryMessages = undefined
     session.lastError = undefined
@@ -355,6 +463,13 @@ export class SocialSessionManager {
     )
 
     try {
+      if (
+        !recovering &&
+        session.channelType === 'group' &&
+        messages.some((message) => this.directlyTriggered(message))
+      )
+        await this.activityStore.wake(session)
+      controller.signal.throwIfAborted()
       const outcome = await this.flushCallback(session, messages, reason, controller.signal)
       controller.signal.throwIfAborted()
       session.retryCount = 0
@@ -382,7 +497,8 @@ export class SocialSessionManager {
         session.phase = 'failed'
         session.isMentioned = false
         session.deferredIntent = undefined
-        session.nextScanTime = Date.now() + 5 * 60_000
+        session.nextScanTime = session.channelType === 'group' ? 0 : Date.now() + 5 * 60_000
+        this.cooldownReview(session)
       }
       logger.warn(
         __t('apps.social.logs', '[{0}] 社交批次{1}: {2}', [
@@ -437,8 +553,11 @@ export class SocialSessionManager {
     channelId: string,
     accountId: string,
     msgIds: string[] = [],
+    platform?: string,
   ): void {
-    const session = this.sessions.get(this.sessionKey(agentId, channelType, channelId, accountId))
+    const session = this.sessions.get(
+      this.sessionKey(agentId, channelType, channelId, accountId, platform),
+    )
     if (!session) return
     this.clearTimer(session)
     session.controller?.abort(new Error('社交任务已取消'))
@@ -450,10 +569,7 @@ export class SocialSessionManager {
     session.turnId = undefined
     const cancelled = new Set(msgIds)
     session.pendingMessages = session.pendingMessages.filter(
-      (message) =>
-        !cancelled.has(
-          String((message.rawEvent as Record<string, unknown> | undefined)?.message_id ?? ''),
-        ),
+      (message) => !cancelled.has(message.messageId ?? ''),
     )
     session.phase = 'ready'
     if (session.pendingMessages.length) this.scheduleFlush(session, 3, 'buffer_timeout')
@@ -465,6 +581,7 @@ export class SocialSessionManager {
     outcome: SocialTurnOutcome,
   ): Promise<void> {
     session.inFlightMessages = []
+    await this.commitActivity(session, outcome)
     if (outcome.type === 'orchestration') {
       session.orchestrationTurnId = session.turnId
       session.phase = 'ready'
@@ -477,15 +594,14 @@ export class SocialSessionManager {
       session.waitingTurnId = undefined
       session.deferredIntent = undefined
       this.markReplied(session)
+      if (outcome.endParticipation || outcome.lowActivity) this.endParticipation(session)
       return
     }
     if (outcome.type === 'pass') {
       session.waitingTurnId = undefined
       session.deferredIntent = undefined
-      session.phase = 'ready'
-      session.isMentioned = false
-      session.nextScanTime = Date.now() + 5 * 60_000
-      if (session.participation !== 'engaged') session.participation = 'idle'
+      // PASS 结束活跃续聊；普通积压回到旁观，新提及仍作为独立请求保留。
+      this.endParticipation(session)
       return
     }
     if (outcome.type === 'wait') {
@@ -568,8 +684,9 @@ export class SocialSessionManager {
     channelType: string,
     channelId: string,
     accountId: string,
+    platform?: string,
   ): string {
-    return JSON.stringify([agentId, accountId, channelType, channelId])
+    return JSON.stringify([platform, agentId, accountId, channelType, channelId])
   }
 
   private clearTimer(session: SocialSession): void {

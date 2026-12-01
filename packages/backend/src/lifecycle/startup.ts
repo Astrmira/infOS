@@ -15,7 +15,6 @@ import { t as __t } from '../lib/i18n'
 import type { AppContext } from '../container'
 import type { GatewayEnvelope } from '../services/gateway/types'
 import { createEnvelope } from '../services/gateway/types'
-import { cleanTextForTts } from '../services/voice'
 import { createLogger } from '../lib/logger'
 import { ConversationSurfaceSession } from '../projections/conversationSurfaceSession'
 import { runChatStream } from '../services/conversation/chatStreamRunner'
@@ -34,7 +33,7 @@ export async function runStartupTasks(ctx: AppContext): Promise<void> {
     runChatStream(ctx, input, async (event) => {
       if (event.event !== 'surface') return
       try {
-        await ctx.gatewayHub.pushSurface(JSON.parse(event.data))
+        await ctx.gatewayHub.pushSurface(event.data)
       } catch (error) {
         logger.warn(__t('logs.lifecycle', '队列消息观察推送失败，后台继续执行'), {
           error: String(error),
@@ -244,7 +243,7 @@ function registerVoicePipelineHandler(ctx: AppContext): void {
  *
  * desktop 文本对话路径默认走 TTS；无有效 Seat 或 Provider 时安全跳过。
  */
-const speechGenerations = new Map<string, number>()
+import { speechGenerations, speechControllers } from '../services/voice/speechPriority'
 
 async function synthesizeAndDeliverTts(
   ctx: AppContext,
@@ -253,8 +252,12 @@ async function synthesizeAndDeliverTts(
   principalId: string,
   generation: number,
 ): Promise<void> {
+  if (speechGenerations.get(principalId) !== generation) return
+  const controller = new AbortController()
+  speechControllers.get(principalId)?.abort()
+  speechControllers.set(principalId, controller)
   try {
-    if (!ctx.ttsService.isAvailable) {
+    if (!ctx.ttsService.availableFor(principalId)) {
       logger.debug(__t('logs.lifecycle', 'TTS 不可用，跳过桌面对话语音合成'))
       return
     }
@@ -275,13 +278,17 @@ async function synthesizeAndDeliverTts(
       return
     }
 
-    const ttsText = cleanTextForTts(spokenReply)
+    const ttsText = spokenReply
     if (!ttsText.trim()) {
       logger.debug(__t('logs.lifecycle', 'TTS 文本清洗后为空，跳过合成'))
       return
     }
 
-    const audio = await ctx.ttsService.synthesize({ text: ttsText })
+    const audio = await ctx.ttsService.synthesize({
+      text: ttsText,
+      agentId: principalId,
+      signal: controller.signal,
+    })
     if (speechGenerations.get(principalId) !== generation) return
     const receipt = await ctx.audioDeliveryService.deliver(
       audio,
@@ -307,7 +314,10 @@ async function synthesizeAndDeliverTts(
       ]),
     )
   } catch (err) {
+    if (controller.signal.aborted) return
     logger.warn(__t('logs.lifecycle', '桌面对话 TTS 失败: {0}', [err]))
+  } finally {
+    if (speechControllers.get(principalId) === controller) speechControllers.delete(principalId)
   }
 }
 
@@ -319,6 +329,7 @@ function registerChatHandler(ctx: AppContext): void {
         ? payload.agentId
         : ctx.runtimeStateService.getActiveAgent() || ctx.agentManager.defaultAgentId
     speechGenerations.set(principalId, (speechGenerations.get(principalId) ?? 0) + 1)
+    speechControllers.get(principalId)?.abort()
     await ctx.audioDeliveryService.cancel(principalId)
     if (envelope.id && envelope.sourceId)
       await ctx.gatewayHub.sendResponse(envelope.id, envelope.sourceId, { stopped: true })
@@ -332,6 +343,7 @@ function registerChatHandler(ctx: AppContext): void {
     const requestId = envelope.id
     const speechGeneration = (speechGenerations.get(agentId) ?? 0) + 1
     speechGenerations.set(agentId, speechGeneration)
+    speechControllers.get(agentId)?.abort()
     const sourceNodeId = envelope.sourceId ?? ''
 
     // AIOS: 优先使用 threadId；兼容旧版 sessionId 字段
@@ -359,6 +371,7 @@ function registerChatHandler(ctx: AppContext): void {
 
     let threadIdResolved = threadId
     let ownsTask = false
+    let ownedSignal: AbortSignal | undefined
     let completedTask = false
     const surfaceRef: { current: ConversationSurfaceSession | null } = { current: null }
     try {
@@ -381,14 +394,18 @@ function registerChatHandler(ctx: AppContext): void {
       }
 
       // 活动时间统一由 ConversationTurnService 在用户回合入口更新。
+      const resolvedThread = await ctx.threadService.getThread(threadIdResolved)
+      ctx.conversationQueue.assertHistoryStable(threadIdResolved)
 
       // ── 3. RuntimeStateService 注册任务（替代旧 TaskManager） ──
       ctx.runtimeStateService.registerTask(threadIdResolved, agentId)
+      ownedSignal = ctx.runtimeStateService.getAbortSignal(threadIdResolved)
       ownsTask = true
 
       // ── 4. 统一流式对话与 Surface 输出 ──
       const gen = ctx.conversationTurnService.streamTurn({
         threadId: threadIdResolved,
+        expectedGeneration: resolvedThread?.generation,
         agentId,
         content,
         signal: ctx.runtimeStateService.getAbortSignal(threadIdResolved),
@@ -399,6 +416,8 @@ function registerChatHandler(ctx: AppContext): void {
             agentId,
             execution.executionId,
             true,
+            resolvedThread?.threadKind === 'main',
+            resolvedThread?.generation,
           )
           ctx.conversationQueue.setLive(threadIdResolved, surfaceRef.current)
           await ctx.gatewayHub.pushSurface(surfaceRef.current.open())
@@ -501,7 +520,7 @@ function registerChatHandler(ctx: AppContext): void {
             )
           }
         } else if (chunk.event === 'narration_end' && surfaceRef.current) {
-          await ctx.gatewayHub.pushSurface(surfaceRef.current.completeNarration(chunk.data.blockId))
+            await ctx.gatewayHub.pushSurface(surfaceRef.current.completeNarration(chunk.data.blockId, chunk.data.phase === 'final'))
         } else if (chunk.event === 'tool_call_start' && surfaceRef.current) {
           await updateRunState('assembling')
           await ctx.gatewayHub.pushSurface(surfaceRef.current.startToolDraft(chunk.data.draftId))
@@ -596,12 +615,12 @@ function registerChatHandler(ctx: AppContext): void {
       }
     } finally {
       // AIOS: 注销任务（按 threadId）
-      if (ownsTask) {
+      if (ownsTask && ctx.runtimeStateService.getAbortSignal(threadIdResolved) === ownedSignal) {
         try {
           ctx.conversationQueue.afterTurn(threadIdResolved, { success: completedTask })
         } finally {
           ctx.conversationQueue.setLive(threadIdResolved)
-          ctx.runtimeStateService.unregisterTask(threadIdResolved)
+          ctx.runtimeStateService.unregisterTask(threadIdResolved, ownedSignal)
         }
       }
     }

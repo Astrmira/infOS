@@ -16,7 +16,10 @@ import { useNotificationStore } from '../../../stores/useNotificationStore'
 import { logger } from '../../../lib/logger'
 
 import DocumentKnowledgePane from '../../knowledge/DocumentKnowledgePane.vue'
+import KnowledgeRecallControls from '../../knowledge/KnowledgeRecallControls.vue'
 import PrivacyCleanupPanel from '../PrivacyCleanupPanel.vue'
+import ArchiveEntryEditor from '../memories/ArchiveEntryEditor.vue'
+import type { ArchiveEditTarget } from '../../../lib/archiveEntryEdit'
 
 const documentStats = ref<KnowledgeDocumentList['stats']>({
   documentCount: 0,
@@ -29,8 +32,15 @@ const section = ref<'facts' | 'documents'>('facts')
 const notif = useNotificationStore()
 const retractTarget = ref<FactArchiveRecord | null>(null)
 const retracting = ref(false)
-const factAction = ref<'retract' | 'delete'>('retract')
-function selectFactAction(fact: FactArchiveRecord, action: 'retract' | 'delete'): void {
+const factAction = ref<'retract' | 'delete' | 'restore'>('retract')
+const editTarget = ref<ArchiveEditTarget | null>(null)
+async function onFactEdited(): Promise<void> {
+  editTarget.value = null
+  historyOpen.value = true
+  notif.toast(__t('ui.archive-edit', '修改已保存，旧版本已保留。'), 'success')
+  await loadFacts()
+}
+function selectFactAction(fact: FactArchiveRecord, action: 'retract' | 'delete' | 'restore'): void {
   factAction.value = action
   retractTarget.value = fact
 }
@@ -119,15 +129,20 @@ async function confirmRetract(): Promise<void> {
   const action = factAction.value
   try {
     if (action === 'delete') await knowledgeApi.deleteFact(target.id)
+    else if (action === 'restore') await knowledgeApi.restoreFact(target.id)
     else await knowledgeApi.retractFact(target.id)
     retractTarget.value = null
     await loadFacts()
     notif.toast(
-      action === 'delete' ? __t('ui.settings', '事实已永久删除') : __t('ui.settings', '事实已撤回'),
+      action === 'restore'
+        ? __t('ui.archive-edit', '事实已还原')
+        : action === 'delete'
+          ? __t('ui.settings', '事实已永久删除')
+          : __t('ui.settings', '事实已撤回'),
       'success',
     )
   } catch (cause) {
-    notif.toast(__t('ui.settings', '删除事实失败：') + (cause as Error).message, 'error')
+    notif.toast(__t('ui.archive-edit', '事实操作失败：{0}', [(cause as Error).message]), 'error')
     retractTarget.value = null
     await loadFacts()
   } finally {
@@ -209,6 +224,8 @@ onMounted(loadFacts)
         <small>{{ documentStats.documentCount }}</small>
       </button>
     </nav>
+
+    <KnowledgeRecallControls :kind="section" />
 
     <section v-if="section === 'facts'" class="facts-workbench">
       <aside class="object-panel">
@@ -302,6 +319,14 @@ onMounted(loadFacts)
                     type="button"
                     size="sm"
                     variant="secondary"
+                    @click="editTarget = { kind: 'fact', fact }"
+                  >
+                    {{ __t('ui.archive-edit', '编辑事实') }}
+                  </PButton>
+                  <PButton
+                    type="button"
+                    size="sm"
+                    variant="secondary"
                     :aria-expanded="expandedFacts.has(fact.id)"
                     @click="toggleFact(fact.id)"
                   >
@@ -385,9 +410,20 @@ onMounted(loadFacts)
                 <span>{{ __t('ui.settings', '已撤回') }}</span>
                 <p>{{ fact.statement }}</p>
                 <time>{{ formatDate(fact.observedAt) }}</time>
-                <PButton size="sm" variant="danger" @click="selectFactAction(fact, 'delete')">
-                  {{ __t('ui.settings', '永久删除') }}
-                </PButton>
+                <div class="history-actions">
+                  <PButton
+                    v-if="!fact.supersededBy"
+                    size="sm"
+                    variant="secondary"
+                    @click="selectFactAction(fact, 'restore')"
+                  >
+                    <PixelIcon name="refresh" size="xs" />
+                    {{ __t('ui.archive-edit', '还原') }}
+                  </PButton>
+                  <PButton size="sm" variant="danger" @click="selectFactAction(fact, 'delete')">
+                    {{ __t('ui.settings', '永久删除') }}
+                  </PButton>
+                </div>
               </article>
             </div>
           </section>
@@ -397,22 +433,36 @@ onMounted(loadFacts)
 
     <DocumentKnowledgePane v-else @stats="documentStats = $event" />
 
+    <ArchiveEntryEditor
+      v-if="editTarget"
+      :target="editTarget"
+      @close="editTarget = null"
+      @saved="onFactEdited"
+    />
     <PDialog
       :model-value="Boolean(retractTarget)"
       :title="
-        factAction === 'delete'
-          ? __t('ui.settings', '永久删除事实？')
-          : __t('ui.settings', '撤回事实？')
+        factAction === 'restore'
+          ? __t('ui.archive-edit', '还原事实？')
+          : factAction === 'delete'
+            ? __t('ui.settings', '永久删除事实？')
+            : __t('ui.settings', '撤回事实？')
       "
       :message="
-        factAction === 'delete'
-          ? __t('ui.settings', '将永久删除，无法恢复。')
-          : __t('ui.settings', '退出有效事实，保留历史记录。')
+        factAction === 'restore'
+          ? __t('ui.archive-edit', '重新纳入有效事实，保留原始来源与时间。')
+          : factAction === 'delete'
+            ? __t('ui.settings', '将永久删除，无法恢复。')
+            : __t('ui.settings', '退出有效事实，保留历史记录。')
       "
       :confirm-text="
-        factAction === 'delete' ? __t('ui.settings', '永久删除') : __t('ui.settings', '撤回')
+        factAction === 'restore'
+          ? __t('ui.archive-edit', '还原')
+          : factAction === 'delete'
+            ? __t('ui.settings', '永久删除')
+            : __t('ui.settings', '撤回')
       "
-      confirm-variant="danger"
+      :confirm-variant="factAction === 'restore' ? 'primary' : 'danger'"
       :loading="retracting"
       :auto-close="false"
       @update:model-value="!$event && (retractTarget = null)"
@@ -450,7 +500,7 @@ export default { name: 'KnowledgeTab' }
   font-size: 22px;
 }
 .knowledge-head h2 :deep(.pixel-icon) {
-  color: var(--ui-accent-emerald, #10b981);
+  color: var(--ui-success);
 }
 .knowledge-head p {
   margin: 4px 0 0;
@@ -477,7 +527,7 @@ export default { name: 'KnowledgeTab' }
 }
 .knowledge-stats b {
   font-size: 15px;
-  color: var(--ui-accent-emerald, #10b981);
+  color: var(--ui-success);
 }
 .section-tabs {
   display: flex;
@@ -498,8 +548,8 @@ export default { name: 'KnowledgeTab' }
   cursor: pointer;
 }
 .section-tabs button.active {
-  border-bottom-color: var(--ui-accent-emerald, #10b981);
-  color: var(--ui-accent-emerald, #10b981);
+  border-bottom-color: var(--ui-success);
+  color: var(--ui-success);
 }
 .section-tabs small {
   padding: 2px 6px;
@@ -561,9 +611,9 @@ export default { name: 'KnowledgeTab' }
 }
 .object-list button:hover,
 .object-list button.active {
-  border-color: color-mix(in srgb, var(--ui-accent-emerald, #10b981) 52%, var(--ui-border-default));
-  border-left-color: var(--ui-accent-emerald, #10b981);
-  background: color-mix(in srgb, var(--ui-accent-emerald, #10b981) 8%, var(--ui-bg-elevated));
+  border-color: color-mix(in srgb, var(--ui-success) 52%, var(--ui-border-default));
+  border-left-color: var(--ui-success);
+  background: color-mix(in srgb, var(--ui-success) 8%, var(--ui-bg-elevated));
 }
 .object-list span {
   display: flex;
@@ -608,8 +658,8 @@ export default { name: 'KnowledgeTab' }
   width: 38px;
   height: 38px;
   place-items: center;
-  background: color-mix(in srgb, var(--ui-accent-emerald, #10b981) 14%, var(--ui-bg-elevated));
-  color: var(--ui-accent-emerald, #10b981);
+  background: color-mix(in srgb, var(--ui-success) 14%, var(--ui-bg-elevated));
+  color: var(--ui-success);
   font-size: 22px;
   transform: rotate(45deg);
 }
@@ -650,7 +700,7 @@ export default { name: 'KnowledgeTab' }
   margin-top: 8px;
   padding: 12px;
   border: 1px solid var(--ui-border-subtle);
-  border-left: 3px solid var(--ui-accent-emerald, #10b981);
+  border-left: 3px solid var(--ui-success);
   background: var(--ui-bg-elevated);
 }
 .fact-card > p {
@@ -750,18 +800,23 @@ export default { name: 'KnowledgeTab' }
   gap: 7px;
   padding: 11px;
   border: 1px solid var(--ui-border-subtle);
-  background: color-mix(in srgb, var(--ui-text-muted) 5%, var(--ui-bg-elevated));
+  background: color-mix(in srgb, var(--ui-text-tertiary) 5%, var(--ui-bg-elevated));
   color: var(--ui-text-secondary);
 }
 .history-card > span {
   width: max-content;
   padding: 2px 6px;
-  background: var(--ui-bg-muted);
+  background: var(--ui-bg-surface-soft);
   color: var(--ui-text-tertiary);
   font-size: 8px;
 }
 .history-card p {
   margin: 0;
+}
+.history-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .history-card time {
   color: var(--ui-text-tertiary);
@@ -774,7 +829,7 @@ export default { name: 'KnowledgeTab' }
 }
 .history-card strong {
   font-size: 11px;
-  color: var(--ui-accent-emerald, #10b981);
+  color: var(--ui-success);
 }
 @media (max-width: 800px) {
   .knowledge-page {

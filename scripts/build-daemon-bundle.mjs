@@ -69,7 +69,8 @@ const SOCIAL_OUT_FILE = path.join(OUT_DIR, 'social-runtime.mjs')
 
 const esbuild = require(resolveEsbuildEntry())
 
-await esbuild.build({
+const daemonBuild = await esbuild.build({
+  metafile: true,
   entryPoints: [path.join(root, 'packages/daemon/src/main.ts')],
   outfile: OUT_FILE,
   bundle: true,
@@ -88,7 +89,21 @@ await esbuild.build({
 })
 
 // ── 内置社交应用 runtime（动态 import 单独加载，无法内联进 daemon bundle）──
-await esbuild.build({
+// 独立恢复入口不装配数据库或插件，后端崩溃时仍可离线使用。
+const recoveryBuild = await esbuild.build({
+  metafile: true,
+  entryPoints: [path.join(root, 'packages/backend/src/recovery.ts')],
+  outfile: path.join(OUT_DIR, 'recovery.mjs'),
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node20',
+  tsconfig: DAEMON_TSCONFIG,
+  packages: 'external',
+  absWorkingDir: root,
+})
+const socialBuild = await esbuild.build({
+  metafile: true,
   entryPoints: [path.join(root, 'packages/apps/social/runtime/index.ts')],
   outfile: SOCIAL_OUT_FILE,
   bundle: true,
@@ -103,18 +118,40 @@ await esbuild.build({
   logLevel: 'info',
 })
 
-function assertNoWorkspaceImports(outputFile) {
-  const content = fs.readFileSync(outputFile, 'utf8')
-  const matches = [...content.matchAll(/(?:from\s+|import\s*\()(["'])(@infos\/[^"']+)\1/g)].map(
-    (match) => match[2],
-  )
+function assertNoWorkspaceImports(build) {
+  // 只核对发行文件的真实模块引用。工具说明中也会包含供角色阅读的导入示例。
+  const matches = Object.values(build.metafile.outputs)
+    .flatMap((output) => output.imports)
+    .filter((entry) => entry.external && entry.path.startsWith('@infos/'))
+    .map((entry) => entry.path)
   if (matches.length) {
     throw new Error(`Daemon 发行产物仍包含未内联的工作区依赖: ${[...new Set(matches)].join(', ')}`)
   }
 }
 
-assertNoWorkspaceImports(OUT_FILE)
-assertNoWorkspaceImports(SOCIAL_OUT_FILE)
+assertNoWorkspaceImports(daemonBuild)
+// 独立线程运行建模解释器，使用与开发环境相同的作者接口源码。
+const avatarWorker = path.join(OUT_DIR, 'avatar-model-worker.mjs')
+const avatarBuild = await esbuild.build({
+  entryPoints: [path.join(root, 'packages/backend/src/services/avatar/authoringWorker.ts')],
+  outfile: avatarWorker,
+  bundle: true,
+  metafile: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node20',
+  packages: 'external',
+  tsconfig: DAEMON_TSCONFIG,
+  absWorkingDir: root,
+})
+assertNoWorkspaceImports(avatarBuild)
+const avatarSdk = path.join(OUT_DIR, 'avatar-sdk')
+fs.mkdirSync(avatarSdk, { recursive: true })
+for (const name of ['model.ts', 'texture.ts']) {
+  fs.copyFileSync(path.join(root, 'packages/avatar-assets/src/authoring', name), path.join(avatarSdk, name))
+}
+assertNoWorkspaceImports(socialBuild)
+assertNoWorkspaceImports(recoveryBuild)
 
 // 产物体积提示
 const sizeMB = (fs.statSync(OUT_FILE).size / 1024 / 1024).toFixed(2)

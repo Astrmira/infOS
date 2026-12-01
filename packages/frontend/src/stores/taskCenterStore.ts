@@ -31,6 +31,7 @@ import { useCompositorStore } from './useCompositorStore'
 import { getApiBaseUrl } from '../api/transport'
 import { invoke, isElectron } from '../utils/ipcAdapter'
 import { logger } from '../lib/logger'
+import { reportEnvironmentTask } from '../composables/useEnvironmentEvents'
 
 async function sendSystemNotification(title: string, body: string): Promise<void> {
   try {
@@ -79,6 +80,7 @@ export const useTaskCenterStore = defineStore('taskCenter', () => {
 
   /** 当前筛选条件（历史视图） */
   const historyFilter = ref<BackgroundTaskQueryParams>({ page: 1, pageSize: 20 })
+  let historyRequest = 0
 
   // ── 计算属性 ──
 
@@ -142,29 +144,30 @@ export const useTaskCenterStore = defineStore('taskCenter', () => {
 
   /** 刷新历史任务（分页 + 筛选） */
   async function refreshHistory(filter: BackgroundTaskQueryParams = {}): Promise<void> {
+    const request = ++historyRequest
     isLoadingHistory.value = true
     historyFilter.value = { ...historyFilter.value, ...filter }
+    const query = { ...historyFilter.value }
     try {
-      // 历史视图只关心终态；首版按单状态查询或全部，这里统一拉全量后客户端过滤
-      // TODO(M05-后续): 后端支持 status in [...] 多值后改服务端过滤
+      // 终态过滤先于分页，避免活跃任务占用历史页和总数。
       const res = await backgroundTasksApi.list({
-        ...historyFilter.value,
+        ...query,
         category: 'agent_task',
-        pageSize: historyFilter.value.pageSize ?? 20,
+        view: 'history',
+        pageSize: query.pageSize ?? 20,
       })
+      if (request !== historyRequest) return
       const items = (res.data?.items ?? [])
         .filter((t) => t.category !== 'resident')
         .filter((t) =>
-          historyFilter.value.status
-            ? t.status === historyFilter.value.status
-            : FINISHED_STATUSES.includes(t.status),
+          query.status ? t.status === query.status : FINISHED_STATUSES.includes(t.status),
         )
       historyTasks.value = items
       historyTotal.value = res.data?.total ?? 0
     } catch (err) {
       logger.warn('taskCenterStore', __t('logs.frontend.taskCenterStore', '刷新历史任务失败'), err)
     } finally {
-      isLoadingHistory.value = false
+      if (request === historyRequest) isLoadingHistory.value = false
     }
   }
 
@@ -324,6 +327,9 @@ export const useTaskCenterStore = defineStore('taskCenter', () => {
 
     // 持久通知由后端投递；此处仅保留本地窗口行为与系统通知。
     if (action === 'background_task_completed') {
+      // 环境事件：她发起的任务完成，等用户下次和她说话时顺带告诉她（主进程按设置决定记不记）。
+      if (task.status === 'completed' && task.category !== 'resident')
+        reportEnvironmentTask(task.agentId, task.id)
       // 完成音与系统完成通知由 Electron 主进程统一处理，避免多窗口重复提醒。
       if (task.completionAction === 'open_result') {
         pendingOpenTask.value = task

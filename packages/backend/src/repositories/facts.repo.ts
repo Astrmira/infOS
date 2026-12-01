@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { eq, inArray, sql } from 'drizzle-orm'
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm'
 import type { TransactionOperation } from 'triviumdb'
 import type { FactObjectCandidate, FactQueryPath, FactQueryResult, FactRecord } from '@infos/shared'
+import type { FactManualEditInput } from '@infos/shared'
 import type { DrizzleDb } from '../database'
 import { factMemoryOperations, factObjects, factRecords } from '../database/schema'
 import type { MemoryStoreRegistry } from './storeRegistry'
@@ -34,6 +35,7 @@ interface FactSupersedeOperationPayload {
   oldTdbId: number
   replacement: FactRecord
   replacementTdbId: number
+  manualEdit?: { actor: 'user'; previousId: string; editedAt: string }
 }
 
 interface FactDeleteOperationPayload {
@@ -51,12 +53,13 @@ type FactOperationPayload =
   | FactDeleteOperationPayload
   | FactAliasOperationPayload
 
-type FactOperationKind = 'write' | 'supersede' | 'delete' | 'retract' | 'alias'
+type FactOperationKind = 'write' | 'supersede' | 'delete' | 'retract' | 'restore' | 'alias'
 
 export class FactsRepository {
+  private manualEdits = new Map<string, Promise<FactRecord>>()
   private privacy?: PrivacyPolicy
-  private purge?: (id: string) => Promise<void>
-  setPrivacyPolicy(policy: PrivacyPolicy, purge: (id: string) => Promise<void>): void {
+  private purge?: (id: string, assertCurrent?: () => void) => Promise<void>
+  setPrivacyPolicy(policy: PrivacyPolicy, purge: (id: string, assertCurrent?: () => void) => Promise<void>): void {
     this.privacy = policy
     this.purge = purge
   }
@@ -66,6 +69,73 @@ export class FactsRepository {
     private db: DrizzleDb,
     private stores: MemoryStoreRegistry,
   ) {}
+
+  hasActiveFacts(): boolean {
+    return Boolean(
+      this.db
+        .select({ id: factRecords.id })
+        .from(factRecords)
+        .where(
+          and(
+            eq(factRecords.status, 'active'),
+            sql`${factRecords.id} NOT IN
+        (SELECT target_id FROM privacy_deletions WHERE kind='fact')`,
+            sql`${factRecords.objectId} NOT IN
+        (SELECT target_id FROM privacy_deletions WHERE kind='fact')`,
+          ),
+        )
+        .limit(1)
+        .get(),
+    )
+  }
+
+  /** 自动召回只采纳对象明确出现或正文检索命中的有效事实，不复用零分候选。 */
+  recall(input: string, limit = 4): FactRecord[] {
+    const query = input.normalize('NFKC').toLocaleLowerCase().trim().slice(0, 800)
+    if (!query) return []
+    const store = this.stores.getSharedStore('facts')
+    const scores = new Map<number, number>()
+    store.buildTextIndex()
+    for (const hit of store.searchHybrid(this.zeroVector(), query, 30, 0, -1, 0)) {
+      if (hit.score > 0) scores.set(hit.id, hit.score)
+    }
+    const candidates: Array<{ record: FactRecord; score: number }> = []
+    for (const id of store.allNodeIds()) {
+      const object = store.get<FactObjectPayload | FactPayload>(id)?.payload
+      if (object?.kind !== 'fact_object' || this.privacy?.deleted('fact', object.id)) continue
+      const mentioned = [object.standardName, ...object.aliases].some((name) => {
+        const value = name.normalize('NFKC').toLocaleLowerCase().trim()
+        if (value.length < 2) return query === value
+        if (!/^[\p{Script=Latin}\d _-]+$/u.test(value)) return query.includes(value)
+        const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        return new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'u').test(query)
+      })
+      for (const edge of store.getEdges(id).filter((item) => item.label === 'has_fact')) {
+        const fact = store.get<FactPayload>(edge.targetId)?.payload
+        if (
+          fact?.kind !== 'fact' ||
+          fact.status !== 'active' ||
+          this.privacy?.deleted('fact', fact.id)
+        )
+          continue
+        const score =
+          (mentioned ? 100 : 0) + (scores.get(id) ?? 0) + (scores.get(edge.targetId) ?? 0)
+        if (score > 0) {
+          const { kind: _kind, ...record } = fact
+          candidates.push({ record, score })
+        }
+      }
+    }
+    return candidates
+      .sort(
+        (a, b) =>
+          b.score - a.score ||
+          b.record.observedAt.localeCompare(a.record.observedAt) ||
+          a.record.id.localeCompare(b.record.id),
+      )
+      .slice(0, limit)
+      .map((item) => item.record)
+  }
 
   async query(name: string): Promise<FactQueryResult> {
     const normalized = this.normalize(name)
@@ -227,8 +297,10 @@ export class FactsRepository {
     confidence?: number
     createdByAgentId: string
     operationId?: string
+    assertCurrent?: () => void
   }): Promise<FactRecord> {
     const generation = this.privacy?.generation
+    input.assertCurrent?.()
     const operationId = input.operationId ?? randomUUID()
     const existing = await this.findOperation(operationId)
     if (existing) {
@@ -264,8 +336,8 @@ export class FactsRepository {
       status: 'active',
       observedAt: input.observedAt,
       createdAt: new Date().toISOString(),
-      source: input.source,
-      confidence: input.confidence,
+      ...(input.source !== undefined ? { source: input.source } : {}),
+      ...(input.confidence !== undefined ? { confidence: input.confidence } : {}),
       createdByAgentId: input.createdByAgentId,
     }
     if (!record.statement) throw new Error('事实内容不能为空')
@@ -275,6 +347,7 @@ export class FactsRepository {
     this.privacy?.assertPayload('fact', payload)
 
     this.db.transaction((tx) => {
+      input.assertCurrent?.()
       tx.insert(factMemoryOperations)
         .values({
           operationId,
@@ -293,12 +366,53 @@ export class FactsRepository {
     return record
   }
 
+  /** 人工纠错保留原始记录者和观察时间，修改者单独写入事务审计。 */
+  editFact(id: string, input: FactManualEditInput): Promise<FactRecord> {
+    const key = `${id}:${input.operationId}`
+    const running = this.manualEdits.get(key)
+    if (running) return running
+    const pending = this.editFactOnce(id, input).finally(() => this.manualEdits.delete(key))
+    this.manualEdits.set(key, pending)
+    return pending
+  }
+
+  private async editFactOnce(id: string, input: FactManualEditInput): Promise<FactRecord> {
+    const existing = await this.findOperation(input.operationId)
+    if (existing) {
+      const payload = existing.payload as FactSupersedeOperationPayload
+      if (existing.operation !== 'supersede' || !payload.manualEdit || payload.oldRecord.id !== id)
+        throw new Error('ARCHIVE_EDIT_CONFLICT')
+      const latest = await this.factRow(payload.replacement.id)
+      if (!latest || latest.status !== 'active') throw new Error('ARCHIVE_EDIT_CONFLICT')
+      if (existing.status !== 'committed')
+        await this.applyOperation(input.operationId, existing.operation, payload)
+      return payload.replacement
+    }
+    const row = await this.factRow(id)
+    if (!row || row.status !== 'active') throw new Error('ARCHIVE_EDIT_CONFLICT')
+    return this.supersede(row.objectId, id, {
+      statement: input.statement,
+      source: input.source?.trim() || undefined,
+      confidence: input.confidence,
+      observedAt: row.observedAt,
+      createdByAgentId: row.createdByAgentId,
+      operationId: input.operationId,
+      manualEdit: { actor: 'user', previousId: id, editedAt: new Date().toISOString() },
+    })
+  }
+
   async supersede(
     objectId: string,
     oldFactId: string,
-    input: Omit<Parameters<FactsRepository['write']>[0], 'objectId' | 'standardName' | 'aliases'>,
+    input: Omit<
+      Parameters<FactsRepository['write']>[0],
+      'objectId' | 'standardName' | 'aliases'
+    > & {
+      manualEdit?: FactSupersedeOperationPayload['manualEdit']
+    },
   ): Promise<FactRecord> {
     const generation = this.privacy?.generation
+    input.assertCurrent?.()
     const operationId = input.operationId ?? randomUUID()
     const existing = await this.findOperation(operationId)
     if (existing) {
@@ -310,7 +424,7 @@ export class FactsRepository {
     const object = await this.findObject(objectId)
     const oldRow = await this.factRow(oldFactId)
     if (!object || !oldRow || oldRow.objectId !== objectId || oldRow.status !== 'active') {
-      throw new Error('旧事实不存在、对象不匹配或已被取代')
+      throw new Error('ARCHIVE_EDIT_CONFLICT')
     }
     const replacement: FactRecord = {
       id: randomUUID(),
@@ -320,8 +434,8 @@ export class FactsRepository {
       status: 'active',
       observedAt: input.observedAt,
       createdAt: new Date().toISOString(),
-      source: input.source,
-      confidence: input.confidence,
+      ...(input.source !== undefined ? { source: input.source } : {}),
+      ...(input.confidence !== undefined ? { confidence: input.confidence } : {}),
       createdByAgentId: input.createdByAgentId,
     }
     if (!replacement.statement) throw new Error('事实内容不能为空')
@@ -334,11 +448,13 @@ export class FactsRepository {
       oldTdbId: oldRow.tdbId,
       replacement,
       replacementTdbId,
+      manualEdit: input.manualEdit,
     }
     this.privacy?.assertPayload('fact', payload)
     if (generation !== this.privacy?.generation) throw new Error('事实数据已变化，已阻止旧任务写入')
 
     this.db.transaction((tx) => {
+      input.assertCurrent?.()
       tx.insert(factMemoryOperations)
         .values({
           operationId,
@@ -351,10 +467,18 @@ export class FactsRepository {
       tx.insert(factRecords)
         .values({ ...replacement, tdbId: replacementTdbId })
         .run()
-      tx.update(factRecords)
+      const changed = tx
+        .update(factRecords)
         .set({ status: 'superseded', supersededBy: replacement.id })
-        .where(eq(factRecords.id, oldFactId))
+        .where(
+          and(
+            eq(factRecords.id, oldFactId),
+            eq(factRecords.status, 'active'),
+            isNull(factRecords.supersededBy),
+          ),
+        )
         .run()
+      if (changed.changes !== 1) throw new Error('ARCHIVE_EDIT_CONFLICT')
     })
     await this.applyOperation(operationId, 'supersede', payload)
     return replacement
@@ -394,8 +518,62 @@ export class FactsRepository {
     await this.applyOperation(operationId, 'retract', payload)
   }
 
-  async deleteFact(id: string, operationId: string = randomUUID()): Promise<void> {
-    if (this.purge) return this.purge(id)
+  /** 仅还原撤回且未被替代的事实，永久删除与版本替代不能被此入口逆转。 */
+  async restoreFact(id: string, operationId: string = randomUUID()): Promise<void> {
+    const existing = await this.findOperation(operationId)
+    if (existing) {
+      if (
+        existing.operation !== 'restore' ||
+        (existing.payload as FactWriteOperationPayload).record.id !== id
+      )
+        throw new Error('ARCHIVE_RESTORE_CONFLICT')
+      await this.applyOperation(operationId, existing.operation, existing.payload)
+      return
+    }
+    if (this.privacy?.deleted('fact', id)) throw new Error('ARCHIVE_RESTORE_NOT_FOUND')
+    const row = await this.factRow(id)
+    if (!row) throw new Error('ARCHIVE_RESTORE_NOT_FOUND')
+    // SQL 已提交而索引写入失败时，新的 HTTP 重试也必须能修补索引。
+    if (!['active', 'retracted'].includes(row.status) || row.supersededBy)
+      throw new Error('ARCHIVE_RESTORE_CONFLICT')
+    const object = await this.findObject(row.objectId)
+    if (!object || this.privacy?.deleted('fact', object.id))
+      throw new Error('ARCHIVE_RESTORE_NOT_FOUND')
+    const payload: FactWriteOperationPayload = {
+      object,
+      record: { ...this.toFact(row, object.standardName), status: 'active' },
+      factTdbId: row.tdbId,
+    }
+    this.privacy?.assertPayload('fact', payload)
+    this.db.transaction((tx) => {
+      tx.insert(factMemoryOperations)
+        .values({
+          operationId,
+          operation: 'restore',
+          payloadJson: JSON.stringify(payload),
+          status: 'pending',
+          createdAt: new Date().toISOString(),
+        })
+        .run()
+      const changed = tx
+        .update(factRecords)
+        .set({ status: 'active' })
+        .where(
+          and(
+            eq(factRecords.id, id),
+            inArray(factRecords.status, ['active', 'retracted']),
+            isNull(factRecords.supersededBy),
+          ),
+        )
+        .run()
+      if (changed.changes !== 1) throw new Error('ARCHIVE_RESTORE_CONFLICT')
+    })
+    await this.applyOperation(operationId, 'restore', payload)
+  }
+
+  async deleteFact(id: string, operationId: string = randomUUID(), assertCurrent?: () => void): Promise<void> {
+    assertCurrent?.()
+    if (this.purge) return this.purge(id, assertCurrent)
     const existing = await this.findOperation(operationId)
     if (existing) {
       if (existing.operation !== 'delete') throw new Error('operationId 已用于其他事实操作')
@@ -411,6 +589,7 @@ export class FactsRepository {
       factTdbId: row.tdbId,
     }
     this.db.transaction((tx) => {
+      assertCurrent?.()
       tx.insert(factMemoryOperations)
         .values({
           operationId,
@@ -429,16 +608,18 @@ export class FactsRepository {
     objectId: string,
     alias: string,
     operationId: string = randomUUID(),
+    assertCurrent?: () => void,
   ): Promise<void> {
-    await this.changeAlias(objectId, alias, true, operationId)
+    await this.changeAlias(objectId, alias, true, operationId, assertCurrent)
   }
 
   async removeAlias(
     objectId: string,
     alias: string,
     operationId: string = randomUUID(),
+    assertCurrent?: () => void,
   ): Promise<void> {
-    await this.changeAlias(objectId, alias, false, operationId)
+    await this.changeAlias(objectId, alias, false, operationId, assertCurrent)
   }
 
   async replayPending(): Promise<void> {
@@ -459,67 +640,73 @@ export class FactsRepository {
     }
   }
 
-  async rebuildStore(): Promise<void> {
-    const objects = this.db.select().from(factObjects).all()
-    const facts = this.db.select().from(factRecords).all()
-    this.stores.resetSharedStore('facts')
-    const store = this.stores.getSharedStore('facts')
-    const operations: TransactionOperation[] = []
-    for (const object of objects)
-      operations.push({
-        type: 'insertWithId',
-        id: object.tdbId,
-        vector: this.zeroVector(),
-        payload: this.objectPayload(object),
-      })
-    for (const row of facts)
-      operations.push({
-        type: 'insertWithId',
-        id: row.tdbId,
-        vector: this.zeroVector(),
-        payload: this.factPayload(
-          row,
-          objects.find((object) => object.id === row.objectId)?.standardName ?? '',
-        ),
-      })
-    for (const row of facts) {
-      const object = objects.find((item) => item.id === row.objectId)
-      if (!object) continue
-      operations.push(
-        { type: 'upsertEdge', src: object.tdbId, dst: row.tdbId, label: 'has_fact', weight: 1 },
-        { type: 'upsertEdge', src: row.tdbId, dst: object.tdbId, label: 'fact_of', weight: 1 },
-      )
-      if (row.supersededBy) {
-        const replacement = facts.find((item) => item.id === row.supersededBy)
-        if (replacement)
+  async rebuildStore(signal?: AbortSignal): Promise<void> {
+    await this.stores.withMaintenance(
+      this.stores.resolveSharedStorePath('facts'),
+      () => {
+        const objects = this.db.select().from(factObjects).all()
+        const facts = this.db.select().from(factRecords).all()
+        this.stores.resetSharedStore('facts')
+        const store = this.stores.getSharedStore('facts')
+        const operations: TransactionOperation[] = []
+        for (const object of objects)
+          operations.push({
+            type: 'insertWithId',
+            id: object.tdbId,
+            vector: this.zeroVector(),
+            payload: this.objectPayload(object),
+          })
+        for (const row of facts)
+          operations.push({
+            type: 'insertWithId',
+            id: row.tdbId,
+            vector: this.zeroVector(),
+            payload: this.factPayload(
+              row,
+              objects.find((object) => object.id === row.objectId)?.standardName ?? '',
+            ),
+          })
+        for (const row of facts) {
+          const object = objects.find((item) => item.id === row.objectId)
+          if (!object) continue
           operations.push(
-            {
-              type: 'upsertEdge',
-              src: row.tdbId,
-              dst: replacement.tdbId,
-              label: 'superseded_by',
-              weight: 1,
-            },
-            {
-              type: 'upsertEdge',
-              src: replacement.tdbId,
-              dst: row.tdbId,
-              label: 'supersedes',
-              weight: 1,
-            },
+            { type: 'upsertEdge', src: object.tdbId, dst: row.tdbId, label: 'has_fact', weight: 1 },
+            { type: 'upsertEdge', src: row.tdbId, dst: object.tdbId, label: 'fact_of', weight: 1 },
           )
-      }
-    }
-    if (operations.length) store.commitTransaction(operations)
-    for (const object of objects) {
-      store.indexText(
-        object.tdbId,
-        [object.standardName, ...this.aliases(object.aliasesJson)].join(' '),
-      )
-    }
-    for (const row of facts) store.indexText(row.tdbId, row.statement)
-    store.buildTextIndex()
-    store.flush()
+          if (row.supersededBy) {
+            const replacement = facts.find((item) => item.id === row.supersededBy)
+            if (replacement)
+              operations.push(
+                {
+                  type: 'upsertEdge',
+                  src: row.tdbId,
+                  dst: replacement.tdbId,
+                  label: 'superseded_by',
+                  weight: 1,
+                },
+                {
+                  type: 'upsertEdge',
+                  src: replacement.tdbId,
+                  dst: row.tdbId,
+                  label: 'supersedes',
+                  weight: 1,
+                },
+              )
+          }
+        }
+        if (operations.length) store.commitTransaction(operations)
+        for (const object of objects) {
+          store.indexText(
+            object.tdbId,
+            [object.standardName, ...this.aliases(object.aliasesJson)].join(' '),
+          )
+        }
+        for (const row of facts) store.indexText(row.tdbId, row.statement)
+        store.buildTextIndex()
+        store.flush()
+      },
+      signal,
+    )
   }
 
   private async changeAlias(
@@ -527,7 +714,9 @@ export class FactsRepository {
     alias: string,
     add: boolean,
     operationId: string,
+    assertCurrent?: () => void,
   ): Promise<void> {
+    assertCurrent?.()
     const existing = await this.findOperation(operationId)
     if (existing) {
       if (existing.operation !== 'alias') throw new Error('operationId 已用于其他事实操作')
@@ -547,6 +736,7 @@ export class FactsRepository {
     const payload: FactAliasOperationPayload = { object: updated }
     this.privacy?.assertPayload('fact', payload)
     this.db.transaction((tx) => {
+      assertCurrent?.()
       tx.insert(factMemoryOperations)
         .values({
           operationId,
@@ -574,10 +764,39 @@ export class FactsRepository {
       const store = this.stores.getSharedStore('facts')
       if (operation === 'write') this.applyWrite(store, payload as FactWriteOperationPayload)
       else if (operation === 'supersede') {
-        this.applySupersede(store, payload as FactSupersedeOperationPayload)
+        const revision = payload as FactSupersedeOperationPayload
+        // 当前状态读取和图写入之间不让出执行权，防止并发取代插入旧状态。
+        const latest = this.db
+          .select()
+          .from(factRecords)
+          .where(eq(factRecords.id, revision.replacement.id))
+          .get()
+        const old = this.db
+          .select()
+          .from(factRecords)
+          .where(eq(factRecords.id, revision.oldRecord.id))
+          .get()
+        this.privacy?.assertPayload('fact', payload)
+        // 用数据库的当前状态补齐历史边，不能因重放复活已经取代或撤回的版本。
+        if (latest && old)
+          this.applySupersede(store, {
+            ...revision,
+            oldRecord: this.toFact(old, revision.object.standardName),
+            replacement: this.toFact(latest, revision.object.standardName),
+          })
       } else if (operation === 'delete') {
         const deletion = payload as FactDeleteOperationPayload
         if (store.contains(deletion.factTdbId)) store.delete(deletion.factTdbId)
+      } else if (operation === 'restore') {
+        const restored = payload as FactWriteOperationPayload
+        const latest = await this.factRow(restored.record.id)
+        if (!latest) throw new Error('ARCHIVE_RESTORE_NOT_FOUND')
+        this.privacy?.assertPayload('fact', payload)
+        const record = this.toFact(latest, restored.object.standardName)
+        this.applyWrite(store, { ...restored, record })
+        store.updatePayload(restored.factTdbId, { ...record, kind: 'fact' } satisfies FactPayload)
+        store.indexText(restored.factTdbId, record.statement)
+        store.flush()
       } else if (operation === 'retract') {
         const retraction = payload as FactDeleteOperationPayload
         if (!store.contains(retraction.factTdbId)) throw new Error('待撤回事实的TDB节点不存在')
@@ -585,7 +804,7 @@ export class FactsRepository {
         if (!node) throw new Error('待撤回事实的TDB节点不存在')
         store.updatePayload(retraction.factTdbId, {
           ...node.payload,
-          status: 'retracted',
+          status: (await this.factRow(retraction.record.id))?.status ?? 'retracted',
         })
       } else {
         const alias = payload as FactAliasOperationPayload
@@ -700,19 +919,21 @@ export class FactsRepository {
           weight: 1,
         },
       ])
-      store.indexText(payload.replacementTdbId, payload.replacement.statement)
     }
+    store.indexText(payload.replacementTdbId, payload.replacement.statement)
+    store.updatePayload(payload.replacementTdbId, {
+      ...payload.replacement,
+      kind: 'fact',
+    } satisfies FactPayload)
     if (store.contains(payload.oldTdbId)) {
       store.updatePayload(payload.oldTdbId, {
         ...payload.oldRecord,
         kind: 'fact',
-        status: 'superseded',
       } satisfies FactPayload)
     } else {
       store.insertWithId(payload.oldTdbId, this.zeroVector(), {
         ...payload.oldRecord,
         kind: 'fact',
-        status: 'superseded',
       } satisfies FactPayload)
     }
     store.upsertEdge(payload.oldTdbId, payload.replacementTdbId, 'superseded_by', 1)
@@ -795,6 +1016,7 @@ export class FactsRepository {
   private async findOperation(operationId: string): Promise<
     | {
         operation: FactOperationKind
+        status: string
         payload: FactOperationPayload
       }
     | undefined
@@ -807,6 +1029,7 @@ export class FactsRepository {
     return row
       ? {
           operation: row.operation as FactOperationKind,
+          status: row.status,
           payload: JSON.parse(row.payloadJson) as FactOperationPayload,
         }
       : undefined
@@ -843,8 +1066,8 @@ export class FactsRepository {
       status: row.status as FactRecord['status'],
       observedAt: row.observedAt,
       createdAt: row.createdAt,
-      source: row.source ?? undefined,
-      confidence: row.confidence ?? undefined,
+      ...(row.source !== null ? { source: row.source } : {}),
+      ...(row.confidence !== null ? { confidence: row.confidence } : {}),
       createdByAgentId: row.createdByAgentId,
     }
   }

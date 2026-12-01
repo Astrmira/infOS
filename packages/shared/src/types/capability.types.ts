@@ -47,9 +47,32 @@ export const WEB_PAGE_OPERATIONS = [
   'evaluate',
   'runtimeStatus',
   'uploadFile',
+  'observeFrame',
 ] as const
 
 export type WebPageOperation = (typeof WEB_PAGE_OPERATIONS)[number]
+
+/** 旁观帧不携带可用于操作的截图引用，也不接受观看端的视口参数。 */
+export interface BrowserObserverFrame {
+  state: 'live' | 'waiting' | 'closed' | 'paused'
+  targetId?: string
+  title?: string
+  url?: string
+  dataUri?: string
+  width?: number
+  height?: number
+  capturedAt?: number
+}
+
+export interface BrowserObserverSession {
+  id: string
+  agentId: string
+  threadId: string
+  taskId?: string
+  requestedVisible: boolean
+  available: boolean
+  updatedAt: number
+}
 export const webPageCapabilityName = (operation: WebPageOperation): string =>
   `web.page.${operation}`
 
@@ -115,11 +138,38 @@ export type CapabilityTransportMessage = DaemonToNodeMessage | NodeToDaemonMessa
  */
 export interface ScreenCaptureResult {
   success: boolean
+  observationId?: string
+  screenshotId?: string
+  referenceScreenshotId?: string
   screenshots: Array<{
     /** 截图索引（多显示器场景） */
     index: number
     /** Data URI 格式的图片（data:image/png;base64,...） */
     dataUri: string
+    /** 局部图坐标到桌面 DIP 或网页 CSS 视口的映射，由采集客户端签发。 */
+    coordinateContext?: {
+      coordinateSpace: 'screenshot'
+      sourceCoordinateSpace?: 'desktop-dip' | 'viewport-css'
+      observationId?: string
+      screenshotId?: string
+      referenceObservationId?: string
+      displayId?: string
+      targetId?: string
+      generation?: number
+      screenshotWidth: number
+      screenshotHeight: number
+      bounds: { x: number; y: number; width: number; height: number }
+      workArea?: { x: number; y: number; width: number; height: number }
+      scaleFactor?: number
+      viewport?: {
+        width: number
+        height: number
+        scrollX: number
+        scrollY: number
+        revision: number
+        zoomFactor: number
+      }
+    }
   }>
   /** 人类可读的摘要 */
   message: string

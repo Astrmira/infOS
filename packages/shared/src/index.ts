@@ -106,6 +106,8 @@ export type {
   EventNoteOrigin,
   EventNote,
   EventNoteDraftInput,
+  EventNoteManualEditInput,
+  FactManualEditInput,
   EventNoteRelationView,
   EventNoteDetail,
   ConversationCoverage,
@@ -191,6 +193,7 @@ export type {
   SocialExecutionPort,
   SocialMessageRecord,
   SocialStoragePort,
+  SocialStorageScope,
   SocialTurnRecord,
   SocialTurnListItem,
   SocialSyncCursorRecord,
@@ -227,6 +230,8 @@ export type { ChatRole, ConversationLogDto, AnalysisStatus, AiModelConfigDto } f
 export { WEB_PAGE_OPERATIONS, webPageCapabilityName } from './types'
 export type {
   WebPageOperation,
+  BrowserObserverFrame,
+  BrowserObserverSession,
   DaemonToNodeMessage,
   NodeToDaemonMessage,
   CapabilityTransportMessage,
@@ -242,6 +247,7 @@ export type {
   PackageTrustLevel,
   PackageContributionKind,
   PackageContribution,
+  PackageWebUiDefinition,
   PackageCapabilityRequirement,
   PackageSignature,
   PackageManifest,
@@ -367,6 +373,7 @@ export type {
 } from './types/petControls'
 export type {
   KnowledgeSourceKind,
+  KnowledgeRecallSettings,
   KnowledgeDocumentStatus,
   KnowledgeVectorStatus,
   KnowledgeDocumentInfo,
@@ -383,6 +390,8 @@ export type {
   TaskLifecycle,
   TaskSegmentResult,
   TaskControlInput,
+  TaskControlContext,
+  TaskDeliveryContext,
   SocialTaskControlPort,
   TaskDeliveryPort,
 } from './types/task-lifecycle.types'
@@ -393,12 +402,15 @@ export * from './types/integrations.types'
 
 export * from './agentInput'
 export * from './types/desktopAutomation'
+export * from './types/desktopHome'
+export * from './types/perception'
 export * from './resources'
 export * from './documents'
 export * from './taskPlan'
 export * from './workspacePreview'
 export * from './tokenUsage'
 export * from './proactive'
+export * from './strongholdLife'
 export * from './fileMutationPreview'
 export * from './executionMode'
 export * from './completionAlerts'
@@ -407,6 +419,9 @@ export * from './memorySettings'
 export * from './reactLimits'
 export * from './modelReasoning'
 export * from './electronEnvironment'
+export * from './daemonLifecycle'
+export * from './socialStateMachine'
+export * from './socialTurnClassification'
 export * from './types/promptWorkspace.types'
 export * from './promptFormats'
 export type {
@@ -429,4 +444,57 @@ export type {
   ConversationQueueItem,
   ConversationQueueSnapshot,
 } from './conversationQueue'
-export { WHOLESOME_MODE_KEY } from './contentMode'
+export {
+  WHOLESOME_MODE_KEY,
+  ASSISTANT_PREFILL_KEY,
+  MAX_ASSISTANT_PREFILL_LENGTH,
+  DYNAMIC_CONTEXT_DEPTH_KEY,
+  parseDynamicContextDepth,
+  isAssistantPrefillConfig,
+  parseAssistantPrefillConfig,
+} from './contentMode'
+export type { AssistantPrefillConfig, CompiledPromptPlan, DynamicContextDepth } from './contentMode'
+export {
+  ASSISTANT_PREFILL_SUPPORT_VALUES,
+  resolveAssistantPrefillCapability,
+  resolveAssistantPrefillForChain,
+  resolveReasoningDialect,
+} from './assistantPrefill'
+export type {
+  AssistantPrefillSupport,
+  AssistantPrefillProtocol,
+  AssistantPrefillSkipReason,
+  AssistantPrefillDecision,
+  AssistantPrefillTarget,
+} from './assistantPrefill'
+export type * from './types/package-management.types'
+export type * from './types/package-host.types'
+export type * from './types/package-hooks.types'
+export { PACKAGE_INTERCEPT_EVENTS } from './types/package-hooks.types'
+export { RUNTIME_DEBUG_TOOL, type RuntimeDebugStatus } from './runtimeDebug'
+export * from './tts'
+export type * from './resourceVersions'
+export * from './attachmentUpload'
+export * from './nativeAudio'
+export * from './agentPresence'
+export * from './customTheme'
+export * from './desktopShell'
+export * from './desktopCards'
+export * from './desktopSafety'
+export * from './desktopSensitive'
+export type * from './types/backup.types'
+export { isObsoleteRetrievalStatePath, isSnapshotClientCachePath, isSnapshotProgramPath, isSnapshotTransientPath } from './snapshotPaths'
+export type {
+  IndexScope,
+  IndexMaintenanceDiagnostic,
+  IndexMaintenanceTarget,
+  IndexMaintenanceStatus,
+} from './types/indexMaintenance.types'
+export * from './achievements'
+export type { SteamCloudSaveStatus } from './types/steamCloud.types'
+export * from './conversation'
+export * from './threadSurfaceSync'
+export * from './home'
+
+export * from './expression'
+export type * from './types/expression.types'

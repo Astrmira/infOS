@@ -1,0 +1,21 @@
+{
+  "保存并激活": "Save and activate",
+  "填写的模型或维度尚未生效，请先保存并激活配置，再重建索引。": "The model or dimension in the form is not active. Save and activate it before rebuilding indexes.",
+  "已生效：{0} · {1} 维。修改表单不会自动切换索引。": "Active: {0} · {1} dimensions. Editing the form does not change the indexes.",
+  "激活成功：{0} 维，调用耗时 {1} ms。旧维度索引请重建后使用。": "Activated: {0} dimensions in {1} ms. Rebuild indexes with the old dimension before using them.",
+  "捕获快照": "Capturing snapshot",
+  "查看维护详情": "View maintenance details",
+  "等待在途操作": "Waiting for active operations",
+  "发布新索引": "Publishing candidate index",
+  "访问索引": "Accessing index",
+  "构建新索引": "Building candidate index",
+  "关闭候选库": "Closing candidate database",
+  "关闭原索引": "Closing previous index",
+  "清理旧文件": "Cleaning retired files",
+  "索引可用，部分清理待重试": "Index available; some cleanup needs retrying",
+  "校验新索引": "Validating candidate index",
+  "已处理 {0}/{1} · 成功 {2} · 失败 {3}": "Processed {0}/{1} · Succeeded {2} · Failed {3}",
+  "重建索引": "Rebuilding index",
+  "索引维护中": "Index maintenance in progress",
+  "回滚原索引": "Restoring previous index"
+}

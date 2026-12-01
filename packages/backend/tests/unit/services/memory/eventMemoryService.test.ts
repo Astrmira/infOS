@@ -1,15 +1,15 @@
 import { mkdirSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
-import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDrizzleConnection, closeDrizzleConnection } from '@infos/backend/database'
 import { EventNoteRepository } from '@infos/backend/repositories/eventNote.repo'
 import { ThreadRepository } from '@infos/backend/repositories/thread.repo'
 import { MemoryStoreRegistry } from '@infos/backend/repositories/storeRegistry'
 import { EventMemoryService } from '@infos/backend/services/memory/eventMemoryService'
-import { ContextRnnRuntime } from '@infos/backend/services/retrieval/contextRnnRuntime'
+import { DEFAULT_MEMORY_RUNTIME_CONFIG } from '@infos/backend/services/memory/memoryRuntimeConfig'
 import { EventReflectionService } from '@infos/backend/services/memory/eventReflectionService'
 import { DailyNotesService } from '@infos/backend/services/memory/dailyNotesService'
+import { MemoryAgentScope } from '@infos/backend/services/memory/memoryAgentScope'
 import { ThreadService } from '@infos/backend/services/thread/threadService'
 import { createMemoryRouter } from '@infos/backend/routers/memory.router'
 
@@ -22,7 +22,10 @@ afterEach(() => {
 })
 
 function createFixture() {
-  const root = join(tmpdir(), `infos-event-memory-${Date.now()}-${Math.random()}`)
+  const root = join(
+    resolve('TEMP/plugin-infrastructure'),
+    `infos-event-memory-${Date.now()}-${Math.random()}`,
+  )
   roots.push(root)
   mkdirSync(root, { recursive: true })
   const db = createDrizzleConnection(join(root, 'infos.db'))
@@ -75,7 +78,239 @@ const draft = {
   },
 }
 
+describe('已删除角色的后台记忆边界', () => {
+  it('日记模型迟到返回时不写文件、不完成账本，也不登记失败重试', async () => {
+    const { repo, service } = createFixture()
+    await service.create(draft, 'deleted-agent-diary-event')
+    let exists = true
+    const agents = new MemoryAgentScope(() => exists)
+    const write = vi.fn()
+    const fail = vi.spyOn(repo, 'failDailyNoteTask')
+    const complete = vi.spyOn(repo, 'completeDailyNoteTask')
+    const chatText = vi.fn(async () => {
+      exists = false
+      agents.invalidate('pero')
+      return '迟到的日记正文'
+    })
+    const daily = new DailyNotesService(
+      service,
+      { getAgent: () => null } as never,
+      { write } as never,
+      { resolve: () => 'Z:/不存在/system_prompt.md' } as never,
+      { chatText } as never,
+      async () => ({}) as never,
+      repo,
+    )
+    daily.setAgentScope(agents)
+    expect(await daily.generate('pero', '2026-08-27')).toEqual([])
+    expect(chatText).toHaveBeenCalledOnce()
+    expect(write).not.toHaveBeenCalled()
+    expect(fail).not.toHaveBeenCalled()
+    expect(complete).not.toHaveBeenCalled()
+    const ensure = vi.spyOn(repo, 'ensureDailyNoteTask')
+    expect(await daily.generate('pero', '2026-08-28')).toEqual([])
+    expect(ensure).not.toHaveBeenCalled()
+  })
+
+  it('每日回填不为已删除角色重新排队，保留其原有记忆', async () => {
+    const { repo, service } = createFixture()
+    const alive = await service.create(draft, 'alive-event')
+    const deleted = await service.create({ ...draft, agentId: 'lin' }, 'deleted-event')
+    expect(await repo.enqueueMissingReflectionTasks((id) => id === 'pero')).toBe(1)
+    expect(await repo.pendingReflectionTasks()).toEqual([
+      expect.objectContaining({ agentId: 'pero', eventId: alive.id }),
+    ])
+    expect(await repo.findById(deleted.id)).toBeDefined()
+  })
+
+  it('启动重放跳过已删除角色的未完成写入，不重新打开该角色存储', async () => {
+    const { repo, service, stores } = createFixture()
+    await repo.createOperation('background:create:lin', 'lin', 'create', {
+      note: {
+        ...draft,
+        id: 'orphan-note',
+        agentId: 'lin',
+        status: 'active',
+        createdAt: new Date().toISOString(),
+      },
+      tdbId: 1,
+    })
+    const open = vi.spyOn(stores, 'getAgentStore')
+    await service.replayPending((id) => id === 'pero')
+    expect(open).not.toHaveBeenCalled()
+    expect(await repo.findById('orphan-note')).toBeUndefined()
+    expect(await repo.pendingOperations()).toHaveLength(1)
+  })
+})
+
+describe('归档记忆还原', () => {
+  it('恢复同一条目并保留向量、时间和来源，重新参与索引', async () => {
+    const { repo, service, stores, embeddings } = createFixture()
+    const original = await service.create(draft)
+    await service.archive(original.id)
+    const stored = (await repo.findById(original.id))!
+    const store = stores.getAgentStore('pero', 'main')
+    const vector = Array.from(store.get(stored.tdbId)!.vector)
+    const embed = vi.spyOn(embeddings, 'embedOne')
+    await service.restore(original.id)
+    expect(await repo.findById(original.id)).toMatchObject({ ...original, status: 'active' })
+    expect(store.get(stored.tdbId)?.payload).toMatchObject({ status: 'active' })
+    expect(Array.from(store.get(stored.tdbId)!.vector)).toEqual(vector)
+    expect(embed).not.toHaveBeenCalled()
+  })
+
+  it('旧修订版本与缺失记录不能还原', async () => {
+    const { repo, service } = createFixture()
+    const old = await service.create(draft)
+    await service.edit(old.id, {
+      ...draft,
+      narrative: '我确认了新内容。',
+      expectedStatus: 'active',
+      regenerateVector: false,
+      operationId: 'restore-protection-edit',
+    })
+    await expect(service.restore(old.id)).rejects.toThrow('ARCHIVE_RESTORE_CONFLICT')
+    await expect(service.restore('deleted-note')).rejects.toThrow('ARCHIVE_RESTORE_NOT_FOUND')
+    expect((await repo.findById(old.id))?.replacedBy).toBeTruthy()
+  })
+})
+
+describe('记忆的人工修订', () => {
+  it('保留归档与来源、复用向量、重建实体边，且不触发覆盖与后台反思', async () => {
+    const { repo, service, stores, embeddings } = createFixture()
+    const old = await service.create({ ...draft, participants: ['旧人物'] })
+    await service.archive(old.id)
+    const stored = (await repo.findById(old.id))!
+    const store = stores.getAgentStore('pero', 'main')
+    const vector = Array.from(store.get(stored.tdbId)!.vector)
+    const embed = vi.spyOn(embeddings, 'embedOne').mockRejectedValue(new Error('不应调用向量模型'))
+    embeddings.isAvailable = false
+    const coverage = vi.spyOn(repo, 'saveCoverage')
+    const listener = vi.fn()
+    service.setCommitListener(listener)
+    const input = {
+      ...draft,
+      narrative: '我得知小林下周要搬家。',
+      participants: ['小林'],
+      expectedStatus: 'archived' as const,
+      regenerateVector: false,
+      operationId: 'manual-edit',
+    }
+    const edited = await service.edit(old.id, input)
+    expect(edited).toMatchObject({
+      status: 'archived',
+      eventAt: old.eventAt,
+      origin: { ...old.origin, manualEdit: { actor: 'user', previousId: old.id } },
+    })
+    expect((await repo.findById(old.id))?.replacedBy).toBe(edited.id)
+    expect((await repo.findById(old.id))?.narrative).toBe(old.narrative)
+    const current = (await repo.findById(edited.id))!
+    expect(Array.from(store.get(current.tdbId)!.vector)).toEqual(vector)
+    const people = store
+      .getEdges(current.tdbId)
+      .filter((edge) => edge.label === 'involves_person')
+      .map((edge) => store.get<{ name: string }>(edge.targetId)?.payload.name)
+    expect(people).toEqual(['小林'])
+    expect(embed).not.toHaveBeenCalled()
+    expect(coverage).not.toHaveBeenCalled()
+    expect(listener).not.toHaveBeenCalled()
+    expect((await service.edit(old.id, input)).id).toBe(edited.id)
+    await service.replayPending()
+    expect((await service.detail(edited.id))?.status).toBe('archived')
+  })
+
+  it('选择重新生成时只请求一次新正文向量，模型失败不创建修订', async () => {
+    const { repo, service, stores, embeddings } = createFixture()
+    const old = await service.create(draft)
+    const input = {
+      ...draft,
+      narrative: '我和主人决定每周五复盘。',
+      expectedStatus: 'active' as const,
+      regenerateVector: true,
+      operationId: 'manual-vector',
+    }
+    const embed = vi.spyOn(embeddings, 'embedOne').mockRejectedValueOnce(new Error('模型离线'))
+    await expect(service.edit(old.id, input)).rejects.toThrow('模型离线')
+    expect((await repo.findById(old.id))?.replacedBy).toBeUndefined()
+    expect(await repo.findOperation(input.operationId)).toBeUndefined()
+    embed.mockResolvedValue([0, 0, 1, 0])
+    const edited = await service.edit(old.id, input)
+    expect(embed).toHaveBeenLastCalledWith(input.narrative, undefined)
+    expect(embed).toHaveBeenCalledTimes(2)
+    const current = (await repo.findById(edited.id))!
+    expect(Array.from(stores.getAgentStore('pero', 'main').get(current.tdbId)!.vector)).toEqual([
+      0, 0, 1, 0,
+    ])
+  })
+
+  it('并发编辑只允许一个版本接管，迟到的旧请求不能复活历史版本', async () => {
+    const { repo, service } = createFixture()
+    const old = await service.create(draft)
+    const base = { ...draft, expectedStatus: 'active' as const, regenerateVector: false }
+    const results = await Promise.allSettled([
+      service.edit(old.id, { ...base, narrative: '我记住了方案甲。', operationId: 'edit-a' }),
+      service.edit(old.id, { ...base, narrative: '我记住了方案乙。', operationId: 'edit-b' }),
+    ])
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1)
+    expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1)
+    const current = (await repo.list('pero', { includeArchived: true }))[0]!
+    const next = await service.edit(current.id, { ...base, operationId: 'edit-next' })
+    const winner = results[0]?.status === 'fulfilled' ? 'edit-a' : 'edit-b'
+    await expect(service.edit(old.id, { ...base, operationId: winner })).rejects.toThrow(
+      'ARCHIVE_EDIT_CONFLICT',
+    )
+    expect((await repo.list('pero', { includeArchived: true })).map((note) => note.id)).toEqual([
+      next.id,
+    ])
+  })
+
+  it('中断后的人工修订重放沿用已保存向量，不再调用模型', async () => {
+    const { repo, service, stores, embeddings } = createFixture()
+    const old = await service.create(draft)
+    const store = stores.getAgentStore('pero', 'main')
+    const commit = vi.spyOn(store, 'commitTransaction').mockImplementationOnce(() => {
+      throw new Error('模拟索引提交中断')
+    })
+    const embed = vi.spyOn(embeddings, 'embedOne').mockRejectedValue(new Error('不应再次生成向量'))
+    const input = {
+      ...draft,
+      narrative: '我保存了人工更正。',
+      expectedStatus: 'active' as const,
+      regenerateVector: false,
+      operationId: 'manual-replay',
+    }
+    await expect(service.edit(old.id, input)).rejects.toThrow('模拟索引提交中断')
+    commit.mockRestore()
+    await service.replayPending()
+    const replacement = (await repo.list('pero', { includeArchived: true }))[0]!
+    expect((await service.detail(replacement.id))?.narrative).toBe(input.narrative)
+    expect(store.contains(replacement.tdbId)).toBe(true)
+    expect(embed).not.toHaveBeenCalled()
+    expect((await repo.findOperation(input.operationId))?.status).toBe('committed')
+  })
+})
+
 describe('EventMemoryService真实双库存储', () => {
+  it('向量化期间主线重置时撤销未落盘草稿，重放保持退出状态', async () => {
+    const { db, repo, service, embeddings, stores } = createFixture()
+    const threads = new ThreadRepository(db)
+    const main = threads.ensureMainThread('pero')
+    const user = await threads.appendMessage({ threadId: main.id, role: 'user', content: '旧主线来源', pairId: 'old-main' })
+    vi.spyOn(embeddings, 'embedOne').mockImplementationOnce(async () => {
+      await threads.resetMainThread(main.id)
+      return [1, 0, 0, 0]
+    })
+    await expect(service.create({ ...draft, origin: {
+      mode: 'background', threadId: main.id, generation: 1, channel: 'desktop',
+      pairIds: ['old-main'], messageIds: [String(user.id)], messageRevisions: { [String(user.id)]: 1 },
+    } }, 'background:stale-main')).rejects.toThrow('MEMORY_SOURCE_STALE')
+    expect((await repo.findOperation('background:stale-main'))?.status).toBe('discarded')
+    expect(await repo.list('pero', { includeArchived: true })).toEqual([])
+    expect(countNodesByKind(stores, 'event_note')).toBe(0)
+    await service.replayPending()
+    expect((await repo.findOperation('background:stale-main'))?.status).toBe('discarded')
+  })
+
   it('编辑一轮只重开该轮，整批其他已审阅来源在重启后仍保持覆盖', async () => {
     const { db, repo } = createFixture()
     await repo.saveCoverage({
@@ -284,7 +519,7 @@ describe('EventMemoryService真实双库存储', () => {
       { chatText } as never,
       async () => ({}) as never,
       repo,
-      { findMessagesByPairIds } as never,
+      { findMessagesByPairIds, getThread: vi.fn().mockResolvedValue({ threadKind: 'main' }) } as never,
       async () => ['社交应用完成了当日消息整理。'],
       () => new Date('2026-08-27T21:00:00.000Z'),
     )
@@ -412,7 +647,8 @@ describe('EventMemoryService真实双库存储', () => {
     expect(detailed.notes.map((note) => note.id)).toEqual([first.id, second.id])
     const path = detailed.paths.find((item) => item.targetId === second.id)?.edges
     expect(path).toHaveLength(1)
-    expect(path?.[0]).toMatchObject({ relation: 'same_topic', weight: 0.9 })
+    expect(path?.[0]?.relation).toBe('same_topic')
+    expect(path?.[0]?.weight).toBeCloseTo(0.9, 7)
     expect(new Set([path?.[0]?.fromEventId, path?.[0]?.toEventId])).toEqual(
       new Set([first.id, second.id]),
     )
@@ -487,7 +723,9 @@ describe('EventMemoryService真实双库存储', () => {
 
     expect((await repo.findById(old.id))?.replacedBy).toBe(revised.id)
     expect(stores.getAgentStore('pero').contains(oldBackup!.tdbId)).toBe(false)
-    expect((await repo.findById(revised.id))?.origin.pairIds).toEqual(['pair-1', 'pair-2'])
+    const origin = (await repo.findById(revised.id))!.origin
+    expect(origin.pairIds).toEqual(['pair-1'])
+    expect(origin.sources).toContainEqual(expect.objectContaining({ pairIds: ['pair-2'], messageIds: ['message-3'] }))
 
     stores.closeAll()
     closeDrizzleConnection(db)
@@ -682,15 +920,8 @@ describe('EventMemoryService真实双库存储', () => {
     const store = stores.getAgentStore('pero')
     const searchAdvanced = vi.spyOn(store, 'searchAdvanced')
     const leidenCluster = vi.spyOn(store, 'leidenCluster')
-    const rnn = {
-      update: vi.fn(),
-      generateBias: vi.fn(() => new Float32Array([0, 1, 0, 0])),
-    }
-    service.setAdvancedRetrieval(new ContextRnnRuntime(() => rnn as never), async () => ({
-      channels: {
-        desktop: { contextPairs: 20, enableAutoRag: true, retrievalLimit: 8 },
-        group: { contextPairs: 20, enableAutoRag: true, retrievalLimit: 3 },
-      },
+    service.setRuntimeConfigProvider(async () => ({
+      ...structuredClone(DEFAULT_MEMORY_RUNTIME_CONFIG),
       advanced: {
         enableSaPpr: true,
         expandDepth: 3,
@@ -698,9 +929,7 @@ describe('EventMemoryService真实双库存储', () => {
         minScore: -1,
         enableFista: true,
         enableDpp: true,
-        enableContextRnn: true,
         enableLeiden: true,
-        enableFeedback: true,
       },
     }))
 
@@ -710,7 +939,6 @@ describe('EventMemoryService真实双库存储', () => {
       '高级记忆检索',
       2,
       'desktop',
-      'pair-advanced',
       (event) => {
         progress.push(event)
       },
@@ -735,12 +963,7 @@ describe('EventMemoryService真实双库存储', () => {
       }),
     )
     expect(leidenCluster).toHaveBeenCalledWith({ withCentroids: true })
-    expect(service.takeAutomaticRagTrace('pair-advanced')).toMatchObject({
-      agentId: 'pero',
-      channel: 'desktop',
-      query: '高级记忆检索',
-    })
-    expect(service.takeAutomaticRagTrace('pair-advanced')).toBeUndefined()
+    expect(searchAdvanced.mock.calls[0]?.[0]).toEqual([0, 1, 0, 0])
 
     stores.closeAll()
     closeDrizzleConnection(db)
@@ -770,6 +993,20 @@ describe('EventMemoryService真实双库存储', () => {
 
     stores.closeAll()
     closeDrizzleConnection(db)
+  })
+
+  it('切换维度后的离线重建保留正文，不复用旧维度向量', async () => {
+    const { stores, repo, service, embeddings } = createFixture()
+    const note = await service.create(draft, 'offline-dimension-switch')
+    const row = await repo.findById(note.id)
+    embeddings.isAvailable = false
+    embeddings.getConfig().dimension = 8
+    stores.setDimension(8)
+    await service.rebuildAgentStore('pero', true)
+    const rebuilt = stores.getAgentStore('pero')
+    expect(rebuilt.dim()).toBe(8)
+    expect(rebuilt.get(row!.tdbId)?.vector).toHaveLength(8)
+    expect(rebuilt.get(row!.tdbId)?.payload).toMatchObject({ narrative: draft.narrative })
   })
 
   it('重建时 Embedding 失败不能清空原有索引，取消后不能发布迟到结果', async () => {
@@ -833,7 +1070,7 @@ describe('EventMemoryService真实双库存储', () => {
     closeDrizzleConnection(db)
   })
 
-  it('Thread软删除应失效Coverage并使来源Router返回原文不可用', async () => {
+  it('Thread软删除应失效Coverage并标明来源已撤回', async () => {
     const { db, stores, repo, service } = createFixture()
     const threads = new ThreadRepository(db)
     await threads.createThread({
@@ -880,7 +1117,11 @@ describe('EventMemoryService真实双库存储', () => {
     const source = (await sourceResponse.json()) as {
       data: { available: boolean; messages: unknown[] }
     }
-    expect(source.data).toEqual({ available: false, messages: [] })
+    expect(source.data).toMatchObject({ available: true, withdrawn: true, revised: false })
+    expect(source.data.messages).toEqual([
+      expect.objectContaining({ id: user.id, content: '将被软删除的来源消息。' }),
+      expect.objectContaining({ id: assistant.id, content: '这条回复对应同一个来源Pair。' }),
+    ])
     expect(await service.detail(note.id)).toBeDefined()
 
     stores.closeAll()

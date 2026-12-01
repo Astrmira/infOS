@@ -1,0 +1,68 @@
+{
+  "id": "desktop-safety",
+  "name": "桌面操作护栏",
+  "version": "1.0.0",
+  "author": "infOS Team",
+  "description": "桌面操作的任务预批与分区设置（桌面版）。判断与审批在客户端完成。",
+  "type": "tool",
+  "entry": "index.ts",
+  "category": "core",
+  "platforms": ["windows"],
+  "userCopy": {
+    "desktop_plan": {
+      "label": "申请任务预批",
+      "description": "列出任务要操作的程序，请你一次批准。"
+    },
+    "desktop_safety": {
+      "label": "查看或调整桌面操作权限",
+      "description": "查看分区与信任名单；收紧立即生效，放宽需要你确认；可关闭桌面操作。"
+    }
+  },
+  "tools": [
+    {
+      "name": "desktop_plan",
+      "description": "用户已开启本机桌面操作护栏时，可在多步任务开始前列出程序进程名（如 notepad.exe、chrome.exe）和用途。批准覆盖本任务的普通区程序，有效期 1 小时。高危区和禁区不参与预批。返回 enabled=false 表示护栏已关闭，跳过本机预批流程。",
+      "display": { "icon": "desktop", "color": "blue", "style": "desktop" },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "programs": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "要操作的程序进程名，1-20个"
+          },
+          "purpose": { "type": "string", "description": "用途，向用户说明这次任务要做什么" }
+        },
+        "required": ["programs", "purpose"]
+      }
+    },
+    {
+      "name": "desktop_safety",
+      "description": "get 读取本机护栏开关（settings.enabled）、程序分区、普通区模式和信任名单。护栏默认关闭，由用户在设置页开启。开启后可用 change 调整规则：forbid/confirm 追加禁区/高危区、untrust 撤销信任、normalMode 调严立即生效；trust 信任、unforbid/unconfirm 移出追加条目、normalMode 调松需用户确认。内置条目不能移出，高危区程序不能信任。disable 用于关闭独立的桌面操作总开关。",
+      "display": { "icon": "desktop", "color": "blue", "style": "desktop" },
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": { "type": "string", "enum": ["get", "change", "disable"] },
+          "change": {
+            "type": "object",
+            "properties": {
+              "normalMode": {
+                "type": "string",
+                "enum": ["notify", "once", "always"],
+                "description": "普通区：notify只提醒、once每个程序问一次、always每次都问"
+              },
+              "trust": { "type": "array", "items": { "type": "string" } },
+              "untrust": { "type": "array", "items": { "type": "string" } },
+              "forbid": { "type": "array", "items": { "type": "string" } },
+              "unforbid": { "type": "array", "items": { "type": "string" } },
+              "confirm": { "type": "array", "items": { "type": "string" } },
+              "unconfirm": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
+        "required": ["action"]
+      }
+    }
+  ]
+}

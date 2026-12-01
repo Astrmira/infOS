@@ -50,6 +50,8 @@ export interface PromptBlock {
 }
 
 export interface PromptFramework {
+  /** 结构化的本轮带图意图，不从正文、标题或历史识别标记。 */
+  perceptionImage?: boolean
   id: string
   name: string
   builtin?: boolean
@@ -101,6 +103,7 @@ export interface PromptVariableCommit {
   id: string
   scope: string
   epoch?: number
+  scopeEpoch?: number
   effects: PromptVariableEffects
 }
 
@@ -116,6 +119,16 @@ export interface PromptBundle {
   documents: PromptDocument[]
   frameworks: PromptFramework[]
   assignments: PromptAssignment[]
+}
+
+/** 可独立分享的框架预设；只携带依赖正文，不携带本机角色与频道指派。 */
+export interface PromptPreset {
+  format: 'infos-prompt-preset'
+  version: 1
+  name: string
+  exportedAt: string
+  framework: PromptFramework
+  documents: PromptDocument[]
 }
 
 export interface PromptRelease {
@@ -141,6 +154,7 @@ export interface PromptPreviewSegment {
 }
 
 export interface PromptPreview {
+  requestPlan?: import('../contentMode').CompiledPromptPlan
   frameworkId: string
   revision: string
   segments: PromptPreviewSegment[]

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { and, asc, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, notInArray, isNull, ne, or, sql, type SQL } from 'drizzle-orm'
 import type {
   ConversationCoverage,
   EventNote,
@@ -19,6 +19,9 @@ import {
   eventNoteCoverages,
   eventNotes,
   threadMessages,
+  threads,
+  agentExperiences,
+  groupChatMessages,
 } from '../database/schema'
 
 const parse = <T>(value: string): T => JSON.parse(value) as T
@@ -48,6 +51,18 @@ export interface StoredEventNote extends EventNote {
   replacedBy?: string
 }
 
+export interface ManualEventRevision {
+  actor: 'user'
+  vector: number[]
+}
+
+export class MemorySourceStaleError extends Error {
+  constructor() {
+    super('MEMORY_SOURCE_STALE')
+    this.name = 'MemorySourceStaleError'
+  }
+}
+
 export class EventNoteRepository {
   private privacy?: PrivacyPolicy
   setPrivacyPolicy(policy: PrivacyPolicy): void {
@@ -57,6 +72,41 @@ export class EventNoteRepository {
     return this.privacy?.memoryForgotten(note) ?? false
   }
   constructor(private db: DrizzleDb) {}
+
+  private assertSource(origin: EventNote['origin'], tx: Pick<DrizzleDb, 'select'>): void {
+    if (origin.generation === undefined && origin.mode !== 'background') return
+    const thread = tx.select().from(threads).where(eq(threads.id, origin.threadId)).get()
+    if (!thread || thread.status !== 'active' ||
+        (origin.generation !== undefined && thread.generation !== origin.generation) ||
+        (origin.mode === 'background' && thread.threadKind !== 'main')) throw new MemorySourceStaleError()
+    for (const [id, revision] of Object.entries(origin.messageRevisions ?? {})) {
+      const source = tx.select().from(threadMessages).where(and(eq(threadMessages.id, Number(id)), eq(threadMessages.threadId, thread.id))).get()
+      if (!source || source.status !== 'active' || source.revision !== revision) throw new MemorySourceStaleError()
+    }
+    for (const id of origin.experienceIds ?? []) {
+      const source = tx.select({ id: agentExperiences.id }).from(agentExperiences)
+        .innerJoin(groupChatMessages, eq(groupChatMessages.id, agentExperiences.sourceMessageId))
+        .where(and(eq(agentExperiences.id, Number(id)), eq(agentExperiences.threadId, thread.id),
+          eq(agentExperiences.generation, thread.generation), eq(agentExperiences.withdrawn, false), eq(groupChatMessages.status, 'active'))).get()
+      if (!source) throw new MemorySourceStaleError()
+    }
+  }
+
+  /** 在异步向量化结束、同步写入 TDB 之前重新核验来源。 */
+  assertWritableSource(origin: EventNote['origin']): void {
+    this.assertSource(origin, this.db)
+  }
+
+  retireStaleWrite(operationId: string, noteId: string, targetId?: string): void {
+    this.db.transaction((tx) => {
+      if (targetId) tx.update(eventNotes).set({ replacedBy: null }).where(and(
+        eq(eventNotes.id, targetId), eq(eventNotes.replacedBy, noteId),
+      )).run()
+      tx.delete(eventNotes).where(eq(eventNotes.id, noteId)).run()
+      tx.update(eventMemoryOperations).set({ status: 'discarded', lastError: 'MEMORY_SOURCE_STALE' })
+        .where(eq(eventMemoryOperations.operationId, operationId)).run()
+    })
+  }
 
   async maxTdbId(): Promise<number> {
     const [row] = await this.db
@@ -68,6 +118,7 @@ export class EventNoteRepository {
   async prepareCreate(operationId: string, note: EventNote, tdbId: number): Promise<boolean> {
     this.privacy?.assertMemory(note)
     return this.db.transaction((tx) => {
+      this.assertSource(note.origin, tx)
       const operation = tx
         .insert(eventMemoryOperations)
         .values({
@@ -110,16 +161,19 @@ export class EventNoteRepository {
     replacement: EventNote,
     newTdbId: number,
     relations: EventNoteRelationView[],
+    manualEdit?: ManualEventRevision,
+    source?: EventNote['origin'],
   ): Promise<boolean> {
     this.privacy?.assertPayload('memory', { target, replacement, relations })
     return this.db.transaction((tx) => {
+      if (source) this.assertSource(source, tx)
       const operation = tx
         .insert(eventMemoryOperations)
         .values({
           operationId,
           agentId: target.agentId,
           operation: 'revise',
-          payloadJson: JSON.stringify({ target, replacement, newTdbId, relations }),
+          payloadJson: JSON.stringify({ target, replacement, newTdbId, relations, manualEdit, source }),
           status: 'pending',
           createdAt: new Date().toISOString(),
         })
@@ -145,10 +199,18 @@ export class EventNoteRepository {
           status: replacement.status,
         })
         .run()
-      tx.update(eventNotes)
+      const changed = tx
+        .update(eventNotes)
         .set({ replacedBy: replacement.id })
-        .where(eq(eventNotes.id, target.id))
+        .where(
+          and(
+            eq(eventNotes.id, target.id),
+            isNull(eventNotes.replacedBy),
+            eq(eventNotes.status, target.status),
+          ),
+        )
         .run()
+      if (changed.changes !== 1) throw new Error('ARCHIVE_EDIT_CONFLICT')
       return true
     })
   }
@@ -231,7 +293,16 @@ export class EventNoteRepository {
 
   async restore(id: string): Promise<void> {
     if (this.privacy?.deleted('memory', id)) throw new Error('记忆已永久删除')
-    await this.db.update(eventNotes).set({ status: 'active' }).where(eq(eventNotes.id, id))
+    await this.db
+      .update(eventNotes)
+      .set({ status: 'active' })
+      .where(
+        and(
+          eq(eventNotes.id, id),
+          eq(eventNotes.status, 'archived'),
+          isNull(eventNotes.replacedBy),
+        ),
+      )
   }
 
   async recordDailyNoteFile(id: string, name: string): Promise<void> {
@@ -290,6 +361,7 @@ export class EventNoteRepository {
     pairIds: string[]
     ownerId: string
     staleBefore?: string
+    allowCovered?: boolean
   }): Promise<boolean> {
     const pairIds = [...new Set(input.pairIds)]
     if (!pairIds.length) return false
@@ -316,7 +388,7 @@ export class EventNoteRepository {
           )
           .all()
         const covered = new Set(coverages.flatMap((row) => parse<string[]>(row.pairIdsJson)))
-        if (pairIds.some((pairId) => covered.has(pairId))) return false
+          if (!input.allowCovered && pairIds.some((pairId) => covered.has(pairId))) return false
 
         const existing = tx
           .select({
@@ -633,6 +705,35 @@ export class EventNoteRepository {
       .where(eq(eventMemoryDailyNoteTasks.id, id))
   }
 
+  /** 取消已删除角色的后台队列，保留记忆正文与日记文件清单供历史查询及隐私清理。 */
+  async retireAgentBackgroundWork(agentId: string): Promise<void> {
+    this.retireBackgroundWork(
+      eq(eventMemoryReflectionTasks.agentId, agentId),
+      eq(eventMemoryDailyNoteTasks.agentId, agentId),
+    )
+  }
+
+  async retireOrphanBackgroundWork(agentIds: string[]): Promise<void> {
+    this.retireBackgroundWork(
+      agentIds.length ? notInArray(eventMemoryReflectionTasks.agentId, agentIds) : undefined,
+      agentIds.length ? notInArray(eventMemoryDailyNoteTasks.agentId, agentIds) : undefined,
+    )
+  }
+
+  private retireBackgroundWork(reflections: SQL | undefined, diaries: SQL | undefined): void {
+    this.db.transaction((tx) => {
+      tx.delete(eventMemoryReflectionTasks).where(reflections).run()
+      tx.update(eventMemoryDailyNoteTasks)
+        .set({
+          status: 'exhausted',
+          nextAttemptAt: null,
+          updatedAt: new Date().toISOString(),
+        })
+        .where(and(diaries, ne(eventMemoryDailyNoteTasks.status, 'completed')))
+        .run()
+    })
+  }
+
   async enqueueReflectionTask(input: {
     id: string
     agentId: string
@@ -653,6 +754,7 @@ export class EventNoteRepository {
   async pendingReflectionTasks(
     limit = 100,
     now = new Date(),
+    disabledAgentIds: readonly string[] = [],
   ): Promise<
     Array<{
       id: string
@@ -689,12 +791,17 @@ export class EventNoteRepository {
       })
       .from(eventMemoryReflectionTasks)
       .where(
-        or(
-          eq(eventMemoryReflectionTasks.status, 'pending'),
-          and(
-            eq(eventMemoryReflectionTasks.status, 'failed'),
-            sql`${eventMemoryReflectionTasks.attempts} < 5`,
-            sql`julianday(${eventMemoryReflectionTasks.updatedAt}) <= julianday(${now.toISOString()}) - ${retrySeconds} / 86400.0`,
+        and(
+          disabledAgentIds.length
+            ? notInArray(eventMemoryReflectionTasks.agentId, [...disabledAgentIds])
+            : undefined,
+          or(
+            eq(eventMemoryReflectionTasks.status, 'pending'),
+            and(
+              eq(eventMemoryReflectionTasks.status, 'failed'),
+              sql`${eventMemoryReflectionTasks.attempts} < 5`,
+              sql`julianday(${eventMemoryReflectionTasks.updatedAt}) <= julianday(${now.toISOString()}) - ${retrySeconds} / 86400.0`,
+            ),
           ),
         ),
       )
@@ -749,11 +856,18 @@ export class EventNoteRepository {
       .where(eq(eventMemoryReflectionTasks.id, id))
   }
 
-  async enqueueMissingReflectionTasks(): Promise<number> {
+  async enqueueMissingReflectionTasks(
+    isAgentAvailable: (agentId: string) => boolean = () => true,
+  ): Promise<number> {
     const notes = await this.listAllCurrent()
     let count = 0
     for (const note of notes) {
-      if (note.status !== 'active' || this.isMemoryForgotten(note)) continue
+      if (
+        !isAgentAvailable(note.agentId) ||
+        note.status !== 'active' ||
+        this.isMemoryForgotten(note)
+      )
+        continue
       const id = `reflection:${note.agentId}:${note.id}`
       const result = await this.db
         .insert(eventMemoryReflectionTasks)
@@ -851,6 +965,22 @@ export class EventNoteRepository {
 
   async resetTimer(key: string): Promise<void> {
     await this.checkpointTimer(key, 0)
+  }
+
+  async hasPendingWrite(noteId: string): Promise<boolean> {
+    const rows = await this.db
+      .select({ id: eventMemoryOperations.operationId })
+      .from(eventMemoryOperations)
+      .where(
+        and(
+          inArray(eventMemoryOperations.status, ['pending', 'failed']),
+          inArray(eventMemoryOperations.operation, ['create', 'revise']),
+          sql`(json_extract(${eventMemoryOperations.payloadJson}, '$.note.id') = ${noteId}
+          or json_extract(${eventMemoryOperations.payloadJson}, '$.replacement.id') = ${noteId})`,
+        ),
+      )
+      .limit(1)
+    return rows.length > 0
   }
 
   async findOperation(
