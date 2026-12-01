@@ -19,7 +19,7 @@
   },
   "devDependencies": {
     "@types/pngjs": "^6.0.5",
-    "rimraf": "^6.1.2",
+    "rimraf": "^6.1.4",
     "typescript": "^5.9.3"
   }
 }
