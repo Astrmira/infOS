@@ -116,6 +116,10 @@ PR 信息检查会在创建、修改说明、更新提交、重新打开或转�
 
 The contribution check runs when a PR is opened, edited, synchronized, reopened or marked ready. It checks the six answers and requires embedded screenshots based on the changed files, including renamed frontend files. Draft PRs receive the same feedback. Architecture quality and screenshot relevance remain review responsibilities.
 
+Dependabot 从本仓库 `dependabot/` 分支发起的依赖更新自动跳过六栏说明检查，仍须接受依赖审计和常规 CI。
+
+Dependency updates opened by Dependabot from this repository’s `dependabot/` branches skip the six-field description check. Dependency auditing and regular CI still apply.
+
 维护者上线该 workflow 后，应将 **`Contribution details`** 设为目标分支的必需状态检查；仅提交模板与 workflow 不会自动开启 GitHub 的分支保护。本检查仅以只读权限读取 PR 元数据、文件列表及默认分支的检查代码，不检出或执行 PR 代码，也不自动评论或关闭提交。
 
 After deploying the workflow, maintainers should make **`Contribution details`** a required status check for the target branch. Templates and workflow files do not enable branch protection themselves. The check uses read-only permissions, PR metadata, file lists and checker code from the default branch. It does not check out or execute PR code, post comments or close submissions.
