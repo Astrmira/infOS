@@ -2,7 +2,7 @@
   "name": "infos-ts",
   "productName": "萌动链接：PeroperoChat！",
   "private": true,
-  "version": "0.9.15",
+  "version": "0.9.16",
   "description": "infOS-TS — 萌动链接：PeroperoChat！的 TypeScript 全栈引擎",
   "main": "dist-electron/main/index.js",
   "author": "YoKONCy",
@@ -101,6 +101,8 @@
   },
   "pnpm": {
     "overrides": {
+      "cross-spawn@>=6.0.0 <6.0.10": "6.0.10",
+      "cross-spawn@>=7.0.0 <7.1.2": "7.1.2",
       "node-abi@>=3.0.0 <3.101.0": "3.101.0",
       "node-abi@>=4.0.0 <4.40.0": "4.40.0",
       "zod@<4.6.6": "^4.6.7",
