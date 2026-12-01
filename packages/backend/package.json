@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "@firecrawl/anydoc": "0.2.5",
-    "@hono/node-server": "^1.14.0",
+    "@hono/node-server": "^2.1.11",
     "@hono/zod-validator": "^0.9.1",
     "@infos/arca": "workspace:*",
     "@infos/avatar-assets": "workspace:*",
