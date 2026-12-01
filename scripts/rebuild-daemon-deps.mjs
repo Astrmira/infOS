@@ -23,7 +23,7 @@ const result = spawnSync(
     '--module-dir',
     'dist-daemon',
     '--only',
-    'better-sqlite3,node-pty',
+    'node-pty',
     '--force',
   ],
   {

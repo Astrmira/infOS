@@ -14,9 +14,6 @@ const {
 const policy = require('../../../scripts/runtime-security-policy.json')
 const builderRequire = createRequire(require.resolve('electron-builder'))
 const builderDependencies = createRequire(builderRequire.resolve('app-builder-lib'))
-const backendRequire = createRequire(require.resolve('../../backend/package.json'))
-const sqliteDependencies = createRequire(backendRequire.resolve('better-sqlite3'))
-const prebuildDependencies = createRequire(sqliteDependencies.resolve('prebuild-install'))
 
 describe('运行时安全发布边界', () => {
   let expectedElectronAbi = '149'
@@ -34,7 +31,6 @@ describe('运行时安全发布边界', () => {
       'Electron Builder 内部重编译',
       createRequire(builderDependencies.resolve('@electron/rebuild')),
     ],
-    ['预编译安装器', prebuildDependencies],
   ])(
     '%s 的 ABI 表与目标稳定 Electron 一致',
     async (_name, consumer) => {

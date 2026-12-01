@@ -59,12 +59,14 @@ async function validatePortableRuntime(resourcesDir) {
   const native = await findFile(ptyDir, (file) => path.extname(file).toLowerCase() === '.node')
   if (!native) throw new Error(`发行产物 node-pty 缺少原生 .node: ${ptyDir}`)
 
-  const sqliteDir = path.join(resourcesDir, 'node_modules', 'better-sqlite3')
-  const sqliteNative = await findFile(
-    sqliteDir,
-    (file) => path.basename(file).toLowerCase() === 'better_sqlite3.node',
-  )
-  if (!sqliteNative) throw new Error(`发行产物 better-sqlite3 缺少原生模块: ${sqliteDir}`)
+  // 从实际发行目录加载 SQLite，让上游入口按平台、架构和 libc 选择 Node-API 模块。
+  const Database = require(path.join(resourcesDir, 'node_modules', 'better-sqlite3'))
+  const database = new Database(':memory:')
+  try {
+    database.prepare('SELECT 1').get()
+  } finally {
+    database.close()
+  }
 
   if (process.platform === 'win32') {
     for (const name of ['conpty.dll', 'OpenConsole.exe']) {

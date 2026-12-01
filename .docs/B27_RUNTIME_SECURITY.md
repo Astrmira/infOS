@@ -65,7 +65,7 @@
 
 ## 5. 原生依赖、Koffi 与构建目标边界
 
-- **原生 npm 依赖构建**：TriviumDB、`node-pty`、`better-sqlite3` 等均通过 npm 接入（仓库不维护其 Rust 源码或 Cargo 工程）。`scripts/rebuild-daemon-deps.mjs` 按 Electron 声明重编 ABI，`scripts/collect-daemon-deps.mjs` 收集运行产物；升级时同步核对 ABI、存储格式、资源路径与目标架构。
+- **原生 npm 依赖**：`scripts/collect-daemon-deps.mjs` 收集 TriviumDB、`node-pty` 和 SQLite 的上游运行产物。`scripts/rebuild-daemon-deps.mjs` 为目标 Electron 重编 `node-pty`。从 `better-sqlite3` 13 起，SQLite 使用包内与平台、架构和 libc 匹配的 Node-API 二进制。仓库在 pnpm 配置中跳过该包的安装构建，避免 pnpm 9 因包内的 `binding.gyp` 触发编译。桌面发行验收从打包目录打开内存数据库并执行 SQL，再用发行版 Electron 启动 Daemon。
 - **Windows x64 Koffi 收集与产物 FFI 自检**：Koffi 3 用于全局按住说话、原生窗口图标与透明背景；原生二进制位于 `@koromix/koffi-win32-x64`。公共 `afterPack` 阶段调用 `scripts/electron-native-runtime.cjs` 从 Koffi 作用域解析同版本平台包，将二进制与许可证复制至 `resources/koffi/win32_x64/` 并记录版本、架构与 SHA-256（缺失即中止打包）。同一流水线随后复制最终 Electron 二进制并在独立 Node 模式子进程中从 `app.asar` 入口加载 Koffi、核对目录版本并调用 `user32.GetAsyncKeyState` 验证 Windows FFI（覆盖标准版、Steam 与便携版；实际交互体验另需实机验证）。
 - **透明窗口与前端兼容目标**：Windows 透明窗口通过 Koffi 调用 DWM 仅关闭系统 backdrop（原接口不可用时保持透明配置），不使用易破坏透明合成的 Electron `backgroundMaterial`；维护需检查桌宠、开屏与通知窗的首次显窗与恢复显示。前端语法兼容目标集中定义于 `scripts/vite-browser-compat.ts`，需同时覆盖 `optimizeDeps` 预打包与正式产出（涵盖 Web、Electron、子应用与 Wiki 入口）。
 
