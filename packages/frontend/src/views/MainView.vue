@@ -160,7 +160,6 @@ const {
   state: desktopState,
   activeTab: desktopActiveTab,
   isHome: desktopIsHome,
-  nativeMount: desktopNativeMount,
   opening: desktopOpening,
   openingApplication: desktopOpeningApplication,
   addressFocus: desktopAddressFocus,
@@ -1001,7 +1000,7 @@ onMounted(() => {
           @navigate="desktopShell.navigate"
           @action="desktopShell.browserAction"
         />
-        <div ref="desktopNativeMount" class="desktop-native-mount">
+        <div :ref="desktopShell.nativeMount" class="desktop-native-mount">
           <SurfaceTransition
             independent
             fill

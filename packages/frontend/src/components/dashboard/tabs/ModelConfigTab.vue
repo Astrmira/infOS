@@ -52,6 +52,7 @@ import {
 
 const ctx = useDashboardContext()
 const agentStore = useAgentStore()
+const enabledAgents = computed(() => agentStore.enabledAgents)
 const fallbackModel = ref<LlmModel | null>(null)
 
 const {
@@ -301,7 +302,7 @@ function avatarUrlOf(avatarUrl?: string): string {
 
 async function openAgentAssignment(): Promise<void> {
   if (agentStore.agents.length === 0) await agentStore.fetchAgents()
-  await fetchAgentAssignments(agentStore.enabledAgents.map((agent) => agent.id))
+  await fetchAgentAssignments(enabledAgents.value.map((agent) => agent.id))
   isAgentAssignOpen.value = true
 }
 
@@ -1429,9 +1430,9 @@ function connectionName(model: LlmModel) {
           </div>
         </div>
 
-        <div v-if="agentStore.enabledAgents.length" class="agent-assignment-list">
+        <div v-if="enabledAgents.length" class="agent-assignment-list">
           <article
-            v-for="(agent, index) in agentStore.enabledAgents"
+            v-for="(agent, index) in enabledAgents"
             :key="agent.id"
             class="agent-assignment-card"
             :style="{ '--agent-delay': `${index * 45}ms` }"

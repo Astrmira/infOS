@@ -33,6 +33,11 @@ const accessTitle = computed(() =>
     ? __t('ui.connection', '局域网与设备')
     : __t('ui.connection', '服务访问与设备'),
 )
+const addressPlaceholder = computed(() =>
+  desktopAccess.value
+    ? __t('ui.connection', 'http://电脑局域网IP:端口')
+    : __t('ui.connection', 'https://你的服务域名 或 http://服务器IP:端口'),
+)
 const settingsId = useId()
 const titleId = `${settingsId}-title`
 const switchLabelId = `${settingsId}-enabled`
@@ -176,11 +181,7 @@ const date = (value: number) => new Date(value).toLocaleString()
               inputmode="url"
               autocomplete="off"
               :spellcheck="false"
-              :placeholder="
-                desktopAccess
-                  ? __t('ui.connection', 'http://电脑局域网IP:端口')
-                  : __t('ui.connection', 'https://你的服务域名 或 http://服务器IP:端口')
-              "
+              :placeholder="addressPlaceholder"
               :disabled="busy"
             />
             <datalist :id="addressOptionsId">

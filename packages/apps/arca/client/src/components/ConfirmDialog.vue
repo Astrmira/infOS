@@ -20,7 +20,6 @@ const emit = defineEmits<{
   cancel: []
 }>()
 
-const modal = ref<HTMLElement>()
 const cancelButton = ref<HTMLButtonElement>()
 const confirmButton = ref<HTMLButtonElement>()
 let previousFocus: HTMLElement | null = null
@@ -79,7 +78,6 @@ onBeforeUnmount(() => {
 <template>
   <div v-if="open" class="confirm-scrim">
     <section
-      ref="modal"
       class="confirm-modal"
       role="alertdialog"
       aria-modal="true"

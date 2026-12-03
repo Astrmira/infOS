@@ -54,7 +54,6 @@ const shell = useDetachedPanels()
 
 const detachMenu = ref<InstanceType<typeof NavDetachMenu> | null>(null)
 const dialogRef = ref<HTMLElement | null>(null)
-const searchInputRef = ref<HTMLInputElement | null>(null)
 const searchQuery = ref('')
 
 // 双帧挂载调度：第 1 帧先让弹窗框架、侧边栏选中态与顶部面包屑立即上屏，下一帧再挂载/切换重型设置页 DOM
@@ -265,7 +264,6 @@ function selectSection(id: SettingsSectionId): void {
             <search class="settings-hub-search">
               <PixelIcon name="search" size="xs" class="settings-hub-search__icon" />
               <input
-                ref="searchInputRef"
                 v-model="searchQuery"
                 type="search"
                 class="settings-hub-search__input"
