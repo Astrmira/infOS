@@ -628,8 +628,8 @@ importers:
         specifier: 1.7.2
         version: 1.7.2(@shikijs/themes@4.6.0)
       '@tanstack/vue-virtual':
-        specifier: 3.13.56
-        version: 3.13.56(vue@3.5.46(typescript@5.9.3))
+        specifier: 3.13.57
+        version: 3.13.57(vue@3.5.46(typescript@5.9.3))
       '@xterm/addon-fit':
         specifier: ^0.11.0
         version: 0.11.0
@@ -2655,11 +2655,11 @@ packages:
     peerDependencies:
       vite: ^6.4.4
 
-  '@tanstack/virtual-core@3.19.15':
-    resolution: {integrity: sha512-XL0RLw2Y1Qm5IrtIuz0cmX2nDc2hjtKr0J+7S+xHaDHcy19u8Fg1o17nCBMIKlrCgmMcgnViexlHGDx8SniuBw==}
+  '@tanstack/virtual-core@3.19.16':
+    resolution: {integrity: sha512-bdHBFIYGLvR/yb7slnoR+PdbgxBnLG2emsjxpOrXBbY9scz6hNyCYJqA2oXEF/xOYcy8iyxO413qMgBbwkBjmQ==}
 
-  '@tanstack/vue-virtual@3.13.56':
-    resolution: {integrity: sha512-Lm3G5ZYM/yUVelqpxkpb/mRyNmlz8/ARdJTqnN6y8ef13Gp1tORBnzLcw19r74/4QVElkIXFGjxg9dF4Gzu4YQ==}
+  '@tanstack/vue-virtual@3.13.57':
+    resolution: {integrity: sha512-XLTd6In/rEZpt4UHmlioWd7ZjNNDRzXf/SAAsiEa5bRLfnbGYmI5ZiTMK+dDQoQkBLPFNC/P/kSDydhdOvo/wg==}
     peerDependencies:
       vue: ^3.5.42
 
@@ -9064,11 +9064,11 @@ snapshots:
       tailwindcss: 4.3.5
       vite: 6.4.5(@types/node@22.19.17)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)(yaml@2.9.1)
 
-  '@tanstack/virtual-core@3.19.15': {}
+  '@tanstack/virtual-core@3.19.16': {}
 
-  '@tanstack/vue-virtual@3.13.56(vue@3.5.46(typescript@5.9.3))':
+  '@tanstack/vue-virtual@3.13.57(vue@3.5.46(typescript@5.9.3))':
     dependencies:
-      '@tanstack/virtual-core': 3.19.15
+      '@tanstack/virtual-core': 3.19.16
       vue: 3.5.46(typescript@5.9.3)
 
   '@tokenizer/token@0.3.0': {}
