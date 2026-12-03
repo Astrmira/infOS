@@ -16,7 +16,8 @@ const builderRequire = createRequire(require.resolve('electron-builder'))
 const builderDependencies = createRequire(builderRequire.resolve('app-builder-lib'))
 
 describe('运行时安全发布边界', () => {
-  let expectedElectronAbi = '149'
+  // Linux CI 使用上游 Electron 45.5.0 发布清单的模块 ABI，Windows 直接读取二进制。
+  let expectedElectronAbi = '150'
   // 真实进程探测已有 20 秒上限；仅初始化一次，并为 Windows 首次加载留出预算。
   beforeAll(() => {
     if (process.platform === 'win32') {
