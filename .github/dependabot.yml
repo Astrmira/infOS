@@ -1,12 +1,12 @@
-# Dependabot 依赖安全扫描
+# Dependabot 常规版本更新
 version: 2
 updates:
   # pnpm 依赖
   - package-ecosystem: npm
     directory: /
     schedule:
-      interval: daily
-    open-pull-requests-limit: 10
+      interval: monthly
+    open-pull-requests-limit: 3
     labels:
       - dependencies
     groups:
@@ -20,6 +20,6 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: daily
+      interval: monthly
     labels:
       - ci
