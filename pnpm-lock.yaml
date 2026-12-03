@@ -446,8 +446,8 @@ importers:
         specifier: ^3.4.2
         version: 3.4.2
       docx:
-        specifier: 9.16.1
-        version: 9.16.1
+        specifier: 9.16.2
+        version: 9.16.2
       drizzle-orm:
         specifier: ^0.45.2
         version: 0.45.4(@opentelemetry/api@1.10.0)(@types/better-sqlite3@7.6.13)(better-sqlite3@13.2.0)
@@ -624,8 +624,8 @@ importers:
         specifier: 1.7.2
         version: 1.7.2(@shikijs/themes@4.6.0)
       '@tanstack/vue-virtual':
-        specifier: 3.13.54
-        version: 3.13.54(vue@3.5.46(typescript@5.9.3))
+        specifier: 3.13.56
+        version: 3.13.56(vue@3.5.46(typescript@5.9.3))
       '@xterm/addon-fit':
         specifier: ^0.11.0
         version: 0.11.0
@@ -2509,11 +2509,11 @@ packages:
     peerDependencies:
       vite: ^6.4.4
 
-  '@tanstack/virtual-core@3.19.13':
-    resolution: {integrity: sha512-CyCvMm7m5JuvPW6eMPZkZBZk6diySrlUQNNRpQPiEnh2vakyghx82Hw3wW2THFUsl6xJ6uM4lSUaiA2T0oYW8w==}
+  '@tanstack/virtual-core@3.19.15':
+    resolution: {integrity: sha512-XL0RLw2Y1Qm5IrtIuz0cmX2nDc2hjtKr0J+7S+xHaDHcy19u8Fg1o17nCBMIKlrCgmMcgnViexlHGDx8SniuBw==}
 
-  '@tanstack/vue-virtual@3.13.54':
-    resolution: {integrity: sha512-KIZR3xG56QORaFAUOg0oZzhOlxtaLwRw8W6WEeHUtzJ556tgcI2KuaSHy+GHe/tRi5/XOjn4c9BUYDI2zq2XxA==}
+  '@tanstack/vue-virtual@3.13.56':
+    resolution: {integrity: sha512-Lm3G5ZYM/yUVelqpxkpb/mRyNmlz8/ARdJTqnN6y8ef13Gp1tORBnzLcw19r74/4QVElkIXFGjxg9dF4Gzu4YQ==}
     peerDependencies:
       vue: ^3.5.42
 
@@ -3904,8 +3904,8 @@ packages:
     resolution: {integrity: sha512-yS+Q5i3hBf7GBkd4KG8a7eBNNWNGLTaEwwYWUijIYM7zrlYDM0BFXHjjPWlWZ1Rg7UaddZeIDmi9jF3HmqiQ2w==}
     engines: {node: '>=6.0.0'}
 
-  docx@9.16.1:
-    resolution: {integrity: sha512-AL6ECiw4TIz74jTk5/DpLCDNyhONelWLyLy35rKAbhihhpX28AuirWStdUsNn9DuTtzxCv+sT7Ta4WBlF7JixQ==}
+  docx@9.16.2:
+    resolution: {integrity: sha512-fAfSwHxuZMad4f3c8A58mATZIv9SV4bm2rDBoFHvUaGdeT06SvJpLY0Q+eJAvCNCnIISQr1Hmu740y83WJa77w==}
     engines: {node: '>=16'}
 
   dom-serializer@1.4.1:
@@ -8849,11 +8849,11 @@ snapshots:
       tailwindcss: 4.3.5
       vite: 6.4.5(@types/node@22.19.17)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)(yaml@2.9.1)
 
-  '@tanstack/virtual-core@3.19.13': {}
+  '@tanstack/virtual-core@3.19.15': {}
 
-  '@tanstack/vue-virtual@3.13.54(vue@3.5.46(typescript@5.9.3))':
+  '@tanstack/vue-virtual@3.13.56(vue@3.5.46(typescript@5.9.3))':
     dependencies:
-      '@tanstack/virtual-core': 3.19.13
+      '@tanstack/virtual-core': 3.19.15
       vue: 3.5.46(typescript@5.9.3)
 
   '@tokenizer/token@0.3.0': {}
@@ -10473,7 +10473,7 @@ snapshots:
     dependencies:
       esutils: 2.0.3
 
-  docx@9.16.1:
+  docx@9.16.2:
     dependencies:
       '@types/node': 26.6.11
       fflate: 0.8.3
