@@ -112,7 +112,8 @@
       "undici@>=8.0.0 <8.12.2": "8.12.2",
       "axios@<1.20.0": "^1.20.0",
       "ws@>=8.0.0 <8.21.0": "^8.21.0",
-      "tar@>=6.0.0 <7.5.21": "^7.5.21",
+      "node-gyp@12.4.0>tar": "8.1.0",
+      "app-builder-lib@26.15.3>tar": "8.1.0",
       "proxy-addr@<2.0.8": "^2.0.8",
       "fast-uri@>=3.0.0 <3.1.7": "^3.1.7",
       "brace-expansion@>=1.0.0 <2.0.0": "^1.1.20",
@@ -161,7 +162,8 @@
     },
     "patchedDependencies": {
       "http-cache-semantics@4.2.0": "patches/http-cache-semantics@4.2.0.patch",
-      "file-type@16.5.4": "patches/file-type@16.5.4.patch"
+      "file-type@16.5.4": "patches/file-type@16.5.4.patch",
+      "node-gyp@12.4.0": "patches/node-gyp@12.4.0.patch"
     }
   }
 }

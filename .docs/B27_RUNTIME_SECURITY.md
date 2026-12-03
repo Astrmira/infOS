@@ -39,6 +39,8 @@
 
 ## 3. 依赖审计与精确回补
 
+Electron 打包链的 `app-builder-lib` 和 `node-gyp` 在根清单中定向使用 `tar` 8。Builder 通过文件读写归档。下载头文件时，`node-gyp` 的兼容补丁将经过 SHA-256 计算的流作为 `extract({ input })` 的输入，沿用上游的路径过滤和摘要核对。升级这两个使用方时需同步核对覆盖范围和流式接口。
+
 - **审计与评估分离**：`scripts/dependency-security.cjs` 调用官方审计端点（`security:audit:raw` 输出原始结果 `TEMP/security-audit/raw.json`，`security:audit` 输出评估分类 `evaluation.json` 并执行门禁）。网络失败、不完整报告或缺失证据直接判定失败。
 - **回补清单绑定**：`scripts/security-backports.json` 将每条精确回补绑定公告号、包名、精确版本、补丁文件、SHA-256 与回归测试；`pnpm.patchedDependencies`、`pnpm-lock.yaml`、实际补丁文件与清单必须完全一致，同包新公告、版本漂移、补丁失效或回归失败均会阻断。上游发布兼容修复后应升级依赖并成套清理补丁与清单项；回补仅抑制已验证行为风险而不改写原始报告记录：
 
