@@ -63,7 +63,7 @@
     "node-pty": "^1.1.0"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.13",
+    "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^22.15.0",
     "@types/nunjucks": "^3.2.6",
     "@types/pdfkit": "0.17.7",
