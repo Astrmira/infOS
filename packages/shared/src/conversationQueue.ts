@@ -42,6 +42,8 @@ export interface ConversationQueueSnapshot {
   threadId: string
   /** 最近一次队列终态仍对应当前历史首页时，返回该帧的操作标识。 */
   terminalOperationId?: string
+  /** 终态帧已回收时，可用 Thread 的持久历史版本检查是否错过了新消息。 */
+  historyVersion?: string
   active?: boolean
   paused: boolean
   reason?: string

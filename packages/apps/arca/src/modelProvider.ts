@@ -45,6 +45,14 @@ export function createModelCapabilityProvider(input: {
       },
     },
     health: () => 'available',
+    receiptScope(envelope) {
+      const value = envelope.payload.input as Record<string, unknown> | null
+      return input.sessions.require(
+        value?.surfaceSessionToken,
+        envelope.payload.operation === 'model.list' ? 'read' : 'edit',
+        envelope.sourceNodeId,
+      ).principalId
+    },
     async invoke(envelope, context) {
       context.signal.throwIfAborted()
       const value = envelope.payload.input as Record<string, unknown>

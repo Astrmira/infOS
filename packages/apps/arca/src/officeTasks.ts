@@ -1,8 +1,9 @@
 import { t as __t } from './i18n'
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import {
   compileOfficeEdit,
+  contentHash,
   officeContent,
   officeChildren,
   OFFICE_TEXT_TYPES,
@@ -94,11 +95,11 @@ export class ArcaOfficeTasks {
             task.status = 'failed'
             task.error = 'Host 在生成过程中退出，原文未自动修改，可重新生成'
           }
-          const proposal = this.engine
-            .listChangeSets(task.documentId)
-            .find((item) => item.changeSetId === `office-task:${task.taskId}`)
-          if (proposal) {
-            task.changeSetId = proposal.changeSetId
+          // 旧版摘要取决于 JSON 字段顺序，恢复时按原始任务内容统一计算。
+          task.fingerprint = contentHash({ input: task.input, owner: task.owner })
+          const changeSetId = `office-task:${task.taskId}` as ChangeSetId
+          if (this.engine.findChangeSetDocumentId(changeSetId) === task.documentId) {
+            task.changeSetId = changeSetId
             if (task.status !== 'cancelled') {
               task.status = 'awaiting_review'
               task.error = undefined
@@ -131,7 +132,7 @@ export class ArcaOfficeTasks {
       !['selection', 'section', 'document'].includes(input.scope)
     )
       throw new Error('协作指令或范围无效')
-    const fingerprint = createHash('sha256').update(JSON.stringify({ input, owner })).digest('hex')
+    const fingerprint = contentHash({ input, owner })
     const existing = [...this.records.values()].find(
       (task) => task.key === key && task.owner === owner,
     )

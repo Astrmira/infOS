@@ -83,6 +83,24 @@ describe('消息队列反馈与鉴权恢复', () => {
       wrapper.unmount()
     }
   })
+  it('服务端终态提示已淘汰时，按持久历史版本补回其他设备的消息', async () => {
+    vi.useFakeTimers()
+    live.subscribed = true
+    const idle = { threadId: 'thread', active: false, paused: false, items: [] }
+    api.queue.mockResolvedValue({ data: { ...idle, historyVersion: '1:2:a' } })
+    const wrapper = mount(defineComponent({ setup() { useConversationQueue(); return () => null } }))
+    try {
+      await flushPromises()
+      history.loadThreadMessages.mockClear()
+      api.queue.mockResolvedValue({ data: { ...idle, historyVersion: '1:4:b' } })
+      live.events.onQueueChanged!('thread')
+      await vi.advanceTimersByTimeAsync(100)
+      expect(history.loadThreadMessages).toHaveBeenCalledWith('thread', 'pero', expect.any(AbortSignal))
+      live.events.onQueueChanged!('thread')
+      await vi.advanceTimersByTimeAsync(100)
+      expect(history.loadThreadMessages).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
+  })
   it('空闲订阅退避，变更通知唤醒读取，在途期间收到的下一次变更仍会同步', async () => {
     vi.useFakeTimers()
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)

@@ -8,6 +8,8 @@ import {
   InMemoryDocumentEngine,
   SqliteDocumentEngine,
   asKernelNodeId,
+  createStoreZip,
+  readStoreZip,
   type CollaborationBatch,
   type CollaborationBatchId,
   type DocumentId,
@@ -87,11 +89,28 @@ describe('Document Engine 高级领域能力', () => {
       documentIds: [snapshot.documentId],
       historyMode: 'full',
     })
-    expect(archive.readUInt32LE(0)).toBe(0x04034b50)
-
     const target = new SqliteDocumentEngine(join(targetRoot, 'target.sqlite'))
     const targetBlobs = new ContentAddressedBlobStore(join(targetRoot, 'blobs'))
     const importer = new ArcaPortableProjectPackage(target, targetBlobs)
+    const entries = readStoreZip(archive)
+    const project = entries.get('project.json')!
+    // 两份 JSON 均可解析且等长，内容摘要是唯一预期的差异。
+    const altered = Buffer.from(project.toString('utf8').replace('node-source', 'node-tamper'))
+    expect(altered.length).toBe(project.length)
+    expect(altered.equals(project)).toBe(false)
+    const tampered = createStoreZip([...entries].map(([path, content]) => ({
+      path, content: path === 'project.json' ? altered : content,
+    })))
+    const destination = asKernelNodeId('node-target')
+    expect(() => importer.importAsCopy(tampered, destination)).toThrow(/^ARCA_PACKAGE_INTEGRITY_FAILED: project\.json$/)
+    expect(target.listDocuments()).toEqual([])
+
+    const corrupted = Buffer.from(archive)
+    const projectOffset = archive.indexOf(project)
+    expect(projectOffset).toBeGreaterThanOrEqual(0)
+    altered.copy(corrupted, projectOffset)
+    expect(() => importer.importAsCopy(corrupted, destination)).toThrow(/^ARCA_PACKAGE_CRC_MISMATCH$/)
+    expect(target.listDocuments()).toEqual([])
     const imported = importer.importAsCopy(archive, asKernelNodeId('node-target'))
     expect(imported.documentIds).toEqual([snapshot.documentId])
     const restored = target.inspect(snapshot.documentId)
@@ -102,12 +121,7 @@ describe('Document Engine 高级领域能力', () => {
       expect.objectContaining({ importedAsCopy: true }),
     )
 
-    const corrupted = Buffer.from(archive)
-    const marker = corrupted.indexOf(Buffer.from('project.json'))
-    expect(marker).toBeGreaterThanOrEqual(0)
-    const corruptedOffset = marker + 'project.json'.length + 35
-    corrupted[corruptedOffset] = corrupted[corruptedOffset]! ^ 0xff
-    expect(() => importer.importAsCopy(corrupted, asKernelNodeId('node-target'))).toThrow()
+    expect(() => importer.importAsCopy(archive, destination)).toThrow(/^ARCA_PACKAGE_DOCUMENT_CONFLICT: portable-document$/)
     source.close()
     target.close()
     const reopened = new SqliteDocumentEngine(join(targetRoot, 'target.sqlite'))

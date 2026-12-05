@@ -18,6 +18,7 @@ const api = vi.hoisted(() => ({
   projection: vi.fn(),
   error: vi.fn(),
   edit: vi.fn(),
+  inputs: vi.fn(),
 }))
 
 vi.mock('@infos/frontend/api/modules/threadsApi', () => ({
@@ -29,6 +30,7 @@ vi.mock('@infos/frontend/api/modules/threadsApi', () => ({
   },
 }))
 vi.mock('@infos/frontend/api/modules/chatApi', () => ({ chatApi: { editMessage: api.edit } }))
+vi.mock('@infos/frontend/api/modules/agentInputsApi', () => ({ agentInputsApi: { list: api.inputs } }))
 vi.mock('@infos/frontend/lib/logger', () => ({ logger: { error: api.error } }))
 
 function deferred<T>() {
@@ -114,6 +116,162 @@ afterEach(() => {
 })
 
 describe('最近会话激活与初始化竞态', () => {
+  function historyPage(ids: number[], total: number, question?: string): ConversationProjectionSnapshot {
+    const record = recordFor('pero-thread')
+    const page = projectionResponse(record).data!
+    const messages: ConversationProjectionSnapshot['messages'] = ids.map(id => ({
+      messageId: String(id), threadId: record.id, role: 'user', content: `第 ${id} 条`,
+      timestamp: record.updatedAt, revision: 1, imageTranscription: false, status: 'active',
+      toolCalls: [], contentBlocks: [], attachments: [],
+    }))
+    const surfaces: ConversationProjectionSnapshot['surfaces'] = messages.map(message => ({
+      surfaceId: `conversation-message:${message.messageId}` as SurfaceId, messageId: message.messageId,
+      threadId: record.id, principalId: record.agentId, generation: '1',
+      state: 'committed', sequence: 0, revision: 1, nodes: [],
+    }))
+    if (question) surfaces.push({
+      surfaceId: `conversation-input:${question}` as SurfaceId,
+      threadId: record.id, principalId: record.agentId, generation: '1',
+      state: 'committed', sequence: 0, revision: 1,
+      nodes: [{ nodeId: 'input' as SurfaceNodeId, kind: 'input', lifecycle: 'interactive', revision: 1,
+        props: { inputId: question, inputKind: 'agent_question', principalId: record.agentId,
+          title: '请选择', question: '继续？', required: true, allowFreeText: true, actions: [] } }],
+    })
+    return { ...page, threadGeneration: 1, messages, surfaces, totalMessages: total,
+      beforeCursor: messages[0]?.messageId, hasMoreBefore: (ids[0] ?? 1) > 1 }
+  }
+
+  function settle(store: ReturnType<typeof useThreadStore>, snapshot: ConversationProjectionSnapshot) {
+    store.applySurfaceFrame({ protocolVersion: 1, threadId: snapshot.threadId,
+      threadGeneration: snapshot.threadGeneration, surfaceId: 'live' as SurfaceId, generation: '1',
+      sequence: 2, revision: 2, operationId: 'done', operation: { type: 'surface.settled', snapshot } })
+  }
+
+  it('已补读的历史跨首页刷新和缓存恢复连续，补页里的旧求助不复活', async () => {
+    const store = useThreadStore()
+    const compositor = useCompositorStore()
+    api.projection.mockResolvedValueOnce({ data: historyPage([3, 4, 5], 5, 'current') })
+    await store.loadThreadMessages('pero-thread', 'pero')
+    api.projection.mockResolvedValueOnce({ data: historyPage([1, 2], 5, 'obsolete') })
+    expect(await store.loadOlderMessages()).toBe(2)
+    expect(compositor.get('conversation-input:obsolete')).toBeUndefined()
+    const first = store.messages[0]
+    const latest = historyPage([4, 5, 6], 6)
+    latest.messages[0]!.content = '修订后的第四条'
+    latest.messages[0]!.revision = 2
+    api.projection.mockResolvedValueOnce({ data: latest })
+    await store.refreshCurrentThread()
+    expect(store.messages.map(message => message.content)).toEqual([
+      '第 1 条', '第 2 条', '第 3 条', '修订后的第四条', '第 5 条', '第 6 条',
+    ])
+    expect(store.messages[0]).toBe(first)
+    expect(store.hasMoreHistory).toBe(false)
+    expect(compositor.get('conversation-input:current')).toBeUndefined()
+    await store.loadThreadMessages('nana-thread', 'nana')
+    compositor.disposeScope('conversation:pero-thread')
+    api.projection.mockResolvedValueOnce({ data: latest })
+    const returning = store.loadThreadMessages('pero-thread', 'pero')
+    expect(store.messages.map(message => message.id)).toEqual(['1', '2', '3', '4', '5', '6'])
+    expect(compositor.get('conversation-message:1')?.messageId).toBe('1')
+    await returning
+    expect(store.hasMoreHistory).toBe(false)
+  })
+
+  it('终态先于旧首页返回时保留最新连续区间和下一页游标', async () => {
+    const store = useThreadStore()
+    const initial = historyPage([3, 4, 5], 5)
+    api.projection.mockResolvedValueOnce({ data: initial })
+    await store.loadThreadMessages('pero-thread', 'pero')
+    const late = deferred<{ data: ConversationProjectionSnapshot }>()
+    api.projection.mockReturnValueOnce(late.promise)
+    const reading = store.loadThreadMessages('pero-thread', 'pero')
+    settle(store, historyPage([8, 9], 9))
+    late.resolve({ data: initial })
+    await expect(reading).resolves.toEqual({ status: 'superseded' })
+    expect(store.messages.map(message => message.id)).toEqual(['8', '9'])
+    expect(store.hasMoreHistory).toBe(true)
+    api.projection.mockResolvedValueOnce({ data: historyPage([6, 7], 9) })
+    await store.loadOlderMessages()
+    expect(api.projection).toHaveBeenLastCalledWith('pero-thread', { beforeCursor: '8', pageSize: 60 })
+    expect(store.messages.map(message => message.id)).toEqual(['6', '7', '8', '9'])
+    expect(store.hasAppliedTerminal('done')).toBe(true)
+  })
+
+  it('其他客户端撤回侧会话旧消息后，即使首页仍有交集也从服务端重新补页', async () => {
+    const store = useThreadStore()
+    api.projection.mockResolvedValueOnce({ data: historyPage([3, 4, 5], 5) })
+    await store.loadThreadMessages('pero-thread', 'pero')
+    api.projection.mockResolvedValueOnce({ data: historyPage([1, 2], 5) })
+    await store.loadOlderMessages()
+    api.projection.mockResolvedValueOnce({ data: historyPage([3, 4, 5], 4) })
+    await store.refreshCurrentThread()
+    expect(store.messages.map(message => message.id)).toEqual(['3', '4', '5'])
+    api.projection.mockResolvedValueOnce({ data: { ...historyPage([2], 4), hasMoreBefore: false } })
+    await store.loadOlderMessages()
+    expect(store.messages.map(message => message.id)).toEqual(['2', '3', '4', '5'])
+    expect(store.hasMoreHistory).toBe(false)
+  })
+
+  it('重置会话后可以立即补读新代次；迟到的旧页既不能插入消息也不能解除新请求的锁', async () => {
+    const store = useThreadStore()
+    api.projection.mockResolvedValueOnce({ data: historyPage([3, 4], 4) })
+    await store.loadThreadMessages('pero-thread', 'pero')
+    const oldPage = deferred<{ data: ConversationProjectionSnapshot }>()
+    api.projection.mockReturnValueOnce(oldPage.promise)
+    const oldRead = store.loadOlderMessages()
+    store.applyProjection({ ...historyPage([8, 9], 4), threadGeneration: 2 })
+    const newPage = deferred<{ data: ConversationProjectionSnapshot }>()
+    api.projection.mockReturnValueOnce(newPage.promise)
+    const newRead = store.loadOlderMessages()
+    expect(api.projection).toHaveBeenLastCalledWith('pero-thread', { beforeCursor: '8', pageSize: 60 })
+    oldPage.resolve({ data: historyPage([1, 2], 4) })
+    await expect(oldRead).resolves.toBe(0)
+    expect(store.isLoadingOlderHistory).toBe(true)
+    newPage.resolve({ data: { ...historyPage([6, 7], 4), threadGeneration: 2, hasMoreBefore: false } })
+    await expect(newRead).resolves.toBe(2)
+    expect(store.messages.map(message => message.id)).toEqual(['6', '7', '8', '9'])
+    expect(store.isLoadingOlderHistory).toBe(false)
+  })
+
+  it('按会话求助 ID 对账，同数量的替换或最后一个求助消失都可恢复', async () => {
+    const store = useThreadStore()
+    const current = historyPage([1], 1, 'q1')
+    api.projection.mockResolvedValueOnce({ data: current })
+    await store.loadThreadMessages('pero-thread', 'pero')
+    const compositor = useCompositorStore()
+    const task = { ...historyPage([], 0, 'background').surfaces[0]!, state: 'open' as const }
+    compositor.replaceScope('background-task:t', [task])
+    api.inputs.mockResolvedValueOnce({ data: { requests: [{ id: 'q1' }, { id: 'background', taskId: 't' }] } })
+    await store.reconcilePendingAgentInputs('pero')
+    expect(api.inputs).toHaveBeenCalledWith({ status: 'pending', threadId: 'pero-thread', agentId: 'pero' })
+    expect(api.projection).toHaveBeenCalledTimes(1)
+    api.inputs.mockResolvedValueOnce({ data: { requests: [{ id: 'q2' }] } })
+    api.projection.mockResolvedValueOnce({ data: historyPage([1], 1, 'q2') })
+    await store.reconcilePendingAgentInputs('pero')
+    expect(compositor.get('conversation-input:q1')).toBeUndefined()
+    expect(compositor.get('conversation-input:q2')?.threadId).toBe('pero-thread')
+    expect(store.messages.map(message => message.id)).toEqual(['1'])
+    expect(store.isGenerating).toBe(false)
+    api.inputs.mockResolvedValueOnce({ data: { requests: [] } })
+    api.projection.mockResolvedValueOnce({ data: historyPage([1], 1) })
+    await store.reconcilePendingAgentInputs('pero')
+    expect(compositor.get('conversation-input:q2')).toBeUndefined()
+    expect(compositor.get('conversation-input:background')?.scopeId).toBe('background-task:t')
+  })
+
+  it('角色切出再切回时丢弃旧席位的求助对账', async () => {
+    const store = useThreadStore()
+    await store.loadThreadMessages('pero-thread', 'pero')
+    const late = deferred<{ data: { requests: { id: string }[] } }>()
+    api.inputs.mockReturnValueOnce(late.promise)
+    const reconcile = store.reconcilePendingAgentInputs('pero')
+    await store.loadThreadMessages('nana-thread', 'nana')
+    await store.loadThreadMessages('pero-thread', 'pero')
+    late.resolve({ data: { requests: [{ id: 'obsolete' }] } })
+    await reconcile
+    expect(api.projection).toHaveBeenCalledTimes(3)
+    expect(store.threadId).toBe('pero-thread')
+  })
   it.each(['main', 'side'] as const)('%s 的撤回结果优先于在途首页和旧终态', async (kind) => {
     const store = useThreadStore()
     const record = { ...recordFor('pero-thread'), threadKind: kind }

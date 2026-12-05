@@ -188,7 +188,8 @@ export function createChatRouter(ctx: AppContext) {
     const queue = ctx.conversationQueue.snapshot(thread.id)
     const running = queue.items.find(item => item.state === 'running')
     const terminalOperationId = ctx.conversationProjection.currentQueueTerminal(thread, running?.id)
-    return c.json({ code: 'OK', data: { ...queue, terminalOperationId } })
+    const historyVersion = `${thread.generation}:${thread.messageCount}:${thread.lastMessageAt ?? ''}`
+    return c.json({ code: 'OK', data: { ...queue, terminalOperationId, historyVersion } })
   })
   router.get('/queue/:threadId/live', async (c) => {
     await queueIdentity(c.req.param('threadId'))

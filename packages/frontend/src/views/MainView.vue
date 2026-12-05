@@ -69,7 +69,6 @@ import {
 import { useTaskCenterStore } from '../stores/taskCenterStore'
 import { isElectron } from '../utils/ipcAdapter'
 import type { ApprovalRequest } from '../api/modules/approvalsApi'
-import { agentInputsApi } from '../api/modules/agentInputsApi'
 import { clearAgentInputDraft } from '../components/agent/agentInputDraft'
 import { logger } from '../lib/logger'
 import ResourcePreviewDialog from '../components/resources/ResourcePreviewDialog.vue'
@@ -398,12 +397,19 @@ async function handleRefresh() {
 
 const gateway = useGateway()
 const { onPush, offPush, subscribe, selectPrincipal, sessionId: gatewaySessionId } = gateway
-const connectionOnline = computed(() => isBackendOnline.value && gateway.isConnected.value)
+const connectionState = computed(() =>
+  gateway.isConnected.value && ctx.backendHealth.value === 'unavailable'
+    ? 'degraded'
+    : gateway.state.value,
+)
 const connectionLabel = computed(() => {
-  if (connectionOnline.value) return __t('ui.navigation', '在线')
-  if (gateway.state.value === 'reconnecting') return __t('ui.navigation', '正在重连')
-  if (gateway.state.value === 'connecting') return __t('ui.navigation', '正在连接')
-  return __t('ui.navigation', '离线')
+  switch (connectionState.value) {
+    case 'connected': return __t('ui.navigation', '在线')
+    case 'degraded': return __t('ui.navigation', '服务响应异常')
+    case 'reconnecting': return __t('ui.navigation', '正在重连')
+    case 'connecting': return __t('ui.navigation', '正在连接')
+    case 'disconnected': return __t('ui.navigation', '离线')
+  }
 })
 useRemoteNotifications(gateway)
 const notifyStore = useNotificationStore()
@@ -520,9 +526,10 @@ const handleApprovalResolved = (payload: Record<string, unknown>) => {
   if (request) approvalStore.remove(request.id)
 }
 const handleAgentInputRequested = (payload: Record<string, unknown>) => {
-  const request = payload.request as { threadId?: string; agentId?: string } | undefined
+  const request = payload.request as { threadId?: string; agentId?: string; taskId?: string } | undefined
   if (
     request?.threadId &&
+    !request.taskId &&
     request.threadId === threadStore.threadId &&
     request.agentId === agentStore.activeAgentId
   ) {
@@ -538,15 +545,9 @@ let agentInputPollTimer: ReturnType<typeof setInterval> | null = null
 let agentInputPollBusy = false
 async function refreshPendingAgentInputs(): Promise<void> {
   if (!mainSurfaceVisible.value || agentInputPollBusy) return
-  const threadId = threadStore.threadId
-  const agentId = agentStore.activeAgentId
-  if (!threadId || !agentId) return
   agentInputPollBusy = true
   try {
-    const response = await agentInputsApi.list({ status: 'pending', threadId, agentId })
-    if ((response.data?.total ?? 0) > 0 && threadStore.threadId === threadId) {
-      await threadStore.refreshCurrentThread(agentId)
-    }
+    await threadStore.reconcilePendingAgentInputs(agentStore.activeAgentId)
   } catch {
     // Gateway是主链路，轮询只在断线或漏事件时静默兜底。
   } finally {
@@ -906,7 +907,7 @@ onMounted(() => {
         <div class="main-statusbar-left">
           <span
             class="main-status-dot"
-            :class="connectionOnline ? 'main-status-dot--online' : 'main-status-dot--offline'"
+            :class="`main-status-dot--${connectionState}`"
           />
           <span class="main-status-text">
             {{ connectionLabel }}
@@ -1308,13 +1309,19 @@ onMounted(() => {
   flex-shrink: 0;
 }
 
-.main-status-dot--online {
+.main-status-dot--connected {
   background: var(--ui-success);
   box-shadow: 0 0 6px rgba(5, 150, 105, 0.4);
   animation: status-pulse 2s ease-in-out infinite;
 }
 
-.main-status-dot--offline {
+.main-status-dot--degraded,
+.main-status-dot--connecting,
+.main-status-dot--reconnecting {
+  background: var(--ui-warning);
+}
+
+.main-status-dot--disconnected {
   background: var(--ui-danger);
 }
 

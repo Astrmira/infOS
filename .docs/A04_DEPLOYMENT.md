@@ -119,6 +119,10 @@ Electron 本地模式启动 Daemon 是桌面全包发行的进程编排方式；
 
 存在待恢复计划时，页面可见且处于当前 Tab 才每 3 秒查询服务端列表；短暂断线继续等待，切页暂停并在返回时恢复。重启后根据服务端持久化的 `lastImport` 显示完成或失败：完成时提供重新载入界面的入口并提醒检查角色、模型连接与恢复数据；失败时提示检查服务端日志，Docker 长时间不可达时展示 `docker compose logs --tail=100 backend`。Web 页面不自动触发重启或操纵 Docker 容器。
 
+同一数据目录同时只接受一次恢复操作。普通备份确认、远程同步下载、本地快照导入、同步回滚和取消共用预约。分布式导入先刷盘加密正文，再原子发布清单；服务启动时清理当前暂存区里只有正文的残留，并检查旧位置已发布的清单。安装日志记录本次恢复票据与原始回滚点，重启可继续完成结果登记和清理。
+
+清单损坏、正文缺失、解密认证失败或快照身份错配时，后端把现场移入原暂存目录的 `quarantine/<编号>/`，登记失败原因并继续使用原有业务库。Steam 客户端识别该失败回执后可启动本机，保留云端恢复标记并暂停上传。重新暂存并成功恢复完整存档后再确认云端基线。
+
 恢复后的 TDB 运行期锁补建规则见 [TriviumDB 接入规范](./A05_MEMORY_ENGINE.md#5-triviumdb-接入规范)；缺少被备份排除的锁文件时由注册表按规则补建，保留真实文件缺失与启动异常上报。
 
 ### 3.2 Docker 后端版
@@ -157,6 +161,10 @@ Electron 本地模式启动 Daemon 是桌面全包发行的进程编排方式；
 | 记忆 CRUD        | `/api/memories`                         |
 | Agent 管理       | `/api/agents`                           |
 | Gateway 实时通信 | `WS /ws/gateway`（版本化JSON Envelope） |
+
+主界面的「在线」表示 Gateway 已完成握手。`GET /api/health` 每 15 秒探测一次，单次超时为 5 秒。网关仍连接时，连续两次健康检查失败才显示「服务响应异常」，下一次成功即恢复。手动刷新与正在进行的轮询共用同一次请求。
+
+浏览器从后台恢复时会在原连接上发送心跳。每次探测等待回执 12 秒，首次超时再发一次，连续两次超时才重连。浏览器报告连接关闭时直接进入重连流程，网络恢复后会跳过剩余的退避等待。
 
 ---
 
@@ -548,6 +556,7 @@ GatewayHub 仅作为 WebSocket Carrier Adapter；Node Identity、Trust、Facet�
 - 连接 ID 独立于 Node ID；重连产生新 Session，保留原 Node Identity
 - Offer 与 Authority Lease 到期后立即停止新绑定
 - 运行中调用受 Deadline、Cancellation 与 Idempotency Key 约束
+- Node Host 在当前 Provider 实例内按来源节点、主体、操作和业务授权作用域保留成功回执。同键同参的并发调用共享执行，各自收到对应 Invocation ID 的回执；同作用域内更换输入会返回 `NODE_IDEMPOTENCY_CONFLICT`。Provider 可通过 `receiptScope` 复核当前授权，或返回 `null` 交由持久业务层处理请求。
 - Node 断线使临时 Handle 和 Input Seat Lease 失效
 - 远程执行结果具备合法前缀时才允许确认，超时后不静默提交不可逆副作用
 - Authority 迁移显式提升 Epoch/Generation，使旧 Handle 全部失效

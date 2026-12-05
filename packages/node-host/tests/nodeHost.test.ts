@@ -267,6 +267,65 @@ describe('Node Host 本地完整闭环', () => {
     await host.stop()
   })
 
+  it('同键并发共享一次执行，回执关联本次调用，并隔离请求参数和身份', async () => {
+    const host = new NodeHost({ identityPath: path.join(root(), 'node.json') })
+    host.registerProbeProviders()
+    await host.start()
+    try {
+      const node = host.identity.descriptor.nodeId
+      const transport = host.inMemoryTransport(serverId)
+      const send = (input: unknown) => request(node, 'echo', input, { idempotencyKey: 'one' })
+      const first = send({ x: 1, y: 2 })
+      const duplicate = send({ y: 2, x: 1 })
+      const receipts = await Promise.all([transport.request(first), transport.request(duplicate)])
+      const expected = {
+        echo: { x: 1, y: 2 }, nodeId: node, invocationId: first.invocationId,
+      }
+      expect(receipts.map((item) => item.output)).toEqual([expected, expected])
+      expect(receipts[1]?.invocationId).toBe(duplicate.invocationId)
+      expect(await transport.request(send({ x: 9 }))).toMatchObject({
+        state: 'failed', error: { code: 'NODE_IDEMPOTENCY_CONFLICT' },
+      })
+      const separate = send({ private: 'other' })
+      separate.envelope.principalId = 'nana'
+      expect(await transport.request(separate)).toMatchObject({
+        state: 'completed', output: { echo: { private: 'other' }, invocationId: separate.invocationId },
+      })
+      const otherNode = send({ private: 'node' })
+      otherNode.sourceNodeId = otherNode.envelope.sourceNodeId = 'another-node' as KernelNodeId
+      expect(await host.runtime.invoke(otherNode)).toMatchObject({
+        state: 'completed', output: { echo: { private: 'node' }, invocationId: otherNode.invocationId },
+      })
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('同键等待者超时或取消时独立返回，原调用可以继续完成', async () => {
+    const host = new NodeHost({ identityPath: path.join(root(), 'node.json') })
+    host.registerProbeProviders()
+    await host.start()
+    try {
+      const node = host.identity.descriptor.nodeId
+      const transport = host.inMemoryTransport(serverId)
+      const options = { idempotencyKey: 'shared-delay' }
+      const input = { durationMs: 50 }
+      const original = transport.request(request(node, 'delay', input, options))
+      const timedOut = await transport.request(
+        request(node, 'delay', input, { ...options, deadline: new Date(0).toISOString() }),
+      )
+      expect(timedOut.state).toBe('timed_out')
+      const controller = new AbortController()
+      const observer = transport.request(request(node, 'delay', input, options), controller.signal)
+      await Promise.resolve()
+      controller.abort()
+      expect((await observer).state).toBe('cancelled')
+      expect(await original).toMatchObject({ state: 'completed', output: { delayedMs: 50 } })
+    } finally {
+      await host.stop()
+    }
+  })
+
   it('system.shell 应创建长时会话并按游标读取节点输出', async () => {
     const host = new NodeHost({ identityPath: path.join(root(), 'node.json') })
     host.registerSystemShellProvider()

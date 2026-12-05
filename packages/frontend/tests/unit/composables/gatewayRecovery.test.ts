@@ -52,7 +52,7 @@ class Socket {
   }
 }
 
-describe('手机 Gateway 连接恢复', () => {
+describe('客户端 Gateway 连接恢复', () => {
   let client: ReturnType<typeof createGatewayClient>
 
   beforeEach(() => {
@@ -153,28 +153,56 @@ describe('手机 Gateway 连接恢复', () => {
     expect(client.retryCount.value).toBe(0)
   })
 
-  it('没有心跳回执时废弃假在线连接，回执正常时不误断开', async () => {
+  it('心跳偶发超时后仍能在原连接恢复，连续两次无回执才重连', async () => {
     await client.connect()
     const old = Socket.instances[0]!
     old.ready()
-    await vi.advanceTimersByTimeAsync(25_000)
+    // 首次定时心跳在第 25 秒发出，超过一次回执期限再响应。
+    await vi.advanceTimersByTimeAsync(38_000)
+    expect(old.sent().filter(m => m.type === 'heartbeat')).toHaveLength(2)
     old.receive('heartbeat_ack')
-    await vi.advanceTimersByTimeAsync(24_000)
+    // 下一次定时心跳在第 50 秒发出，第一次超时后仍保留会话。
+    await vi.advanceTimersByTimeAsync(25_000)
     expect(client.isConnected.value).toBe(true)
-    await vi.advanceTimersByTimeAsync(15_000)
+    await vi.advanceTimersByTimeAsync(13_000)
     expect(old.close).toHaveBeenCalledOnce()
     expect(Socket.instances.length).toBeGreaterThan(1)
   })
 
-  it('锁屏期间计时器暂停，返回前台也能立即替换陈旧连接', async () => {
+  it('锁屏后共用一次心跳确认原会话，正在等待的请求仍可收到响应', async () => {
     await client.connect()
     const old = Socket.instances[0]!
     old.ready()
+    const reply = client.request('gateway.subscribe', { streamId: 'approval:pero' })
+    const requestId = old.sent().at(-1)!.id
     vi.setSystemTime(Date.now() + 120_000)
     document.dispatchEvent(new Event('visibilitychange'))
-    await Promise.resolve()
+    window.dispatchEvent(new Event('pageshow'))
+    await client.connect()
+    expect(old.sent().filter(m => m.type === 'heartbeat')).toHaveLength(1)
+    old.receive('heartbeat_ack')
+    await vi.advanceTimersByTimeAsync(13_000)
+    old.receive('response', { latestSequence: 7 }, { id: requestId })
+    expect(await reply).toEqual({ latestSequence: 7 })
+    expect(client.sessionId.value).toBe('session-1')
+    expect(Socket.instances).toHaveLength(1)
+  })
+
+  it('休眠期间积压的超时会重新探测一次，连续无回执仍会更换连接', async () => {
+    await client.connect()
+    const old = Socket.instances[0]!
+    old.ready()
+    window.dispatchEvent(new Event('pageshow'))
+    vi.setSystemTime(Date.now() + 120_000)
+    await vi.advanceTimersByTimeAsync(12_000)
+    expect(old.sent().filter(m => m.type === 'heartbeat')).toHaveLength(2)
+    expect(client.sessionId.value).toBe('session-1')
+    vi.setSystemTime(Date.now() + 120_000)
+    await vi.advanceTimersByTimeAsync(14_000)
     expect(old.close).toHaveBeenCalledOnce()
     expect(Socket.instances).toHaveLength(2)
+    Socket.instances[1]!.ready('session-2')
+    expect(client.sessionId.value).toBe('session-2')
   })
 
   it('重连恢复订阅游标，但不重放断连前的业务请求', async () => {

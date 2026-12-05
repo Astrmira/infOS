@@ -30,6 +30,8 @@ Linux 测试使用四个 worker，Windows 使用两个，避免原生模块、PD
 
 ### 1.2 触发与发行
 
+发行流水线首先用 `scripts/release-tag.mjs` 比对 Git 标签与根 `package.json` 版本，兼容带或不带 `v` 的标签。匹配后才启动质量门禁。GHCR 镜像与 Compose 使用门禁输出的版本。带预发布标识的版本（如 `1.0.0-preview.1`）在 GitHub 标记为预发布，只有正式版本更新镜像与 Release 的 `latest`。
+
 `push` 到 `main`/`dev` 或面向 `main` 的 PR 触发普通 CI；Release 通过 `workflow_call` 复用质量门禁。普通 `main` push 仅执行常规 CI；版本标签（Tag）发行额外构建 Windows 标准版、便携版和 Steam 产物，并以当前仓库 `GITHUB_TOKEN` 发布 GHCR 镜像，等待标准版、最终便携包验收、Steam 构建及镜像发布全部完成（Steam Depot 上传与审核另行执行）。
 
 `.github/workflows/wiki.yml` 在 `main` 更新时独立构建 Wiki 并部署到 GitHub Pages，也支持从 `main` 手动触发。产物目录为 `packages/wiki/.vitepress/dist`，站点使用根路径，目标自定义域名为 `wiki.perofamily.top`。发布需要仓库 Pages 来源保持为 GitHub Actions，并在 `github-pages` 环境的部署分支规则中允许 `main`；域名切换还需在 GitHub Pages 和 DNS 服务商处配置。普通 CI 全包构建会校验 Wiki，Release 质量门禁不触发站点部署。

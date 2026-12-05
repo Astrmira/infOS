@@ -30,7 +30,7 @@ import type { ModelRoleResolver } from '../services/llm/modelRoles'
 import { ApplicationFederationConnector } from '../capabilities/arcaFederationConnector'
 import { ApplicationController, type ApplicationControllerOptions } from './applicationController'
 import { ApplicationCapabilityRuntime } from './applicationCapabilityRuntime'
-import { ApplicationCallRepository } from '../repositories/applicationCall.repo'
+import { ApplicationCallRepository, type ApplicationCall } from '../repositories/applicationCall.repo'
 import { boundedResourceBytes, downloadResource } from '../services/attachment/resourceSource'
 import type { TaskDeliveryService } from '../services/task/taskDeliveryService'
 import { createLogger } from '../lib/logger'
@@ -180,12 +180,7 @@ export class PictoriaIntegration {
       chatEnabled?: boolean
     }>('pictoria.settings')
     this.enabled = settings?.enabled !== false
-    for (const call of this.calls.pending(pictoriaManifest.id))
-      if (call.deliveryStatus === 'sending')
-        this.calls.patch(call.id, {
-          deliveryStatus: 'uncertain',
-          error: '外部发送过程中应用中断，请核验是否送达',
-        })
+    this.calls.recoverInterruptedDeliveries(pictoriaManifest.id)
     this.releaseManifest = this.deps.applicationIntegration.register(pictoriaManifest, () => {
       const discovery = this.federation.status().discovery
       return discovery
@@ -809,51 +804,50 @@ export class PictoriaIntegration {
     if (this.closing || !this.runtime.available()) return
     const settings = await this.settings()
     this.tools.setChatEnabled('pictoria', settings.chatEnabled)
-    // 主应用在收到 accepted 前中断时，用相同持久请求键重新交接，不重新生成。
-    for (const call of this.calls.pending(pictoriaManifest.id)) {
-      if (!call.runId) {
-        const stored = JSON.parse(call.requestJson) as {
-          prepared: Record<string, unknown> | null
-        }
-        if (!stored.prepared) continue
-        try {
-          const accepted = await this.runtime.invoke<{ taskId: string }>(
-            'tool.execute',
-            { ...stored.prepared, __callId: call.id },
-            { principalId: call.agentId, correlationId: call.id, idempotencyKey: call.id },
-          )
-          this.calls.patch(call.id, { runId: accepted.taskId, state: 'queued' })
-        } catch (error) {
-          this.calls.patch(call.id, { error: String(error) })
-          continue
-        }
-      }
-      const current = this.calls.get(call.id)!
-      if (!current.runId) continue
-      const run = await this.runtime.invoke<Run | null>(
-        'task.get',
-        { id: current.runId },
-        { principalId: call.agentId, correlationId: randomUUID() },
-      )
-      if (!run) continue
-      this.calls.patch(call.id, {
-        state: run.state,
-        revision: run.revision,
-        resultJson: JSON.stringify(run),
-        error: run.error ?? null,
-      })
-      if (
-        ['completed', 'partial', 'failed', 'cancelled'].includes(run.state) &&
-        current.deliveryStatus === 'pending'
-      ) {
-        try {
-          await this.resultDelivery.deliver(current, run)
-        } catch (error) {
-          this.calls.patch(call.id, { error: `结果交付待恢复：${String(error)}` })
-        }
+    for (const call of this.calls.nextPendingBatch(pictoriaManifest.id)) {
+      try {
+        await this.syncCall(call)
+      } catch (error) {
+        this.calls.patch(call.id, { error: String(error) })
       }
     }
     const events = await this.runtime.invoke<Array<{ eventId: string }>>('events.list', {})
     for (const event of events) await this.runtime.invoke('events.ack', { eventId: event.eventId })
+  }
+  private async syncCall(call: ApplicationCall): Promise<void> {
+    // 主应用在收到 accepted 前中断时，用相同持久请求键重新交接。
+    if (!call.runId) {
+      const stored = JSON.parse(call.requestJson) as {
+        prepared: Record<string, unknown> | null
+      }
+      if (!stored.prepared) return
+      const accepted = await this.runtime.invoke<{ taskId: string }>(
+        'tool.execute',
+        { ...stored.prepared, __callId: call.id },
+        { principalId: call.agentId, correlationId: call.id, idempotencyKey: call.id },
+      )
+      this.calls.patch(call.id, { runId: accepted.taskId, state: 'queued' })
+    }
+    const current = this.calls.get(call.id)
+    if (!current?.runId || current.deliveryStatus !== 'pending') return
+    const run = await this.runtime.invoke<Run | null>(
+      'task.get',
+      { id: current.runId },
+      { principalId: call.agentId, correlationId: randomUUID() },
+    )
+    if (!run) return
+    this.calls.patch(call.id, {
+      state: run.state,
+      revision: run.revision,
+      resultJson: JSON.stringify(run),
+      error: run.error ?? null,
+    })
+    if (['completed', 'partial', 'failed', 'cancelled'].includes(run.state)) {
+      try {
+        await this.resultDelivery.deliver(current, run)
+      } catch (error) {
+        this.calls.patch(call.id, { error: `结果交付待恢复：${String(error)}` })
+      }
+    }
   }
 }

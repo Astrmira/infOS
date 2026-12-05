@@ -39,6 +39,7 @@ export function useConversationQueue() {
   let queuedRunObserved = false
   let lastRunId = ''
   let recoveredTerminal: string | undefined
+  let recoveredHistoryVersion: string | undefined
   let needsHistorySync = false
   let lastFrameAt = 0
   let lastWarningAt = 0
@@ -172,6 +173,7 @@ export function useConversationQueue() {
       const historyConfirmed = next.terminalOperationId !== undefined &&
         threads.hasAppliedTerminal(next.terminalOperationId) &&
         !threads.isLoadingHistory && !threads.historyError && !next.paused
+      if (historyConfirmed) recoveredHistoryVersion = next.historyVersion
       if (running) {
         queuedRunObserved = true
         if (historyConfirmed) return
@@ -223,6 +225,7 @@ export function useConversationQueue() {
           const result = await threads.loadThreadMessages(threadId, agentId, controller.signal)
           if (controller.signal.aborted || epoch !== revision || disposed || result.status !== 'loaded') return
           recoveredTerminal = next.terminalOperationId
+          recoveredHistoryVersion = next.historyVersion
         }
         queuedRunObserved = false
         lastRunId = ''
@@ -231,13 +234,16 @@ export function useConversationQueue() {
           detail: { threadId, agentId: threads.agentId },
         }))
       } else if (!queuedRunObserved && !threads.isGenerating && !next.active &&
-          gateway.isWatchingThread(threadId) && next.terminalOperationId &&
-          !threads.isLoadingHistory && !threads.hasAppliedTerminal(next.terminalOperationId) &&
-          recoveredTerminal !== next.terminalOperationId) {
-        // 其他设备可能在本机两次读取之间完成整轮执行，终态标识能发现错过的回复。
+          gateway.isWatchingThread(threadId) && !threads.isLoadingHistory &&
+          (next.terminalOperationId
+            ? !threads.hasAppliedTerminal(next.terminalOperationId) && recoveredTerminal !== next.terminalOperationId
+            : next.historyVersion && next.historyVersion !== recoveredHistoryVersion)) {
+        // 两次读取之间可能错过其他设备的整轮执行；终态提示被淘汰时按持久历史版本补读。
         const result = await threads.loadThreadMessages(threadId, agentId, controller.signal)
-        if (!controller.signal.aborted && epoch === revision && result.status === 'loaded')
+        if (!controller.signal.aborted && epoch === revision && result.status === 'loaded') {
           recoveredTerminal = next.terminalOperationId
+          recoveredHistoryVersion = next.historyVersion
+        }
       }
     } catch (error) {
       if (controller.signal.aborted || disposed || epoch !== revision ||
@@ -448,6 +454,7 @@ export function useConversationQueue() {
       optimistic.reset()
       lastRunId = ''
       recoveredTerminal = undefined
+      recoveredHistoryVersion = undefined
       snapshot.value = { threadId: threads.threadId, paused: false, items: [] }
       lastFrameAt = 0
       idleRounds = 0

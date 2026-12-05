@@ -114,6 +114,7 @@ describe('真实应用分布式接口权限矩阵', () => {
         'stageFromServer',
         'pending',
         'lastSync',
+        'failedRestore',
         'stageRollback',
       ] as const
       const reads = methods.map((method) => vi.spyOn(target.service, method))

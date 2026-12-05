@@ -7,6 +7,7 @@ import { gunzipSync, gzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { DistributedSyncService, type FullSyncManifest } from '../../../src/services/distributed/distributedSyncService'
+import { BackupService } from '../../../src/services/backup/backupService'
 
 const roots: string[] = []
 const temporaryRoot = fileURLToPath(new URL('../../../../../TEMP/', import.meta.url))
@@ -56,6 +57,39 @@ afterEach(async () => {
 })
 
 describe('DistributedSyncService 完整快照', () => {
+  it.each(['身份错配', '清单损坏', '正文缺失'] as const)('启动时隔离旧暂存并保留本机业务数据：%s', async cause => {
+    const base = root()
+    const dataDir = path.join(base, 'data')
+    const storage = path.join(dataDir, '.backup-state')
+    const sync = cause === '清单损坏' ? path.join(storage, 'sync') : path.join(base, '.infos-sync')
+    const snapshotId = randomUUID()
+    const key = randomBytes(32)
+    const marker = cause === '清单损坏' ? '{' : JSON.stringify({ snapshotId, sourceServerId: 'source' })
+    const body = encryptBundle({ manifest: { bundleVersion: 1, schemaVersion: 1, snapshotId: randomUUID(),
+      sourceServerId: 'source', files: [], totalBytes: 0 }, files: {} }, key)
+    await mkdir(sync, { recursive: true })
+    await mkdir(path.join(dataDir, 'distributed'), { recursive: true })
+    await writeFile(path.join(dataDir, 'distributed', 'server-credentials.key'), key.toString('base64'))
+    await writeFile(path.join(dataDir, 'profile.md'), '原有角色资料')
+    await writeFile(path.join(sync, 'pending.json'), marker)
+    if (cause !== '正文缺失') await writeFile(path.join(sync, 'pending.bundle'), body)
+
+    expect(await DistributedSyncService.applyPending(dataDir)).toBe(false)
+    expect(await DistributedSyncService.applyPending(dataDir)).toBe(false)
+    expect(await readFile(path.join(dataDir, 'profile.md'), 'utf8')).toBe('原有角色资料')
+    const backups = await readdir(path.join(sync, 'quarantine'))
+    expect(backups).toHaveLength(1)
+    const quarantined = path.join(sync, 'quarantine', backups[0]!)
+    expect(await readFile(path.join(quarantined, 'pending.json'), 'utf8')).toBe(marker)
+    if (cause !== '正文缺失') expect(await readFile(path.join(quarantined, 'pending.bundle'))).toEqual(body)
+    const reason = { '身份错配': 'SYNC_SNAPSHOT_ID_MISMATCH', '清单损坏': 'SYNC_MARKER_INVALID',
+      '正文缺失': 'SYNC_BUNDLE_MISSING' }[cause]
+    const target = new DistributedSyncService(dataDir, {} as never, 'target')
+    expect(await target.failedRestore()).toMatchObject({ reason })
+    expect(JSON.parse(await readFile(path.join(storage, 'last-import.json'), 'utf8'))).toMatchObject({ status: 'failed', error: reason })
+    expect(await target.lastSync()).toBeNull()
+  })
+
   it('分块压缩加密保留既有认证封装和二进制正文，并清理导出文件', async () => {
     const dataDir = path.join(root(), 'data')
     await mkdir(path.join(dataDir, 'assets'), { recursive: true })
@@ -396,11 +430,26 @@ describe('DistributedSyncService 完整快照', () => {
       { $client: { backup } } as never,
       'server-target',
     )
+    const targetSync = path.join(targetDir, '.backup-state', 'sync')
+    let committedMarker = ''
     if (format === 'binary') {
-      await target.stageEncryptedSnapshot(encrypted, key.toString('base64'), 'server-source')
+      const regular = new BackupService({ dataDir: targetDir } as never)
+      const staging = target.stageEncryptedSnapshot(encrypted, key.toString('base64'), 'server-source')
+      const competing = { ...bundle, manifest: { ...bundle.manifest, bundleVersion: 2, snapshotId: randomUUID() } }
+      await Promise.all([
+        expect(target.stageEncryptedSnapshot(encryptBundle(competing, key), key.toString('base64'))).rejects.toMatchObject({ code: 'CONFLICT' }),
+        expect(regular.cancelPending()).rejects.toMatchObject({ code: 'CONFLICT' }),
+        expect(regular.stage(randomUUID(), { conflict: 'replace', agentTargets: {} })).rejects.toMatchObject({ code: 'CONFLICT' }),
+        expect(staging).resolves.toMatchObject({ snapshotId: bundle.manifest.snapshotId }),
+      ])
+      committedMarker = await readFile(path.join(targetSync, 'pending.json'), 'utf8')
+      await expect(target.stageRollback()).rejects.toMatchObject({ code: 'CONFLICT' })
     } else {
       const syncRoot = path.join(base, '.infos-sync')
       await mkdir(syncRoot, { recursive: true })
+      // 新位置写到一半时重启，仍须找到旧位置已经发布的待导入清单。
+      await mkdir(targetSync, { recursive: true })
+      await writeFile(path.join(targetSync, 'pending.bundle'), '不完整的快照')
       await writeFile(path.join(syncRoot, 'pending.bundle'), encrypted)
       await writeFile(
         path.join(syncRoot, 'pending.json'),
@@ -425,6 +474,20 @@ describe('DistributedSyncService 完整快照', () => {
     )
 
     await writeFile(path.join(targetDir, 'skills', 'source.md'), '同步后修改')
+    if (format === 'binary') {
+      // 重建安装日志已提交、末尾登记尚未完成的掉电现场。
+      const lastSync = await target.lastSync()
+      expect(lastSync?.snapshotId).toBe(bundle.manifest.snapshotId)
+      await writeFile(path.join(targetDir, '.backup-state', 'install-receipt.json'), JSON.stringify({
+        syncOperation: `snapshot:${JSON.parse(committedMarker).ticket}`, lastSync,
+      }))
+      await writeFile(path.join(targetSync, 'pending.json'), committedMarker)
+      await rm(path.join(targetDir, 'distributed', 'last-sync.json'))
+      await expect(DistributedSyncService.applyPending(targetDir)).resolves.toBe(true)
+      expect(await target.lastSync()).toEqual(lastSync)
+      await expect(readFile(path.join(targetDir, 'skills', 'source.md'), 'utf8')).resolves.toBe('同步后修改')
+      await expect(DistributedSyncService.applyPending(targetDir)).resolves.toBe(false)
+    }
     await expect(target.stageRollback()).resolves.toBe(true)
     await expect(DistributedSyncService.applyPending(targetDir)).resolves.toBe(true)
     await expect(readFile(path.join(targetDir, 'gateway_token.json'), 'utf8')).resolves.toBe(

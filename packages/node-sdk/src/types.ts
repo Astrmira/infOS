@@ -47,6 +47,8 @@ export interface NodeProviderReceipt {
 
 export interface NodeProvider {
   readonly manifest: NodeProviderManifest
+  /** 每次重放前可核实当前业务授权并返回作用域；返回 null 表示由业务层自行判重。 */
+  receiptScope?(envelope: KernelEnvelope<{ operation: string; input: unknown }>): string | null
   start?(context: { node: KernelNodeDescriptor }): Promise<void> | void
   health?():
     | Promise<'available' | 'degraded' | 'unavailable'>

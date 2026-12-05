@@ -7,8 +7,33 @@ import { setTimeout as delay } from 'node:timers/promises'
 import Database from 'better-sqlite3'
 import { isSnapshotProgramPath, isSnapshotTransientPath } from '@infos/shared'
 import { removeObsoleteRetrievalState } from '../maintenance/obsoleteRetrievalState'
+import { AppError } from '../../lib/appError'
+import { t } from '../../lib/i18n'
 
 export const BACKUP_STATE = '.backup-state'
+const restoreReservations = new Set<string>()
+
+/** 单个 Daemon 独占数据目录；备份、同步和取消共用同一段预约临界区。 */
+export function reserveRestore(dataDir: string): () => void {
+  const root = path.resolve(dataDir)
+  if (restoreReservations.has(root))
+    throw new AppError('CONFLICT', { message: t('server.backup', '另一项备份操作正在进行，请稍后重试') })
+  restoreReservations.add(root)
+  return () => { restoreReservations.delete(root) }
+}
+
+export function syncRestoreDirectories(dataDir: string): string[] {
+  return [
+    path.join(dataDir, BACKUP_STATE, 'sync'),
+    path.join(path.dirname(dataDir), '.infos-sync'),
+  ]
+}
+
+export function hasPendingRestore(dataDir: string): boolean {
+  return existsSync(path.join(dataDir, BACKUP_STATE, 'pending.json')) ||
+    syncRestoreDirectories(dataDir).some(directory =>
+      ['pending.json', 'rollback.json'].some(name => existsSync(path.join(directory, name))))
+}
 export const LOCAL_FILES = new Set([
   'client-access.json',
   'client-access.json.tmp',

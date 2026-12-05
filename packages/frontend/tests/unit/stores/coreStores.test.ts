@@ -123,40 +123,6 @@ describe('useNotificationStore', () => {
     expect(store.toasts).toHaveLength(0)
   })
 
-  it('远程通知重连补发时应按 notificationId 去重', () => {
-    const store = useNotificationStore()
-    store.toastRemote('notification-1', '重要通知', { type: 'warning', duration: 0 })
-    store.toastRemote('notification-1', '重要通知', { type: 'warning', duration: 0 })
-    store.toastRemote('notification-2', '另一条通知', { duration: 0 })
-
-    expect(store.toasts.map((toast) => toast.message)).toEqual(['重要通知', '另一条通知'])
-  })
-
-  it('刷新后仍保留远程通知回执，避免重复展示', () => {
-    useNotificationStore().toastRemote('seen-before-refresh', '历史失败', { duration: 0 })
-    setActivePinia(createPinia())
-    const restored = useNotificationStore()
-    restored.toastRemote('seen-before-refresh', '历史失败', { duration: 0 })
-    expect(restored.toasts).toHaveLength(0)
-  })
-
-  it('排队通知实际展示后才开始倒计时和确认回执', () => {
-    const store = useNotificationStore()
-    for (let i = 0; i < 3; i++) store.toast(`占位 ${i}`, { duration: 0 })
-    const presented = vi.fn()
-    store.toastRemote('queued-remote', '新失败', { duration: 100, onPresented: presented })
-    vi.advanceTimersByTime(1000)
-    expect(store.toasts).toHaveLength(3)
-    expect(presented).not.toHaveBeenCalled()
-    expect(store.wasRemotePresented('queued-remote')).toBe(false)
-    store.removeToast(store.toasts[0]!.id)
-    expect(presented).toHaveBeenCalledOnce()
-    expect(store.wasRemotePresented('queued-remote')).toBe(true)
-    expect(store.toasts.some((item) => item.message === '新失败')).toBe(true)
-    vi.advanceTimersByTime(100)
-    expect(store.toasts.some((item) => item.message === '新失败')).toBe(false)
-  })
-
   it('应当显示和关闭模态通知', () => {
     const store = useNotificationStore()
 

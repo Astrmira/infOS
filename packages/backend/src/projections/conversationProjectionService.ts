@@ -17,12 +17,22 @@ import { parseAutomaticApproval } from '@infos/shared'
 interface CachedProjection {
   snapshot: ConversationProjectionSnapshot
   terminal?: { queueId: string; operationId: string }
-  dirty: boolean
   /** 构建时 Thread 的消息计数与最后消息时间；用户消息落盘不发提交事件，靠它发现缓存过期。 */
   stamp: string
 }
 
 type ProjectionThread = Pick<ThreadInfo, 'id' | 'generation' | 'messageCount' | 'lastMessageAt'>
+
+const MAX_CACHED_THREADS = 32
+
+function parseMetadata(json: string): Record<string, unknown> {
+  try {
+    const value = JSON.parse(json)
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+  } catch {
+    return {}
+  }
+}
 
 function historyStamp(thread: ProjectionThread): string {
   return `${thread.messageCount}:${thread.lastMessageAt ?? ''}`
@@ -70,14 +80,22 @@ export class ConversationProjectionService {
     // 计数或最后消息时间变化说明缓存已落后，否则第二轮起快照会缺少刚发出的消息。
     const cached = useCache ? this.cache.get(threadId) : undefined
     const stamp = historyStamp(thread)
-    if (cached && !cached.dirty && cached.stamp === stamp && cached.snapshot.threadGeneration === thread.generation) return cached.snapshot
+    if (cached && cached.stamp === stamp && cached.snapshot.threadGeneration === thread.generation) {
+      this.cache.delete(threadId)
+      this.cache.set(threadId, cached)
+      return cached.snapshot
+    }
     if (!useCache) return this.buildSnapshot(thread, pageSize, beforeMessageId)
     const ticket = Symbol()
     this.builds.set(threadId, ticket)
     try {
       const snapshot = await this.buildSnapshot(thread, pageSize)
       // 历史变更或新的读取可能已发生，被取代的读取只回复原请求。
-      if (this.builds.get(threadId) === ticket) this.cache.set(threadId, { snapshot, dirty: false, stamp })
+      if (this.builds.get(threadId) === ticket) {
+        this.cache.delete(threadId)
+        this.cache.set(threadId, { snapshot, stamp })
+        if (this.cache.size > MAX_CACHED_THREADS) this.cache.delete(this.cache.keys().next().value!)
+      }
       return snapshot
     } finally {
       if (this.builds.get(threadId) === ticket) this.builds.delete(threadId)
@@ -94,24 +112,26 @@ export class ConversationProjectionService {
     const ordered = [...result.items].reverse()
     const displayExecution = (message: typeof ordered[number]) => message.executionId ??
       (message.role === 'user' && message.publicationId?.endsWith(':input') ? message.publicationId.slice(0, -6) : undefined)
-    const executions = thread.threadKind === 'main'
+    const rows = thread.threadKind === 'main'
       ? this.threadService.conversations.forProjection(threadId, thread.generation,
           [...new Set(ordered.flatMap((message) => displayExecution(message) ?? []))],
           ordered[0]?.timestamp ? new Date(ordered[0].timestamp).toISOString() : undefined,
           beforeMessageId && ordered.at(-1)?.timestamp ? new Date(ordered.at(-1)!.timestamp).toISOString() : undefined)
       : []
+    const executions = rows.map(row => ({ ...row, metadata: parseMetadata(row.metadataJson) }))
     const pendingExecutions = new Set(executions.filter((run) => run.status === 'running').map((run) => run.id))
     const traces = new Map<number, Record<string, unknown>>()
     const timelineGroups = new Map<string, string>()
-    const publications = new Map(executions.map((execution) =>
-      [execution.id, this.threadService.conversations.publications(execution.id)]))
+    const publications = executions.length
+      ? this.threadService.conversations.lastPublicationIds(executions.map(run => run.id))
+      : new Map<string, number>()
     const processPositions = new Map<string, number>()
     const separateProcess = (status: string) => ['failed', 'interrupted', 'paused'].includes(status)
     for (const execution of executions) {
-      const metadata = JSON.parse(execution.metadataJson)
+      const metadata = execution.metadata
       if (typeof metadata.timelineGroupId === 'string') timelineGroups.set(execution.id, metadata.timelineGroupId)
-      const last = publications.get(execution.id)?.at(-1)
-      if (last && !separateProcess(execution.status)) traces.set(last.id, { ...metadata,
+      const last = publications.get(execution.id)
+      if (last && !separateProcess(execution.status)) traces.set(last, { ...metadata,
         kernelExecutionId: execution.kernelExecutionId, settled: execution.completedAt !== null })
     }
     const attachments = await this.attachmentService.listForMessages(
@@ -119,13 +139,13 @@ export class ConversationProjectionService {
     )
     const messages = ordered.map<ConversationMessageProjection>((message) => {
       const trace = traces.get(message.id)
+      let metadata = parseMetadata(message.metadataJson)
       if (trace) {
-        const publication = JSON.parse(message.metadataJson)
-        const metadata = { ...publication, ...trace, spokenReply: publication.spokenReply }
+        metadata = { ...metadata, ...trace, spokenReply: metadata.spokenReply }
         if (Array.isArray(metadata.contentBlocks)) metadata.contentBlocks = metadata.contentBlocks.filter(
-          (block: import('@infos/shared').ConversationContentBlock) => block.kind !== 'narration' || block.phase !== 'final',
+          block => block && (block.kind !== 'narration' || block.phase !== 'final'),
         )
-        message = { ...message, rawContent: String(trace.rawContent ?? ''), metadataJson: JSON.stringify(metadata) }
+        message = { ...message, rawContent: String(trace.rawContent ?? '') }
       }
       const parsed = message.role === 'assistant' ? splitSpokenReply(message.content) : undefined
       return {
@@ -134,26 +154,26 @@ export class ConversationProjectionService {
         role: message.role,
         content: parsed?.content ?? message.content,
         spokenReply:
-          this.parseSpokenReply(message.metadataJson) || parsed?.spokenReply || undefined,
+          this.parseSpokenReply(metadata) || parsed?.spokenReply || undefined,
         rawContent: message.rawContent,
         pairId: message.pairId,
         publicationId: message.publicationId,
         executionId: message.executionId,
         timelineGroupId: timelineGroups.get(displayExecution(message) ?? ''),
         executionPending: message.role === 'assistant' && message.executionId && pendingExecutions.has(message.executionId) ? true : undefined,
-        sourceMessages: this.parseSourceMessages(message.metadataJson),
+        sourceMessages: this.parseSourceMessages(metadata),
         senderId: message.senderId,
         agentId: message.agentId,
         revision: message.revision,
-        imageTranscription: this.isImageTranscription(message.metadataJson),
+        imageTranscription: this.isImageTranscription(metadata),
         status: message.status,
-        failureMessage: this.parseFailureMessage(message.metadataJson),
-        executionPause: this.parseExecutionPause(message.metadataJson),
+        failureMessage: this.parseFailureMessage(metadata),
+        executionPause: this.parseExecutionPause(metadata),
         timestamp: message.timestamp,
-        outputTokens: this.parseOutputTokens(message.metadataJson),
-        generationStats: this.parseGenerationStats(message.metadataJson),
-        contentBlocks: this.parseContentBlocks(message.metadataJson),
-        toolCalls: this.parseToolCalls(message.metadataJson),
+        outputTokens: this.parseOutputTokens(metadata),
+        generationStats: this.parseGenerationStats(metadata),
+        contentBlocks: this.parseContentBlocks(metadata),
+        toolCalls: this.parseToolCalls(metadata),
         attachments: (attachments.get(message.id) ?? []).map((item) => ({
           id: item.id,
           kind: item.kind,
@@ -166,27 +186,28 @@ export class ConversationProjectionService {
       }
     })
     for (const execution of executions) {
-      const last = publications.get(execution.id)?.at(-1)
+      const last = publications.get(execution.id)
       if (last && !separateProcess(execution.status)) continue
-      const metadata = execution.metadataJson
-      const details = JSON.parse(metadata)
-      if (details.historyRecordHidden || (!last && !separateProcess(execution.status) && details.publicationRevisions?.length)) continue
-      if (!separateProcess(execution.status) && !details.contentBlocks?.length && !details.toolCalls?.length) continue
+      const details = execution.metadata
+      if (details.historyRecordHidden || (!last && !separateProcess(execution.status) &&
+          Array.isArray(details.publicationRevisions) && details.publicationRevisions.length)) continue
+      if (!separateProcess(execution.status) && !(Array.isArray(details.contentBlocks) && details.contentBlocks.length) &&
+          !(Array.isArray(details.toolCalls) && details.toolCalls.length)) continue
       const sources = JSON.parse(execution.inputSourcesJson) as import('@infos/shared').ConversationSource[]
       const previous = ordered.filter((message) => new Date(message.timestamp).getTime() <= new Date(execution.startedAt).getTime()).at(-1)?.id ?? 0
-      processPositions.set(`execution:${execution.id}`, (last?.id ?? Math.max(previous, ...sources.map((source) => source.messageId))) + 0.5)
+      processPositions.set(`execution:${execution.id}`, (last ?? Math.max(previous, ...sources.map((source) => source.messageId))) + 0.5)
       messages.push({
         messageId: `execution:${execution.id}`, threadId, role: 'assistant', content: '',
         executionRecord: true, executionId: execution.id, agentId: thread.agentId,
-        sourceMessages: JSON.parse(execution.inputSourcesJson), revision: 1, imageTranscription: false,
+        sourceMessages: sources, revision: 1, imageTranscription: false,
         status: execution.status, timestamp: execution.completedAt ?? execution.startedAt,
-        rawContent: JSON.parse(metadata).rawContent,
-        failureMessage: this.parseFailureMessage(metadata),
-        executionPause: this.parseExecutionPause(metadata),
-        generationStats: this.parseGenerationStats(metadata),
-        contentBlocks: this.parseContentBlocks(metadata).map((block) => block.kind === 'narration'
+        rawContent: typeof details.rawContent === 'string' ? details.rawContent : undefined,
+        failureMessage: this.parseFailureMessage(details),
+        executionPause: this.parseExecutionPause(details),
+        generationStats: this.parseGenerationStats(details),
+        contentBlocks: this.parseContentBlocks(details).map((block) => block.kind === 'narration'
           ? { ...block, phase: 'progress' as const } : block),
-        toolCalls: this.parseToolCalls(metadata), attachments: [],
+        toolCalls: this.parseToolCalls(details), attachments: [],
       })
     }
     messages.sort((left, right) => (processPositions.get(left.messageId) ?? Number(left.messageId)) -
@@ -305,8 +326,7 @@ export class ConversationProjectionService {
 
   invalidate(threadId: string): void {
     this.builds.delete(threadId)
-    const cached = this.cache.get(threadId)
-    if (cached) cached.dirty = true
+    this.cache.delete(threadId)
   }
 
   recordQueueTerminal(snapshot: ConversationProjectionSnapshot, queueId: string, operationId: string): void {
@@ -319,89 +339,56 @@ export class ConversationProjectionService {
     runningId?: string,
   ): string | undefined {
     const cached = this.cache.get(thread.id)
-    if (cached?.terminal && !cached.dirty && cached.snapshot.threadGeneration === thread.generation &&
+    if (cached?.terminal && cached.snapshot.threadGeneration === thread.generation &&
         cached.stamp === historyStamp(thread) &&
         (!runningId || cached.terminal.queueId === runningId))
       return cached.terminal.operationId
   }
 
-  private parseSpokenReply(metadataJson: string): string | undefined {
-    try {
-      const value = (JSON.parse(metadataJson) as { spokenReply?: unknown }).spokenReply
-      return typeof value === 'string' && value.length <= 240 ? value : undefined
-    } catch {
-      return undefined
-    }
+  private parseSpokenReply(metadata: Record<string, unknown>): string | undefined {
+    const value = metadata.spokenReply
+    return typeof value === 'string' && value.length <= 240 ? value : undefined
   }
 
   private parseExecutionPause(
-    metadataJson: string,
+    metadata: Record<string, unknown>,
   ): ConversationMessageProjection['executionPause'] {
-    try {
-      const value = JSON.parse(metadataJson).executionPause
-      if (
-        value?.kind !== 'desktop' ||
-        !['code', 'message', 'toolName', 'callId', 'pausedAt'].every(
-          (key) => typeof value[key] === 'string',
-        )
-      )
-        return undefined
-      return {
-        kind: 'desktop',
-        code: value.code,
-        message: value.message,
-        toolName: value.toolName,
-        callId: value.callId,
-        pausedAt: value.pausedAt,
-      }
-    } catch {
-      return undefined
-    }
+    const value = metadata.executionPause
+    if (!value || typeof value !== 'object') return undefined
+    const { kind, code, message, toolName, callId, pausedAt } = value as Record<string, unknown>
+    if (kind !== 'desktop' || typeof code !== 'string' || typeof message !== 'string' ||
+        typeof toolName !== 'string' || typeof callId !== 'string' || typeof pausedAt !== 'string') return undefined
+    return { kind, code, message, toolName, callId, pausedAt }
   }
 
-  private isImageTranscription(metadataJson: string): boolean {
-    try {
-      return (JSON.parse(metadataJson) as { kind?: string }).kind === 'image_transcription'
-    } catch {
-      return false
-    }
+  private isImageTranscription(metadata: Record<string, unknown>): boolean {
+    return metadata.kind === 'image_transcription'
   }
 
-  private parseSourceMessages(metadataJson: string): import('@infos/shared').ConversationSource[] | undefined {
-    try {
-      const value = JSON.parse(metadataJson).sourceMessages
-      return Array.isArray(value) ? value.filter((source) => source &&
-        Number.isSafeInteger(source.messageId) && source.messageId > 0 &&
-        Number.isSafeInteger(source.revision) && source.revision > 0) : undefined
-    } catch {
-      return undefined
-    }
+  private parseSourceMessages(metadata: Record<string, unknown>): import('@infos/shared').ConversationSource[] | undefined {
+    const value = metadata.sourceMessages
+    return Array.isArray(value) ? value.filter((source) => source &&
+      Number.isSafeInteger(source.messageId) && source.messageId > 0 &&
+      Number.isSafeInteger(source.revision) && source.revision > 0) : undefined
   }
 
-  private parseFailureMessage(metadataJson: string): string | undefined {
-    try {
-        const parsed = JSON.parse(metadataJson) as { failure?: { message?: unknown }; failureMessage?: string }
-        return typeof parsed.failure?.message === 'string' ? parsed.failure.message : parsed.failureMessage
-    } catch {
-      return undefined
-    }
+  private parseFailureMessage(metadata: Record<string, unknown>): string | undefined {
+    const parsed = metadata as { failure?: { message?: unknown }; failureMessage?: unknown }
+    return typeof parsed.failure?.message === 'string' ? parsed.failure.message :
+      typeof parsed.failureMessage === 'string' ? parsed.failureMessage : undefined
   }
 
-  private parseOutputTokens(metadataJson: string): number | undefined {
-    try {
-      const parsed = JSON.parse(metadataJson) as { tokenUsage?: { outputTokens?: unknown } }
-      const value = parsed.tokenUsage?.outputTokens
-      return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-    } catch {
-      return undefined
-    }
+  private parseOutputTokens(metadata: Record<string, unknown>): number | undefined {
+    const parsed = metadata as { tokenUsage?: { outputTokens?: unknown } }
+    const value = parsed.tokenUsage?.outputTokens
+    return typeof value === 'number' && Number.isFinite(value) ? value : undefined
   }
 
   private parseGenerationStats(
-    metadataJson: string,
+    metadata: Record<string, unknown>,
   ): ConversationMessageProjection['generationStats'] {
     try {
-      const value = JSON.parse(metadataJson).generationStats
+      const value = (metadata as { generationStats?: ConversationMessageProjection['generationStats'] }).generationStats
       if (
         !value ||
         !Number.isSafeInteger(value.outputTokens) ||
@@ -424,9 +411,9 @@ export class ConversationProjectionService {
     }
   }
 
-  private parseContentBlocks(metadataJson: string): ConversationMessageProjection['contentBlocks'] {
+  private parseContentBlocks(metadata: Record<string, unknown>): ConversationMessageProjection['contentBlocks'] {
     try {
-      const parsed = JSON.parse(metadataJson) as { contentBlocks?: unknown }
+      const parsed = metadata as { contentBlocks?: unknown }
       if (!Array.isArray(parsed.contentBlocks)) return []
       const blocks: ConversationMessageProjection['contentBlocks'] = []
       for (const value of parsed.contentBlocks) {
@@ -529,9 +516,9 @@ export class ConversationProjectionService {
     }
   }
 
-  private parseToolCalls(metadataJson: string): ConversationMessageProjection['toolCalls'] {
+  private parseToolCalls(metadata: Record<string, unknown>): ConversationMessageProjection['toolCalls'] {
     try {
-      const parsed = JSON.parse(metadataJson) as { toolCalls?: Array<Record<string, unknown>> }
+      const parsed = metadata as { toolCalls?: Array<Record<string, unknown>> }
       if (!Array.isArray(parsed.toolCalls)) return []
       return parsed.toolCalls
         .filter((item) => typeof item.name === 'string')

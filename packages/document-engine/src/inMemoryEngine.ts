@@ -81,6 +81,10 @@ export class InMemoryDocumentEngine implements DocumentEngine {
   >()
   private clock = 0
 
+  get checkpointClock(): number {
+    return this.clock
+  }
+
   createDocument(input: CreateDocumentInput): DocumentSnapshot {
     assertJsonValue(input.metadata ?? {}, 'metadata')
     const documentId = input.documentId ?? (randomUUID() as DocumentId)
@@ -394,6 +398,10 @@ export class InMemoryDocumentEngine implements DocumentEngine {
 
   getChangeSet(changeSetId: ChangeSetId): DocumentChangeSet {
     return cloneValue(this.requireChangeSet(changeSetId))
+  }
+
+  findChangeSetDocumentId(changeSetId: ChangeSetId): DocumentId | undefined {
+    return this.changeSets.get(changeSetId)?.documentId
   }
 
   listChangeSets(documentId: DocumentId): DocumentChangeSet[] {
@@ -853,11 +861,18 @@ export class InMemoryDocumentEngine implements DocumentEngine {
     return this.projection(state, 'plain-text', lines.join('\n\n'))
   }
 
-  exportCheckpoint(): DocumentEngineCheckpoint {
+  exportCheckpoint(documentId?: DocumentId): DocumentEngineCheckpoint {
+    const documents = documentId === undefined
+      ? this.documents.values()
+      : [this.requireDocument(documentId)]
+    const includeDocument = (id: DocumentId) => documentId === undefined || id === documentId
+    const changeSets = [...this.changeSets.values()].filter(item => includeDocument(item.documentId))
+    const changeSetIds = new Set(changeSets.map(item => item.changeSetId))
+    const includeChangeSet = (id: ChangeSetId) => documentId === undefined || changeSetIds.has(id)
     return cloneValue({
       protocolVersion: 1,
       clock: this.clock,
-      authorities: [...this.documents.values()].map((state) => ({
+      authorities: [...documents].map((state) => ({
         document: state.document,
         nodes: [...state.nodes.values()],
         ...(state.historyBase ? { historyBase: state.historyBase } : {}),
@@ -866,17 +881,16 @@ export class InMemoryDocumentEngine implements DocumentEngine {
         operationIds: [...state.operationIds],
         idempotency: [...state.idempotency].map(([key, record]) => ({ key, ...record })),
       })),
-      changeSets: [...this.changeSets.values()],
-      reviews: [...this.reviews].map(([changeSetId, review]) => ({
-        changeSetId,
-        review,
-      })),
-      semanticDiffs: [...this.semanticDiffs].map(([changeSetId, diff]) => ({
-        changeSetId,
-        diff,
-      })),
-      comments: [...this.comments.values()],
-      collaborationBatches: [...this.collaborationBatches.values()],
+      changeSets,
+      reviews: [...this.reviews]
+        .filter(([id]) => includeChangeSet(id))
+        .map(([changeSetId, review]) => ({ changeSetId, review })),
+      semanticDiffs: [...this.semanticDiffs]
+        .filter(([id]) => includeChangeSet(id))
+        .map(([changeSetId, diff]) => ({ changeSetId, diff })),
+      comments: [...this.comments.values()].filter(item => includeDocument(item.documentId)),
+      collaborationBatches: [...this.collaborationBatches.values()]
+        .filter(item => includeDocument(item.batch.documentId)),
     })
   }
 

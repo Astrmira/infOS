@@ -545,6 +545,7 @@ export const applicationCalls = sqliteTable(
   },
   (table) => [
     index('idx_application_calls_run').on(table.appId, table.runId),
+    index('idx_application_calls_delivery').on(table.appId, table.deliveryStatus, table.id),
     index('idx_application_calls_owner').on(table.agentId, table.createdAt),
   ],
 )

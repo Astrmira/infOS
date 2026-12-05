@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { eq } from 'drizzle-orm'
 import { createDrizzleConnection, closeDrizzleConnection } from '../../../src/database'
-import { backgroundTasks, conversationMessageSources } from '../../../src/database/schema'
+import { backgroundTasks, conversationExecutions, conversationMessageSources } from '../../../src/database/schema'
 import { ThreadRepository } from '../../../src/repositories/thread.repo'
 import { ConversationQueueRepository } from '../../../src/repositories/conversationQueue.repo'
 import { AttachmentRepository } from '../../../src/repositories/attachment.repo'
@@ -175,6 +175,25 @@ describe('主线连续交流的持久合同', () => {
     expect(projection.currentQueueTerminal((await threads.getThread(mainId))!)).toBe('after-delete')
   })
 
+  it('会话数超过首页缓存容量时，常用会话保留终态，冷会话仍可从持久消息恢复', async () => {
+    const projection = new ConversationProjectionService(threads, { listForMessages: async () => new Map() } as never)
+    const cold = await threads.createThread({ agentId: 'pero', channel: 'desktop' })
+    await threads.appendUserMessage(cold.id, '要保留的历史')
+    const coldThread = (await threads.getThread(cold.id))!
+    const main = (await threads.getThread(mainId))!
+    projection.recordQueueTerminal(await projection.getSnapshot(cold.id), 'q1', 'op1')
+    projection.recordQueueTerminal(await projection.getSnapshot(mainId), 'q2', 'op2')
+    // 两个已有会话再加 31 个，超过目前 32 个首页的缓存容量。
+    for (let index = 0; index < 31; index++) {
+      const side = await threads.createThread({ agentId: 'pero', channel: 'desktop' })
+      await projection.getSnapshot(side.id)
+      await projection.getSnapshot(mainId)
+    }
+    expect(projection.currentQueueTerminal(main)).toBe('op2')
+    expect(projection.currentQueueTerminal(coldThread)).toBeUndefined()
+    expect((await projection.getSnapshot(cold.id)).messages.map(message => message.content)).toEqual(['要保留的历史'])
+  })
+
   it('主线连续发表保持独立身份，结算解除待交付标记，逐条撤回后仅保留输入', async () => {
     const projection = new ConversationProjectionService(threads, { listForMessages: async () => new Map() } as never)
     const read = () => projection.getSnapshot(mainId, { pageSize: 20 })
@@ -193,6 +212,9 @@ describe('主线连续交流的持久合同', () => {
     const done = await read()
     expect(done.messages.map(message => message.messageId)).toEqual([String(input.id), String(a.id), String(b.id)])
     expect(done.messages.some(message => message.executionPending)).toBe(false)
+    expect(done.messages[2]?.contentBlocks.map(block => block.blockId)).toEqual(['progress'])
+    const prior = await projection.getSnapshot(mainId, { beforeCursor: String(b.id), pageSize: 1 })
+    expect(prior.messages.map(message => [message.content, message.contentBlocks])).toEqual([['天气很好', []]])
     await threads.rewindMessage(mainId, a.id)
     expect((await read()).messages.map(message => message.messageId)).toEqual([String(input.id), String(b.id)])
     await threads.rewindMessage(mainId, b.id)
@@ -217,6 +239,18 @@ describe('主线连续交流的持久合同', () => {
       .toEqual([['user', '读取配置后先保存进展'], ['assistant', ''], ['tool', '{"enabled":true}']])
     expect(messages[1]?.toolCalls?.[0]?.id).toBe('read')
     expect(messages[2]?.toolCallId).toBe('read')
+  })
+
+  it('旧执行的过程元数据不完整时仍可读取原始用户消息和正式答复', async () => {
+    const input = await threads.appendUserMessage(mainId, '还在吗？')
+    repo.conversations.begin({ id: 'old-run', threadId: mainId, agentId: 'pero', generation: 1,
+      sources: [{ messageId: input.id, revision: 1 }] })
+    await repo.appendMessage({ threadId: mainId, role: 'assistant', executionId: 'old-run', content: '在呢。' })
+    repo.conversations.settle('old-run', 'completed', {})
+    db.update(conversationExecutions).set({ metadataJson: '{' }).where(eq(conversationExecutions.id, 'old-run')).run()
+    const projection = new ConversationProjectionService(threads, { listForMessages: async () => new Map() } as never)
+    expect((await projection.getSnapshot(mainId)).messages.map(message => [message.content, message.contentBlocks]))
+      .toEqual([['还在吗？', []], ['在呢。', []]])
   })
 
   it('重新生成在发表前失败时保留原回复', async () => {

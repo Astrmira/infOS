@@ -1,5 +1,5 @@
 import type { NodeProvider } from '@infos/node-sdk'
-import type { ApplicationTaskSnapshot, KernelNodeId } from '@infos/shared'
+import type { ApplicationTaskSnapshot, KernelEnvelope, KernelNodeId } from '@infos/shared'
 import type { ArcaOfficeTasks, OfficeTaskInput } from './officeTasks'
 import type { SurfaceSessionManager } from './surfaceSession'
 import { arcaHostAuthorized } from './hostCredentials'
@@ -14,6 +14,17 @@ export function createArcaTaskProvider(input: {
   sessions: SurfaceSessionManager
   hostKey: string
 }): NodeProvider {
+  function taskOwner(envelope: KernelEnvelope<{ operation: string; input: unknown }>) {
+    const value = envelope.payload.input as Record<string, unknown>
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('任务参数无效')
+    return arcaHostAuthorized(value.__arcaHostAuth, input.hostKey)
+      ? envelope.principalId
+      : input.sessions.require(
+          value.surfaceSessionToken,
+          ['task.get', 'task.list'].includes(envelope.payload.operation) ? 'read' : 'edit',
+          envelope.sourceNodeId,
+        ).principalId
+  }
   const project = (
     task: ReturnType<ArcaOfficeTasks['get']>,
   ): ApplicationTaskSnapshot<typeof task> => ({
@@ -74,19 +85,13 @@ export function createArcaTaskProvider(input: {
       },
     },
     health: () => 'available',
+    receiptScope: (envelope) =>
+      envelope.payload.operation === 'task.retry' ? taskOwner(envelope) : null,
     async invoke(envelope, context) {
       context.signal.throwIfAborted()
       const value = envelope.payload.input as Record<string, unknown>
-      if (!value || typeof value !== 'object' || Array.isArray(value))
-        throw new Error('任务参数无效')
       const operation = envelope.payload.operation
-      const owner = arcaHostAuthorized(value.__arcaHostAuth, input.hostKey)
-        ? envelope.principalId
-        : input.sessions.require(
-            value.surfaceSessionToken,
-            ['task.get', 'task.list'].includes(operation) ? 'read' : 'edit',
-            envelope.sourceNodeId,
-          ).principalId
+      const owner = taskOwner(envelope)
       if (operation === 'task.submit') {
         if (!context.idempotencyKey) throw new Error('任务提交需要稳定请求标识')
         if (value.operation && value.operation !== 'office.collaborate')

@@ -1,9 +1,10 @@
-import { and, eq, inArray, desc } from 'drizzle-orm'
+import { and, asc, desc, eq, gt } from 'drizzle-orm'
 import type { DrizzleDb } from '../database'
 import { applicationCalls } from '../database/schema'
 
 export type ApplicationCall = typeof applicationCalls.$inferSelect
 export class ApplicationCallRepository {
+  private readonly pendingCursors = new Map<string, string>()
   constructor(private readonly db: DrizzleDb) {}
   get(id: string): ApplicationCall | undefined {
     return this.db.select().from(applicationCalls).where(eq(applicationCalls.id, id)).get()
@@ -26,18 +27,39 @@ export class ApplicationCallRepository {
       .where(eq(applicationCalls.id, id))
       .run()
   }
-  pending(appId: string): ApplicationCall[] {
-    return this.db
-      .select()
-      .from(applicationCalls)
-      .where(
-        and(
-          eq(applicationCalls.appId, appId),
-          inArray(applicationCalls.deliveryStatus, ['pending', 'sending']),
-        ),
-      )
-      .limit(100)
-      .all()
+  recoverInterruptedDeliveries(appId: string): void {
+    this.db
+      .update(applicationCalls)
+      .set({
+        deliveryStatus: 'uncertain',
+        error: '外部发送过程中应用中断，请核验是否送达',
+        updatedAt: new Date().toISOString(),
+      })
+      .where(and(eq(applicationCalls.appId, appId), eq(applicationCalls.deliveryStatus, 'sending')))
+      .run()
+  }
+  nextPendingBatch(appId: string): ApplicationCall[] {
+    const limit = 100
+    const page = (afterId?: string) =>
+      this.db
+        .select()
+        .from(applicationCalls)
+        .where(
+          and(
+            eq(applicationCalls.appId, appId),
+            eq(applicationCalls.deliveryStatus, 'pending'),
+            afterId === undefined ? undefined : gt(applicationCalls.id, afterId),
+          ),
+        )
+        .orderBy(asc(applicationCalls.id))
+        .limit(limit)
+        .all()
+    const cursor = this.pendingCursors.get(appId)
+    const tail = page(cursor)
+    const batch = cursor && !tail.length ? page() : tail
+    if (batch.length === limit) this.pendingCursors.set(appId, batch[batch.length - 1]!.id)
+    else this.pendingCursors.delete(appId)
+    return batch
   }
   list(appId: string, owner: string): ApplicationCall[] {
     return this.db

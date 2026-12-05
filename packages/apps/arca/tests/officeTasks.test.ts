@@ -12,6 +12,10 @@ import { compileOfficeEdit, officeContent } from '../../../document-engine/src/o
 import { ArcaOfficeTasks } from '../src/officeTasks'
 import type { ArcaModelRepository } from '../src/modelRepository'
 import { completeModel } from '../src/modelClient'
+import { NodeHost } from '@infos/node-host'
+import type { NodeInvokeRequest } from '@infos/node-sdk'
+import { createArcaTaskProvider } from '../src/taskProvider'
+import { SurfaceSessionManager } from '../src/surfaceSession'
 
 vi.mock('../src/modelClient', () => ({ completeModel: vi.fn() }))
 const resources: Array<{ path: string; tasks: ArcaOfficeTasks; engine: SqliteDocumentEngine }> = []
@@ -87,6 +91,49 @@ const response = {
 }
 
 describe('Arca 独立办公协作任务', () => {
+  it('通过节点重试同一任务时复核会话与持久请求内容', async () => {
+    vi.mocked(completeModel).mockResolvedValue(response as Awaited<ReturnType<typeof completeModel>>)
+    const { tasks, input, path } = setup()
+    const host = new NodeHost({ identityPath: join(path, 'node.json') })
+    const nodeId = host.identity.descriptor.nodeId
+    const sessions = new SurfaceSessionManager()
+    const provider = createArcaTaskProvider({ nodeId, instanceId: 'arca', tasks, sessions, hostKey: 'key' })
+    host.register(provider)
+    await host.start()
+    try {
+      const session = (principalId: string) => {
+        const identity = { clientNodeId: nodeId, principalId }
+        return sessions.completeChallenge({ ...sessions.createChallenge(identity), ...identity }).token
+      }
+      const submit = (token: string, body: typeof input) => {
+        const id = crypto.randomUUID()
+        const request: NodeInvokeRequest = {
+          protocolVersion: 1, type: 'invoke', messageId: id, invocationId: id,
+          sourceNodeId: nodeId, targetNodeId: nodeId, providerId: provider.manifest.providerId,
+          envelope: {
+            protocolVersion: 1, messageId: id, principalId: 'surface', operation: 'application.task/task.submit',
+            idempotencyKey: 'one', sourceNodeId: nodeId, emittedAt: new Date().toISOString(), durability: 'ephemeral',
+            payload: { operation: 'task.submit', input: { surfaceSessionToken: token, input: body } },
+          },
+        }
+        return host.runtime.invoke(request)
+      }
+      const token = session('owner')
+      const first = await submit(token, input)
+      expect(first).toMatchObject({ state: 'completed', output: { accepted: true } })
+      expect(await submit(token, { ...input, instruction: '另一项任务' })).toMatchObject({ state: 'failed' })
+      sessions.close(token)
+      expect(await submit(token, input)).toMatchObject({ state: 'failed', error: { message: 'SURFACE_SESSION_INVALID' } })
+      const reordered = { instruction: input.instruction, scope: input.scope,
+        baseRevisionId: input.baseRevisionId, documentId: input.documentId }
+      expect((await submit(session('owner'), reordered)).output).toEqual(first.output)
+      const other = await submit(session('another-owner'), input)
+      expect(other).toMatchObject({ state: 'completed', output: { accepted: true } })
+      expect((other.output as { taskId: string }).taskId).not.toBe((first.output as { taskId: string }).taskId)
+    } finally {
+      await host.stop()
+    }
+  })
   it('任务文件损坏时保留原文件，手工文稿仍可读取', async () => {
     const { engine, tasks, snapshot, input, path, models } = setup()
     await tasks.stop()
@@ -102,7 +149,7 @@ describe('Arca 独立办公协作任务', () => {
     vi.mocked(completeModel).mockResolvedValue(
       response as Awaited<ReturnType<typeof completeModel>>,
     )
-    const { engine, tasks, snapshot, input } = setup(),
+    const { engine, tasks, snapshot, input, path, models } = setup(),
       task = tasks.submit(input, 'owner', 'request')
     await vi.waitFor(() =>
       expect(tasks.list(snapshot.documentId, 'owner')[0]?.status).toBe('awaiting_review'),
@@ -114,6 +161,9 @@ describe('Arca 独立办公协作任务', () => {
     engine.review({ changeSetId: id, reviewerPrincipalId: 'owner', decision: 'approve' })
     engine.commitChangeSet(id, { reviewerPrincipalId: 'owner', idempotencyKey: 'approve' })
     expect(tasks.list(snapshot.documentId, 'owner')[0]?.status).toBe('committed')
+    await tasks.stop()
+    const recovered = new ArcaOfficeTasks(join(path, 'tasks.json'), engine, models)
+    expect(recovered.get(task.taskId, 'owner')).toMatchObject({ status: 'committed', changeSetId: id })
     expect(
       engine.inspect(snapshot.documentId).nodes.find((node) => node.nodeId === 'paragraph')?.text,
     ).toBe('会议明确了交付计划。')

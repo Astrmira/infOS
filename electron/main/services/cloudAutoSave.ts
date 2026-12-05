@@ -210,7 +210,7 @@ export class SteamCloudAutoSave {
     if (!this.currentAccount() || !this.store || !this.state) return true
     if (!this.restore && !this.state.restoring) return true
     try {
-      if (this.state.restoring && (await this.restoreApplied())) return true
+      if (this.state.restoring && (await this.restoreResolved())) return true
       if (!canRestart) throw new Error('STEAM_CLOUD_BACKEND_NOT_OWNED')
       const timeout = AbortSignal.any([signal, AbortSignal.timeout(90_000)])
       if (this.restore) {
@@ -246,7 +246,7 @@ export class SteamCloudAutoSave {
       }
       signal.throwIfAborted()
       if (!(await restart())) return false
-      if (!(await this.restoreApplied())) throw new Error('STEAM_CLOUD_RESTORE_NOT_APPLIED')
+      if (!(await this.restoreResolved())) throw new Error('STEAM_CLOUD_RESTORE_NOT_APPLIED')
       return true
     } catch (error) {
       this.paused = true
@@ -264,7 +264,7 @@ export class SteamCloudAutoSave {
     }
   }
 
-  private async restoreApplied(): Promise<boolean> {
+  private async restoreResolved(): Promise<boolean> {
     if (!this.store || !this.state?.restoring) return false
     const response = await fetch(
       `http://127.0.0.1:${Number(process.env.PERO_PORT ?? 9120)}/api/distributed/pending`,
@@ -275,7 +275,19 @@ export class SteamCloudAutoSave {
       },
     )
     if (!response.ok) throw new Error('STEAM_CLOUD_RESTORE_STATUS_UNAVAILABLE')
-    const body = (await response.json()) as { data?: { lastSync?: { snapshotId?: string } } }
+    const body = (await response.json()) as { data?: {
+      pending?: { snapshotId: string } | null
+      lastSync?: { snapshotId?: string }
+      failedRestore?: { reason: string } | null
+    } }
+    if (body.data?.pending) return false
+    if (body.data?.failedRestore) {
+      // 服务端已保留坏包和原业务库；允许本机继续启动，保留 restoring 阻止覆盖云端。
+      this.paused = true
+      this.phase = 'conflict'
+      this.warn('云存档恢复未完成：{0}', body.data.failedRestore.reason)
+      return true
+    }
     if (body.data?.lastSync?.snapshotId !== this.state.restoring.snapshotId) return false
     this.state.baseRevision = this.state.restoring.revision
     this.state.fingerprint = await cloudDataFingerprint(this.root)
@@ -417,7 +429,7 @@ export class SteamCloudAutoSave {
           bytes = await cloudSnapshotTransport.captureSnapshot(signal)
         } catch (error) {
           // 后端异常时仍将已落盘的上一份完整快照交给 Steam，不依赖退出时临时生成。
-          if (this.state.checkpoint?.pending && !this.paused && this.currentAccount())
+          if (this.state.checkpoint?.pending && !this.paused && !this.state.restoring && this.currentAccount())
             await this.store.publish(this.state, signal)
           throw error
         }

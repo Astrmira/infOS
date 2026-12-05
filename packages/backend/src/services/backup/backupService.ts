@@ -25,6 +25,9 @@ import {
 } from './backupArchive'
 import {
   atomicBackupJson,
+  hasPendingRestore,
+  reserveRestore,
+  syncRestoreDirectories,
   BACKUP_STATE,
   snapshotOfflineTree,
   excludedBackupPath,
@@ -214,10 +217,7 @@ export class BackupService {
   async pending(): Promise<{ ticket: string; backupId: string; kind?: 'sync' } | null> {
     const file = path.join(this.root, 'pending.json')
     if (existsSync(file)) return JSON.parse(await readFile(file, 'utf8'))
-    for (const directory of [
-      path.join(this.root, 'sync'),
-      path.join(path.dirname(this.deps.dataDir), '.infos-sync'),
-    ]) {
+    for (const directory of syncRestoreDirectories(this.deps.dataDir)) {
       if (existsSync(path.join(directory, 'pending.json'))) {
         const sync = JSON.parse(await readFile(path.join(directory, 'pending.json'), 'utf8'))
         return { ticket: '', backupId: sync.snapshotId, kind: 'sync' }
@@ -236,19 +236,21 @@ export class BackupService {
     return existsSync(file) ? JSON.parse(await readFile(file, 'utf8')) : null
   }
   async cancelPending(): Promise<void> {
-    const pending = await this.pending()
-    if (!pending) return
-    if (pending.kind === 'sync') {
-      for (const directory of [
-        path.join(this.root, 'sync'),
-        path.join(path.dirname(this.deps.dataDir), '.infos-sync'),
-      ])
-        for (const name of ['pending.json', 'pending.bundle', 'rollback.json'])
-          await rm(path.join(directory, name), { force: true })
-      return
+    const release = reserveRestore(this.deps.dataDir)
+    try {
+      const pending = await this.pending()
+      if (!pending) return
+      if (pending.kind === 'sync') {
+        for (const directory of syncRestoreDirectories(this.deps.dataDir))
+          for (const name of ['pending.json', 'pending.bundle', 'rollback.json'])
+            await rm(path.join(directory, name), { force: true })
+        return
+      }
+      await rm(path.join(this.root, 'pending.json'))
+      await rm(path.join(this.root, 'previews', pending.ticket), { recursive: true, force: true })
+    } finally {
+      release()
     }
-    await rm(path.join(this.root, 'pending.json'))
-    await rm(path.join(this.root, 'previews', pending.ticket), { recursive: true, force: true })
   }
 
   async create(
@@ -593,13 +595,10 @@ export class BackupService {
   }
   async stage(ticket: string, policy: ImportPolicy): Promise<void> {
     if (this.busy || this.imports.active) throw new Error('BACKUP_BUSY')
+    const release = reserveRestore(this.deps.dataDir)
     this.busy = true
     try {
-      if (
-        !UUID.test(ticket) ||
-        (await this.pending()) ||
-        existsSync(path.join(this.root, 'sync', 'pending.bundle'))
-      )
+      if (!UUID.test(ticket) || hasPendingRestore(this.deps.dataDir))
         throw new Error('BACKUP_PENDING_IMPORT')
       const preview = await BackupService.verifiedPreview(path.join(this.root, 'previews', ticket))
       if (new Date(preview.expiresAt).getTime() < Date.now())
@@ -692,6 +691,7 @@ export class BackupService {
         existingAgents: this.deps.agents.listAgents().map((agent) => agent.id),
       })
     } finally {
+      release()
       this.busy = false
     }
   }

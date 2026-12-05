@@ -19,20 +19,26 @@ describe('办公文稿存储升级', () => {
         authorityNodeId: asKernelNodeId('arca'),
         ownerPrincipalId: 'owner',
       })
+      const legacy = engine.exportCheckpoint()
       engine.close()
       const raw = new Database(file)
-      raw
-        .prepare("UPDATE document_store_metadata SET value = '1' WHERE key = 'schema_version'")
-        .run()
+      raw.transaction(() => {
+        raw.exec("DROP TABLE document_checkpoints; DELETE FROM document_store_metadata WHERE key = 'write_version'")
+        raw.prepare("UPDATE document_store_metadata SET value = '2' WHERE key = 'schema_version'").run()
+        raw.prepare('UPDATE document_authority_state SET checkpoint_json = ? WHERE singleton = 1').run(JSON.stringify(legacy))
+      })()
       raw.close()
+      engine = new SqliteDocumentEngine(file, { readonly: true })
+      expect(engine.inspect(snapshot.documentId).rootHash).toBe(snapshot.rootHash)
+      engine.close()
       engine = new SqliteDocumentEngine(file)
       const backup = readdirSync(path).find(
-        (name) => name.includes('.schema-1.') && name.endsWith('.backup.json'),
+        (name) => name.includes('.schema-2.') && name.endsWith('.backup.json'),
       )!
       expect(backup).toBeTruthy()
       const data = JSON.parse(readFileSync(join(path, backup), 'utf8'))
-      expect(data.schemaVersion).toBe(1)
-      expect(data.checkpoint.authorities[0].document.documentId).toBe(snapshot.documentId)
+      expect(data.schemaVersion).toBe(2)
+      expect(data.checkpoint).toEqual(legacy)
       expect(engine.inspect(snapshot.documentId).rootHash).toBe(snapshot.rootHash)
     } finally {
       engine?.close()

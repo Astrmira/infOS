@@ -237,6 +237,31 @@ describe('Steam 自动云存档生命周期', () => {
     expect((await store.readState()).restoring?.snapshotId).toBe('restored-snapshot-id')
   })
 
+  it('后端隔离损坏的恢复包后可使用本机数据，继续保留云端版本', async () => {
+    const store = storage()
+    const state = await store.readState()
+    await store.checkpoint(Buffer.from('云端原始归档'), 'cloud', state)
+    await store.publish(state)
+    const cloudHead = files.get('infos/auto-v1/head.json')
+    await rm(path.join(store.directory, 'state.json'))
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ data: {
+      pending: null, failedRestore: { reason: 'SYNC_SNAPSHOT_ID_MISMATCH' },
+      lastSync: { snapshotId: 'restored-snapshot-id' },
+    } })))
+    await manager.prepareStartup()
+    expect(await manager.restoreAtStartup(true, async () => true, new AbortController().signal)).toBe(true)
+    const retry = vi.fn(async () => true)
+    expect(await manager.restoreAtStartup(true, retry, new AbortController().signal)).toBe(true)
+    expect(retry).not.toHaveBeenCalled()
+    fixture.capture.mockResolvedValue(Buffer.from('本地存档'))
+    manager.start()
+    await manager.stopAndSave()
+    const result = await store.readState()
+    expect(result.restoring?.snapshotId).toBe('restored-snapshot-id')
+    expect(result.baseRevision).toBe(null)
+    expect(files.get('infos/auto-v1/head.json')).toBe(cloudHead)
+  })
+
   it('复用外部后端时不暂存覆盖或强制重启，保留云端原存档', async () => {
     const store = storage()
     const state = await store.readState()

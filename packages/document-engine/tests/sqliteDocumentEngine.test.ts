@@ -277,4 +277,90 @@ describe('SQLite Document Authority A2', () => {
     engine.close()
     expect(code(() => engine.inspect(initial.documentId))).toBe('DOCUMENT_STORE_CLOSED')
   })
+
+  it('缺少主索引时保留原文稿并拒绝打开', () => {
+    const { path, engine } = createEngine()
+    const initial = createDocument(engine)
+    engine.close()
+    const raw = new Database(path)
+    try {
+      raw.prepare('DELETE FROM document_authority_state').run()
+      expect(code(() => new SqliteDocumentEngine(path))).toBe('DOCUMENT_CHECKPOINT_CORRUPT')
+      expect(raw.prepare('SELECT head_revision_id FROM documents WHERE document_id = ?').pluck()
+        .get(initial.documentId)).toBe(initial.revisionId)
+    } finally {
+      raw.close()
+    }
+  })
+
+  it('替换相同文稿的历史后能重用修订序号，保留已记录的投递事件', () => {
+    const { path, engine } = createEngine()
+    const initial = createDocument(engine)
+    const base = engine.exportCheckpoint()
+    const discarded = transact(engine, initial, [insertParagraph(initial)], 'before')
+    const originalEvents = engine.listPendingOutbox().map(event => event.eventId)
+    engine.restoreCheckpoint(base)
+    const replacement = transact(engine, initial, [insertParagraph(initial)], 'after')
+    engine.close()
+    const reopened = new SqliteDocumentEngine(path)
+    try {
+      const ids = reopened.listJournal(initial.documentId).map(entry => entry.receipt.revisionId)
+      expect(ids).toEqual([replacement.revisionId])
+      expect(ids).not.toContain(discarded.revisionId)
+      expect(reopened.listPendingOutbox().map(event => event.eventId).slice(0, 2)).toEqual(originalEvents)
+    } finally {
+      reopened.close()
+    }
+  })
+
+  it('另一连接提交后仍基于最新修订写入，单段编辑只更新所属文稿和受影响节点', () => {
+    const { path, engine } = createEngine()
+    const initial = createDocument(engine)
+    const other = new SqliteDocumentEngine(path)
+    try {
+      const receipt = transact(other, initial, [insertParagraph(initial)], 'first')
+      const untouched = other.createDocument({
+        documentId: 'untouched' as DocumentId, title: '另一份文稿',
+        ownerPrincipalId: 'owner', authorityNodeId: asKernelNodeId('application-node'),
+      })
+      const raw = new Database(path)
+      try {
+        raw.exec(`
+          CREATE TABLE edit_writes (kind TEXT, id TEXT);
+          CREATE TRIGGER record_part AFTER UPDATE ON document_checkpoints BEGIN
+            INSERT INTO edit_writes VALUES ('checkpoint', NEW.document_id);
+          END;
+          CREATE TRIGGER record_node AFTER UPDATE ON document_nodes BEGIN
+            INSERT INTO edit_writes VALUES ('node', NEW.node_id);
+          END;
+          CREATE TRIGGER record_new_revision BEFORE INSERT ON document_revisions BEGIN
+            INSERT INTO edit_writes VALUES ('revision', NEW.revision_id);
+          END;
+        `)
+        expect(code(() => transact(engine, initial, [insertParagraph(initial, 'stale')], 'stale'))).toBe('DOCUMENT_REVISION_CONFLICT')
+        const result = engine.editText({
+          documentId: initial.documentId, nodeId: 'paragraph' as DocumentNodeId,
+          actorPrincipalId: 'owner', baseRevisionId: receipt.revisionId,
+          expectedGeneration: 1, value: '更新后的正文', transactionId: 'edit', idempotencyKey: 'edit',
+        })
+        expect(raw.prepare('SELECT kind, id FROM edit_writes ORDER BY kind').all()).toEqual([
+          { kind: 'checkpoint', id: initial.documentId }, { kind: 'node', id: 'paragraph' },
+          { kind: 'revision', id: result.revisionId },
+        ])
+        expect(engine.inspect(untouched.documentId).rootHash).toBe(untouched.rootHash)
+      } finally {
+        raw.close()
+      }
+    } finally {
+      other.close()
+      engine.close()
+    }
+    const reopened = new SqliteDocumentEngine(path)
+    try {
+      expect(reopened.projectPlainText(initial.documentId).content).toBe('更新后的正文')
+      expect(reopened.listJournal(initial.documentId)).toHaveLength(2)
+    } finally {
+      reopened.close()
+    }
+  })
 })

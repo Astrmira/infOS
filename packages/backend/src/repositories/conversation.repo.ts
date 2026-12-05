@@ -300,6 +300,18 @@ export class ConversationRepository {
     )).orderBy(asc(threadMessages.id)).all()
   }
 
+  lastPublicationIds(executionIds: string[]): Map<string, number> {
+    if (!executionIds.length) return new Map()
+    const rows = this.db.select({
+      executionId: threadMessages.executionId,
+      id: sql<number>`max(${threadMessages.id})`,
+    }).from(threadMessages).where(and(
+      inArray(threadMessages.executionId, executionIds),
+      eq(threadMessages.role, 'assistant'), eq(threadMessages.status, 'active'),
+    )).groupBy(threadMessages.executionId).all()
+    return new Map(rows.map(row => [row.executionId!, row.id]))
+  }
+
   /** 首条替代发言与旧消息撤回共用外层发布事务，失败时保留原消息。 */
   applyRegeneration(executionId: string): number[] {
     const execution = this.assertCurrent(executionId)

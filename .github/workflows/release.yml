@@ -11,9 +11,24 @@ permissions:
   contents: write
 
 jobs:
+  version:
+    name: Verify Release Tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: 核对发行标签与根版本
+        id: tag
+        run: node scripts/release-tag.mjs
+
   # ── 1. 质量门禁 (复用 CI) ──
   ci:
     name: Quality Gate
+    needs: version
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
@@ -272,12 +287,14 @@ jobs:
   build-docker:
     name: Build and Publish Docker Images
     runs-on: ubuntu-latest
-    needs: ci
+    needs: [version, ci]
     permissions:
       contents: read
       packages: write
     env:
       REGISTRY: ghcr.io
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v6
 
@@ -285,7 +302,6 @@ jobs:
         id: meta
         shell: bash
         run: |
-          VERSION=${GITHUB_REF_NAME#v}
           if [[ ! "$VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
             echo "发布版本不能作为 Docker 标签使用" >&2
             exit 1
@@ -293,8 +309,7 @@ jobs:
           OWNER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "owner=$OWNER" >> "$GITHUB_OUTPUT"
-          TAG="${GITHUB_REF_NAME,,}"
-          if [[ "$TAG" != *-rc* && "$TAG" != *-alpha* && "$TAG" != *-beta* ]]; then
+          if [[ "$PRERELEASE" == false ]]; then
             echo "backend_latest=${REGISTRY}/${OWNER}/infos-backend:latest" >> "$GITHUB_OUTPUT"
             echo "frontend_latest=${REGISTRY}/${OWNER}/infos-frontend:latest" >> "$GITHUB_OUTPUT"
           fi
@@ -336,7 +351,9 @@ jobs:
   release:
     name: Create Release
     runs-on: ubuntu-latest
-    needs: [build-standard, accept-portable, build-steam, build-docker]
+    needs: [version, build-standard, accept-portable, build-steam, build-docker]
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     if: startsWith(github.ref, 'refs/tags/')
     steps:
       - uses: actions/checkout@v6
@@ -356,7 +373,6 @@ jobs:
       - name: 生成 Docker Compose 一键部署包
         shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
           OWNER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
           if [[ ! "$VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ || ! "$OWNER" =~ ^[a-z0-9-]+$ ]]; then
             echo "发布镜像名称或版本无效" >&2
@@ -369,25 +385,12 @@ jobs:
       - name: 生成中文发布说明
         run: node scripts/generate-release-notes.mjs "${{ github.ref_name }}" release-notes.md
 
-      - name: 生成发布元数据
-        id: release_meta
-        shell: bash
-        run: |
-          TAG="${GITHUB_REF_NAME,,}"
-          echo "build_time=$(date '+%Y-%m-%dT%H:%M:%S%z')" >> "$GITHUB_OUTPUT"
-          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          if [[ "$TAG" == *-rc* || "$TAG" == *-alpha* || "$TAG" == *-beta* ]]; then
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: 创建 Release
         uses: softprops/action-gh-release@v2
         with:
           name: '萌动链接：PeroperoChat！ ${{ github.ref_name }}'
-          prerelease: ${{ steps.release_meta.outputs.prerelease }}
-          make_latest: ${{ steps.release_meta.outputs.prerelease != 'true' }}
+          prerelease: ${{ needs.version.outputs.prerelease }}
+          make_latest: ${{ needs.version.outputs.prerelease == 'false' }}
           files: release-assets/*
           overwrite_files: true
           body_path: release-notes.md

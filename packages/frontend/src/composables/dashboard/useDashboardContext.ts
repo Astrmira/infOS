@@ -13,7 +13,8 @@ import { t as __t } from '../../i18n/index'
  * @module packages/frontend/src/composables/dashboard/useDashboardContext
  */
 
-import { ref, inject, onMounted, onUnmounted, type InjectionKey, type Ref } from 'vue'
+import { computed, ref, inject, onMounted, onUnmounted, type InjectionKey, type Ref } from 'vue'
+import { createBackendHealthMonitor, type BackendHealth } from './backendHealth'
 import { systemApi } from '../../api/modules/systemApi'
 import { agentApi } from '../../api/modules/agentApi'
 import { invoke } from '../../utils/ipcAdapter'
@@ -47,6 +48,7 @@ export type OpenConfirmFn = (
 export interface DashboardContext {
   /** 后端是否在线 */
   isBackendOnline: Ref<boolean>
+  backendHealth: Ref<BackendHealth>
   /** 当前活跃 Agent ID */
   activeAgentId: Ref<string>
   /** 全局刷新计数器 (变化时 Tab 应重新加载数据) */
@@ -90,7 +92,6 @@ export const DASHBOARD_CTX_KEY: InjectionKey<DashboardContext> = Symbol('Dashboa
 
 // ── 健康检查轮询间隔 ──
 const HEALTH_CHECK_INTERVAL = 15_000 // 15 秒
-const HEALTH_CHECK_TIMEOUT = 5_000 // 超时 5 秒
 
 /**
  * 创建 Dashboard 共享上下文 (仅在 MainView 中调用一次)
@@ -101,7 +102,11 @@ const HEALTH_CHECK_TIMEOUT = 5_000 // 超时 5 秒
  * 3. 提供 triggerRefresh() 供全局刷新按钮调用
  */
 export function createDashboardContext(currentTab: Ref<string>): DashboardContext {
-  const isBackendOnline = ref(false)
+  const health = createBackendHealthMonitor(async (signal) => {
+    const res = await systemApi.health(signal)
+    return res.data?.status === 'ok'
+  })
+  const isBackendOnline = computed(() => health.state.value === 'healthy')
   const activeAgentId = ref('pero')
   const refreshKey = ref(0)
   const isRefreshing = ref(false)
@@ -110,22 +115,10 @@ export function createDashboardContext(currentTab: Ref<string>): DashboardContex
 
   // ── 健康检查 ──
   async function checkHealth() {
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), HEALTH_CHECK_TIMEOUT)
-    try {
-      const res = await systemApi.health(controller.signal)
-
-      const wasOffline = !isBackendOnline.value
-      isBackendOnline.value = res.data?.status === 'ok'
-
-      // 从 offline → online: 自动拉取活跃 Agent
-      if (wasOffline && isBackendOnline.value) {
-        await fetchActiveAgent()
-      }
-    } catch {
-      isBackendOnline.value = false
-    } finally {
-      clearTimeout(timeout)
+    const wasOnline = isBackendOnline.value
+    const healthy = await health.check()
+    if (healthy && !wasOnline && !isRefreshing.value) {
+      await fetchActiveAgent()
     }
   }
 
@@ -147,9 +140,7 @@ export function createDashboardContext(currentTab: Ref<string>): DashboardContex
     isRefreshing.value = true
 
     try {
-      await checkHealth()
-
-      if (isBackendOnline.value) {
+      if (await health.check()) {
         await fetchActiveAgent()
         refreshKey.value++
       }
@@ -217,12 +208,13 @@ export function createDashboardContext(currentTab: Ref<string>): DashboardContex
   }
 
   // ── 生命周期 ──
-  onMounted(async () => {
-    await checkHealth()
+  onMounted(() => {
+    void checkHealth()
     healthTimer = setInterval(checkHealth, HEALTH_CHECK_INTERVAL)
   })
 
   onUnmounted(() => {
+    health.dispose()
     if (healthTimer) {
       clearInterval(healthTimer)
       healthTimer = null
@@ -231,6 +223,7 @@ export function createDashboardContext(currentTab: Ref<string>): DashboardContex
 
   return {
     isBackendOnline,
+    backendHealth: health.state,
     activeAgentId,
     refreshKey,
     currentTab,
@@ -268,6 +261,7 @@ export function useDashboardContext(): DashboardContext {
     const noop = async () => {}
     return {
       isBackendOnline: ref(true),
+      backendHealth: ref('healthy'),
       activeAgentId: ref('pero'),
       refreshKey: ref(0),
       currentTab: ref('overview'),

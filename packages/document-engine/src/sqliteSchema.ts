@@ -15,7 +15,7 @@ export interface DocumentOutboxEvent {
 
 export type PendingDocumentOutboxEvent = Omit<DocumentOutboxEvent, 'status' | 'publishedAt'>
 
-export const DOCUMENT_AUTHORITY_SCHEMA_VERSION = 2
+export const DOCUMENT_AUTHORITY_SCHEMA_VERSION = 3
 
 export const DOCUMENT_AUTHORITY_SCHEMA = `
   CREATE TABLE IF NOT EXISTS document_store_metadata (
@@ -50,6 +50,11 @@ export const DOCUMENT_AUTHORITY_SCHEMA = `
     node_json TEXT NOT NULL,
     PRIMARY KEY (document_id, node_id),
     FOREIGN KEY (document_id) REFERENCES documents(document_id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS document_checkpoints (
+    document_id TEXT PRIMARY KEY REFERENCES documents(document_id) ON DELETE CASCADE,
+    checkpoint_json TEXT NOT NULL
   );
 
   CREATE INDEX IF NOT EXISTS idx_document_nodes_parent_order

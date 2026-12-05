@@ -1,13 +1,16 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { isSnapshotProgramPath, isSnapshotTransientPath } from '@infos/shared'
 import { AppError } from '../../lib/appError'
+import { t } from '../../lib/i18n'
 import { mkdir, readFile, readdir, rm, writeFile, copyFile, cp, stat } from 'node:fs/promises'
 import path from 'node:path'
-import { BACKUP_STATE, installBackupTree, snapshotOfflineTree } from '../backup/backupStorage'
+import { atomicBackupJson, BACKUP_STATE, hasPendingRestore, installBackupTree, reserveRestore,
+  snapshotOfflineTree, syncRestoreDirectories } from '../backup/backupStorage'
 import { BackupService } from '../backup/backupService'
 import { fileDigest, safeBackupPath } from '../backup/backupArchive'
 import { isSyncArchive, readSyncArchive, writeSyncArchive } from './syncArchive'
+import { quarantineRestore, readFailedRestore } from './syncRecovery'
 import { prepareRestoredDatabase } from '../backup/backupRecords'
 import type { DrizzleDb } from '../../database'
 import type { MemoryStoreRegistry } from '../../repositories/storeRegistry'
@@ -239,35 +242,52 @@ export class DistributedSyncService {
     transferKeyBase64: string,
     expectedSourceServerId?: string,
   ): Promise<FullSyncManifest> {
-    if (
-      existsSync(path.join(this.dataDir, BACKUP_STATE, 'pending.json')) ||
-      (await this.pending()) ||
-      existsSync(path.join(this.syncRoot, 'rollback.json'))
-    )
-      throw new Error('BACKUP_PENDING_IMPORT')
+    return this.withRestoreSlot(() => this.writePendingSnapshot(encrypted, transferKeyBase64, expectedSourceServerId))
+  }
+
+  private async withRestoreSlot<T>(action: () => Promise<T>): Promise<T> {
+    const release = reserveRestore(this.dataDir)
+    try {
+      if (hasPendingRestore(this.dataDir))
+        throw new AppError('CONFLICT', { message: t('server.backup', '已有待应用的导入，请先重启服务或取消导入') })
+      return await action()
+    } finally {
+      release()
+    }
+  }
+
+  private async writePendingSnapshot(
+    encrypted: Buffer,
+    transferKeyBase64: string,
+    expectedSourceServerId?: string,
+  ): Promise<FullSyncManifest> {
     const transferKey = Buffer.from(transferKeyBase64, 'base64')
     if (transferKey.length !== 32) throw new Error('SYNC_TRANSFER_KEY_INVALID')
     const bundle = this.decrypt(encrypted, transferKey)
     const manifest = await DistributedSyncService.readBundle(bundle, expectedSourceServerId)
     await mkdir(this.syncRoot, { recursive: true })
     const localKey = await this.getLocalKey()
-    await writeFile(
-      path.join(this.syncRoot, 'pending.bundle'),
-      this.encrypt(bundle, localKey),
-      { mode: 0o600 },
-    )
-    await writeFile(
-      path.join(this.syncRoot, 'pending.json'),
-      JSON.stringify({
+    const file = path.join(this.syncRoot, 'pending.bundle')
+    try {
+      await writeFile(file, this.encrypt(bundle, localKey), { mode: 0o600, flush: true })
+      // 清单是提交点；掉电留下的无清单正文不能作为待恢复包使用。
+      await atomicBackupJson(path.join(this.syncRoot, 'pending.json'), {
+        ticket: randomUUID(),
         snapshotId: manifest.snapshotId,
         sourceServerId: manifest.sourceServerId,
-      }),
-      'utf8',
-    )
+      })
+    } catch (error) {
+      await rm(file, { force: true })
+      throw error
+    }
     return manifest
   }
 
   async stageFromServer(serverId: string): Promise<FullSyncManifest> {
+    return this.withRestoreSlot(() => this.downloadSnapshot(serverId))
+  }
+
+  private async downloadSnapshot(serverId: string): Promise<FullSyncManifest> {
     const record = (await this.loadServers()).find((item) => item.serverId === serverId)
     if (!record) throw new Error('REMOTE_SERVER_NOT_FOUND')
     const token = await this.decryptLocal(record.tokenCiphertext)
@@ -282,15 +302,16 @@ export class DistributedSyncService {
     })
     if (!response.ok) throw new Error(`SYNC_DOWNLOAD_FAILED: HTTP ${response.status}`)
     const encrypted = Buffer.from(await response.arrayBuffer())
-    return this.stageEncryptedSnapshot(encrypted, transferKey.toString('base64'), serverId)
+    return this.writePendingSnapshot(encrypted, transferKey.toString('base64'), serverId)
   }
 
   async pending(): Promise<{ snapshotId: string; sourceServerId: string } | null> {
     try {
-      return JSON.parse(await readFile(path.join(this.syncRoot, 'pending.json'), 'utf8')) as {
+      const { snapshotId, sourceServerId } = JSON.parse(await readFile(path.join(this.syncRoot, 'pending.json'), 'utf8')) as {
         snapshotId: string
         sourceServerId: string
       }
+      return { snapshotId, sourceServerId }
     } catch {
       return null
     }
@@ -306,9 +327,15 @@ export class DistributedSyncService {
     }
   }
 
+  failedRestore() {
+    return readFailedRestore(this.dataDir)
+  }
+
   async stageRollback(): Promise<boolean> {
-    if (existsSync(path.join(this.dataDir, BACKUP_STATE, 'pending.json')) || (await this.pending()))
-      throw new Error('BACKUP_PENDING_IMPORT')
+    return this.withRestoreSlot(() => this.publishRollback())
+  }
+
+  private async publishRollback(): Promise<boolean> {
     const lastSync = await this.lastSync()
     if (!lastSync?.backupPath) return false
     const backupPath = path.resolve(lastSync.backupPath)
@@ -325,10 +352,9 @@ export class DistributedSyncService {
       throw new Error('SYNC_BACKUP_INVALID')
     }
     await mkdir(this.syncRoot, { recursive: true })
-    await writeFile(
+    await atomicBackupJson(
       path.join(this.syncRoot, 'rollback.json'),
-      JSON.stringify({ backupPath, requestedAt: new Date().toISOString() }),
-      { mode: 0o600 },
+      { backupPath, ticket: randomUUID(), requestedAt: new Date().toISOString() },
     )
     return true
   }
@@ -575,9 +601,10 @@ export class DistributedSyncService {
 
   private async getLocalKey(): Promise<Buffer> {
     await mkdir(path.dirname(this.keyFile), { recursive: true })
-    if (existsSync(this.keyFile)) return Buffer.from(await readFile(this.keyFile, 'utf8'), 'base64')
+    // 实例锁保证单进程持有目录，32 字节密钥的首次创建不能在两个异步调用之间交错。
+    if (existsSync(this.keyFile)) return Buffer.from(readFileSync(this.keyFile, 'utf8'), 'base64')
     const key = randomBytes(32)
-    await writeFile(this.keyFile, key.toString('base64'), { mode: 0o600 })
+    writeFileSync(this.keyFile, key.toString('base64'), { mode: 0o600, flag: 'wx', flush: true })
     return key
   }
 
@@ -607,16 +634,39 @@ export class DistributedSyncService {
   static async applyPending(dataDir: string): Promise<boolean> {
     const currentRoot = path.join(dataDir, BACKUP_STATE, 'sync')
     const legacyRoot = path.join(path.dirname(dataDir), '.infos-sync')
-    const syncRoot = ['pending.bundle', 'rollback.json'].some((file) =>
-      existsSync(path.join(currentRoot, file)),
-    )
-      ? currentRoot
-      : ['pending.bundle', 'rollback.json'].some((file) => existsSync(path.join(legacyRoot, file)))
-        ? legacyRoot
-        : currentRoot
+    const candidates = syncRestoreDirectories(dataDir)
+    for (const directory of candidates) {
+      if (existsSync(path.join(directory, 'quarantine.json'))) {
+        await quarantineRestore(dataDir, directory)
+        return false
+      }
+    }
+    if (!existsSync(path.join(currentRoot, 'pending.json')))
+      await rm(path.join(currentRoot, 'pending.bundle'), { force: true })
+    const syncRoot = candidates.find(directory =>
+      ['pending.json', 'rollback.json'].some(name => existsSync(path.join(directory, name))))
+    if (!syncRoot) return false
+    const receiptFile = path.join(dataDir, BACKUP_STATE, 'install-receipt.json')
+    const receipt = existsSync(receiptFile) ? JSON.parse(await readFile(receiptFile, 'utf8')) : undefined
+    const reject = async (marker: 'rollback.json' | 'pending.json', reason: string, snapshotId?: string) => {
+      await quarantineRestore(dataDir, syncRoot, { marker, reason, snapshotId })
+      return false
+    }
     const rollbackInfo = path.join(syncRoot, 'rollback.json')
     if (existsSync(rollbackInfo)) {
-      const rollback = JSON.parse(await readFile(rollbackInfo, 'utf8')) as { backupPath?: string }
+      const content = await readFile(rollbackInfo, 'utf8')
+      let rollback: { backupPath?: string; ticket?: string; requestedAt?: string }
+      try { rollback = JSON.parse(content) } catch { return reject('rollback.json', 'SYNC_MARKER_INVALID') }
+      if (typeof rollback?.backupPath !== 'string') return reject('rollback.json', 'SYNC_MARKER_INVALID')
+      const operation = `rollback:${rollback.ticket ?? rollback.requestedAt ?? rollback.backupPath}`
+      const finishRollback = async (beforeName: string) => {
+        if (!/^before-rollback-[a-f0-9-]{36}$/i.test(beforeName)) throw new Error('SYNC_BACKUP_INVALID')
+        await rm(path.join(currentRoot, beforeName), { recursive: true, force: true })
+        await rm(rollbackInfo, { force: true })
+        await rm(receiptFile, { force: true })
+        return true
+      }
+      if (receipt?.syncOperation === operation) return finishRollback(receipt.beforeName)
       const backupPath = rollback.backupPath ? path.resolve(rollback.backupPath) : ''
       const relative = backupPath ? path.relative(path.resolve(syncRoot), backupPath) : '..'
       const legacyRelative = backupPath ? path.relative(path.resolve(legacyRoot), backupPath) : '..'
@@ -626,7 +676,7 @@ export class DistributedSyncService {
           (legacyRelative.startsWith('..') || path.isAbsolute(legacyRelative))) ||
         !existsSync(backupPath)
       ) {
-        throw new Error('SYNC_BACKUP_INVALID')
+        return reject('rollback.json', 'SYNC_BACKUP_INVALID')
       }
       const incoming = path.join(dataDir, BACKUP_STATE, 'sync', `rollback-${randomUUID()}`)
       const before = path.join(dataDir, BACKUP_STATE, 'sync', `before-rollback-${randomUUID()}`)
@@ -634,28 +684,46 @@ export class DistributedSyncService {
       await BackupService.createRecoveryPoint(dataDir, before)
       await cp(backupPath, incoming, { recursive: true, dereference: false })
       prepareRestoredDatabase(path.join(incoming, 'infos.db'), path.join(before, 'infos.db'))
-      await installBackupTree(dataDir, incoming)
-      await rm(rollbackInfo, { force: true })
-      await rm(before, { recursive: true, force: true })
-      return true
+      const beforeName = path.basename(before)
+      await installBackupTree(dataDir, incoming, { syncOperation: operation, beforeName })
+      return finishRollback(beforeName)
     }
     const pendingBundle = path.join(syncRoot, 'pending.bundle')
     const pendingInfo = path.join(syncRoot, 'pending.json')
-    if (!existsSync(pendingBundle) || !existsSync(pendingInfo)) return false
+    const content = await readFile(pendingInfo, 'utf8')
+    let pending: {
+      ticket?: string; snapshotId: string; sourceServerId: string
+    }
+    try { pending = JSON.parse(content) } catch { return reject('pending.json', 'SYNC_MARKER_INVALID') }
+    if (typeof pending?.snapshotId !== 'string' || !/^[a-f0-9-]{36}$/i.test(pending.snapshotId) ||
+        typeof pending.sourceServerId !== 'string' || !pending.sourceServerId)
+      return reject('pending.json', 'SYNC_MARKER_INVALID')
+    const operation = `snapshot:${pending.ticket ?? pending.snapshotId}`
+    const finishSync = async (result: FullSyncManifest & { backupPath: string }) => {
+      await atomicBackupJson(path.join(dataDir, 'distributed', 'last-sync.json'), result)
+      await rm(path.join(currentRoot, 'failed.json'), { force: true })
+      await rm(pendingInfo, { force: true })
+      await rm(pendingBundle, { force: true })
+      await rm(receiptFile, { force: true })
+      return true
+    }
+    // 数据已安装但末尾清理被中断时，继续登记原始回滚点，避免再次覆盖业务数据。
+    if (receipt?.syncOperation === operation) return finishSync(receipt.lastSync)
+    if (!existsSync(pendingBundle)) return reject('pending.json', 'SYNC_BUNDLE_MISSING', pending.snapshotId)
     const keyFile = path.join(dataDir, 'distributed', 'server-credentials.key')
-    if (!existsSync(keyFile)) throw new Error('SYNC_LOCAL_KEY_MISSING')
+    if (!existsSync(keyFile)) return reject('pending.json', 'SYNC_LOCAL_KEY_MISSING', pending.snapshotId)
     const key = Buffer.from(await readFile(keyFile, 'utf8'), 'base64')
     const encrypted = await readFile(pendingBundle)
-    const iv = encrypted.subarray(0, 12)
-    const decipher = createDecipheriv('aes-256-gcm', key, iv)
-    decipher.setAuthTag(encrypted.subarray(12, 28))
-    const bundle = Buffer.concat([decipher.update(encrypted.subarray(28)), decipher.final()])
+    let bundle: Buffer
+    try {
+      const decipher = createDecipheriv('aes-256-gcm', key, encrypted.subarray(0, 12))
+      decipher.setAuthTag(encrypted.subarray(12, 28))
+      bundle = Buffer.concat([decipher.update(encrypted.subarray(28)), decipher.final()])
+    } catch {
+      return reject('pending.json', 'SYNC_BUNDLE_AUTH_INVALID', pending.snapshotId)
+    }
     const incoming = path.join(currentRoot, `incoming-${randomUUID()}`)
     const backup = path.join(currentRoot, `backup-${randomUUID()}`)
-    const pending = JSON.parse(await readFile(pendingInfo, 'utf8')) as {
-      snapshotId: string
-      sourceServerId: string
-    }
     let manifest: FullSyncManifest
     await mkdir(incoming, { recursive: true, mode: 0o700 })
     try {
@@ -663,7 +731,11 @@ export class DistributedSyncService {
       if (manifest.snapshotId !== pending.snapshotId) throw new Error('SYNC_SNAPSHOT_ID_MISMATCH')
     } catch (error) {
       await rm(incoming, { recursive: true, force: true })
-      throw error
+      const code = (error as NodeJS.ErrnoException).code
+      // 存储设备故障应保留原计划等待重试；正文、摘要或身份错误则隔离原包。
+      if (code && !code.startsWith('Z_') && !['ENOTDIR', 'EEXIST'].includes(code)) throw error
+      const message = error instanceof Error ? error.message.split(':')[0] : undefined
+      return reject('pending.json', message?.startsWith('SYNC_') ? message : 'SYNC_BUNDLE_INVALID', pending.snapshotId)
     }
     for (const machinePath of MACHINE_PATHS) {
       const source = path.join(dataDir, machinePath)
@@ -683,17 +755,8 @@ export class DistributedSyncService {
     await snapshotOfflineTree(dataDir, backup)
     await BackupService.createRecoveryPoint(dataDir, backup)
     prepareRestoredDatabase(path.join(incoming, 'infos.db'), path.join(backup, 'infos.db'))
-    {
-      await installBackupTree(dataDir, incoming)
-      await rm(pendingBundle, { force: true })
-      await rm(pendingInfo, { force: true })
-      await mkdir(path.join(dataDir, 'distributed'), { recursive: true })
-      await writeFile(
-        path.join(dataDir, 'distributed', 'last-sync.json'),
-        JSON.stringify({ ...manifest, backupPath: backup }, null, 2),
-        'utf8',
-      )
-      return true
-    }
+    const lastSync = { ...manifest, backupPath: backup }
+    await installBackupTree(dataDir, incoming, { syncOperation: operation, lastSync })
+    return finishSync(lastSync)
   }
 }

@@ -275,8 +275,9 @@ export function createGatewayClient() {
       if (
         sessionId.value &&
         Date.now() - lastInboundAt > HEARTBEAT_INTERVAL_MS + HEARTBEAT_TIMEOUT_MS
-      )
-        return reconnect()
+      ) {
+        probeConnection()
+      }
       return
     }
     if (connectionAttempt) return connectionAttempt
@@ -666,11 +667,7 @@ export function createGatewayClient() {
       clearReconnectTimer()
       void connect()
     } else if (sessionId.value) {
-      if (Date.now() - lastInboundAt > HEARTBEAT_INTERVAL_MS + HEARTBEAT_TIMEOUT_MS) {
-        void reconnect()
-      } else {
-        probeConnection()
-      }
+      probeConnection()
     }
   }
 
@@ -1080,7 +1077,7 @@ export function createGatewayClient() {
   }
 
   /** OPEN 只是浏览器本地状态，必须收到心跳回执才算链路仍然可用。 */
-  function probeConnection(): void {
+  function probeConnection(allowRetry = true): void {
     if (heartbeatDeadline || !sessionId.value) return
     if (!sendEnvelope(createEnvelope('heartbeat'))) {
       restartConnection('心跳发送失败，正在重新连接')
@@ -1089,7 +1086,13 @@ export function createGatewayClient() {
     const socket = ws
     heartbeatDeadline = setTimeout(() => {
       heartbeatDeadline = null
-      if (ws === socket) restartConnection('心跳未收到回执，正在重新连接')
+      if (ws !== socket) return
+      // 网络抖动和浏览器休眠都可能推迟回执，原连接再探测一次。
+      if (allowRetry) {
+        probeConnection(false)
+        return
+      }
+      restartConnection('心跳未收到回执，正在重新连接')
     }, HEARTBEAT_TIMEOUT_MS)
   }
 

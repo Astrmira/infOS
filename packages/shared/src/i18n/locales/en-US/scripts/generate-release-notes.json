@@ -1,3 +1,4 @@
 {
+  "发行标签 {0} 与项目版本 {1} 不匹配": "Release tag {0} does not match project version {1}",
   "已生成中文发布说明：{0}（上一版本：{1}）": "Chinese release notes have been generated: {0} (previous version: {1})"
 }

@@ -212,6 +212,24 @@ export function createDocumentCapabilityProvider(input: {
       },
     },
     health: () => 'available',
+    receiptScope(envelope) {
+      const operation = envelope.payload.operation
+      const value = objectInput(envelope.payload.input)
+      if (
+        operation === 'office.task.submit' ||
+        operation === 'office.task.list' ||
+        value.__arcaCollaborationId !== undefined
+      ) return null
+      if (READ_OPERATIONS.has(operation) || operation === 'surface.session.close') return envelope.principalId
+      if (value.surfaceSessionToken !== undefined) {
+        const scope = ['document.changeset.review', 'document.changeset.commit'].includes(operation)
+          ? 'review'
+          : 'edit'
+        return input.sessions.require(value.surfaceSessionToken, scope, envelope.sourceNodeId)
+          .principalId
+      }
+      return envelope.principalId
+    },
     async invoke(
       envelope: KernelEnvelope<{ operation: string; input: unknown }>,
       context: NodeProviderContext,

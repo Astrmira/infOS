@@ -63,6 +63,24 @@ async function request(application, action, method = 'GET') {
   return result.data
 }
 
+/** 超过普通 API 的 32 MiB 限额后，文件仍须到达角色卡端点，由编解码器判定格式。 */
+async function checkAgentCardUpload() {
+  const invalidCard = new Blob([new Uint8Array(33 * 1024 * 1024)], { type: 'application/zip' })
+  for (const action of ['preview', 'import']) {
+    const body = new FormData()
+    body.set('file', invalidCard, 'invalid.infos-agent.zip')
+    body.set('mode', 'create')
+    const response = await fetch(new URL(`/api/agents/cards/${action}`, origin), {
+      method: 'POST',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      body,
+      signal: AbortSignal.timeout(60_000),
+    })
+    assert.equal(response.status, 400, `AGENT_CARD_UPLOAD_STATUS_${action}`)
+    assert.equal((await response.json()).code, 'VALIDATION_ERROR', `AGENT_CARD_UPLOAD_RESPONSE_${action}`)
+  }
+}
+
 async function checkArcaSocket() {
   const address = new URL('/api/applications/arca/transport', origin)
   address.protocol = origin.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -104,6 +122,7 @@ async function checkArcaSocket() {
 const failures = []
 try {
   await checkStaticCache()
+  await checkAgentCardUpload()
   for (const application of ['arca', 'pictoria']) {
     const before = await request(application, 'status')
     assert.equal(before.ownership, 'offline', '冒烟测试需要未启动应用的独立测试容器')

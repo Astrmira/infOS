@@ -156,6 +156,7 @@ export function createDistributedRouter(ctx: AppContext) {
       data: {
         pending: await ctx.distributedSyncService.pending(),
         lastSync: await ctx.distributedSyncService.lastSync(),
+        failedRestore: await ctx.distributedSyncService.failedRestore(),
       },
     }),
   )

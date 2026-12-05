@@ -67,6 +67,7 @@ export class SqliteDocumentEngine implements DocumentEngine {
   private readonly sqlite: Database.Database
   private readonly engine = new InMemoryDocumentEngine()
   private closed = false
+  private storeVersion = 0
 
   constructor(databasePath: string, options: SqliteDocumentEngineOptions = {}) {
     this.sqlite = new Database(databasePath, { readonly: options.readonly ?? false })
@@ -243,6 +244,11 @@ export class SqliteDocumentEngine implements DocumentEngine {
     return this.engine.getChangeSet(changeSetId)
   }
 
+  findChangeSetDocumentId(changeSetId: ChangeSetId) {
+    this.assertOpen()
+    return this.engine.findChangeSetDocumentId(changeSetId)
+  }
+
   listChangeSets(documentId: DocumentId) {
     this.assertOpen()
     return this.engine.listChangeSets(documentId)
@@ -297,12 +303,13 @@ export class SqliteDocumentEngine implements DocumentEngine {
   }
 
   mergeCollaborationBatch(batch: CollaborationBatch) {
-    return this.mutate(
+    return this.write(
       () => this.engine.mergeCollaborationBatch(batch),
       (result) =>
         result.receipt
           ? [this.outboxFromReceipt('document.collaboration.committed', result.receipt)]
           : [],
+      () => batch.documentId,
     )
   }
 
@@ -335,14 +342,10 @@ export class SqliteDocumentEngine implements DocumentEngine {
   }
 
   review(input: ReviewChangeSetInput) {
-    return this.mutate(
+    return this.write(
       () => this.engine.review(input),
       (review) => {
-        const checkpoint = this.engine.exportCheckpoint()
-        const changeSet = checkpoint.changeSets.find(
-          (candidate) => candidate.changeSetId === review.changeSetId,
-        )
-        if (!changeSet) failDocument('CHANGESET_NOT_FOUND', 'Review 对应的 ChangeSet 不存在')
+        const changeSet = this.engine.getChangeSet(review.changeSetId)
         return [
           this.outboxForDocument(
             'document.changeset.reviewed',
@@ -357,6 +360,7 @@ export class SqliteDocumentEngine implements DocumentEngine {
           ),
         ]
       },
+      review => this.engine.getChangeSet(review.changeSetId).documentId,
     )
   }
 
@@ -393,7 +397,7 @@ export class SqliteDocumentEngine implements DocumentEngine {
   }
 
   restoreCheckpoint(checkpoint: DocumentEngineCheckpoint): void {
-    this.mutate(
+    this.write(
       () => {
         this.engine.restoreCheckpoint(checkpoint)
       },
@@ -457,19 +461,42 @@ export class SqliteDocumentEngine implements DocumentEngine {
     this.closed = true
   }
 
-  private mutate<T>(action: () => T, events: (result: T) => PendingDocumentOutboxEvent[]): T {
+  private mutate<T extends { documentId: DocumentId }>(
+    action: () => T,
+    events: (result: T) => PendingDocumentOutboxEvent[],
+  ): T {
+    return this.write(action, events, result => result.documentId)
+  }
+
+  private write<T>(
+    action: () => T,
+    events: (result: T) => PendingDocumentOutboxEvent[],
+    documentId?: (result: T) => DocumentId,
+  ): T {
     this.assertOpen()
-    const before = this.engine.exportCheckpoint()
     try {
-      const result = action()
-      const checkpoint = this.engine.exportCheckpoint()
-      this.sqlite.transaction(() => {
-        this.persist(checkpoint)
+      const committed = this.sqlite.transaction(() => {
+        const version = this.readStoreVersion()
+        if (version !== this.storeVersion) this.restore()
+        const result = action()
+        if (documentId) {
+          this.persistDocument(this.engine.exportCheckpoint(documentId(result)))
+        } else {
+          this.replaceDocuments()
+        }
+        this.writeHeader()
+        const versionAfter = version + 1
+        this.sqlite
+          .prepare("INSERT OR REPLACE INTO document_store_metadata(key, value) VALUES ('write_version', ?)")
+          .run(String(versionAfter))
         for (const event of events(result)) this.insertOutbox(event)
-      })()
-      return cloneValue(result)
+        return { result: cloneValue(result), versionAfter }
+      }).immediate()
+      this.storeVersion = committed.versionAfter
+      return committed.result
     } catch (error) {
-      this.engine.restoreCheckpoint(before)
+      // SQLite 已回滚；只有失败路径才需要重建内存状态。
+      this.restore()
       if (error instanceof DocumentEngineError) throw error
       failDocument(
         'DOCUMENT_STORE_WRITE_FAILED',
@@ -480,20 +507,17 @@ export class SqliteDocumentEngine implements DocumentEngine {
     }
   }
 
-  private persist(checkpoint: DocumentEngineCheckpoint): void {
-    const updatedAt = this.latestTimestamp(checkpoint)
+  private persistDocument(checkpoint: DocumentEngineCheckpoint): void {
+    const authority = checkpoint.authorities[0]!
+    this.persistAuthority(authority)
+    this.persistChanges(checkpoint)
     this.sqlite
-      .prepare(
-        `INSERT INTO document_authority_state
-          (singleton, protocol_version, checkpoint_json, updated_at)
-         VALUES (1, ?, ?, ?)
-         ON CONFLICT(singleton) DO UPDATE SET
-           protocol_version = excluded.protocol_version,
-           checkpoint_json = excluded.checkpoint_json,
-           updated_at = excluded.updated_at`,
-      )
-      .run(checkpoint.protocolVersion, JSON.stringify(checkpoint), updatedAt)
+      .prepare(`INSERT INTO document_checkpoints(document_id, checkpoint_json) VALUES (?, ?)
+                ON CONFLICT(document_id) DO UPDATE SET checkpoint_json = excluded.checkpoint_json`)
+      .run(authority.document.documentId, JSON.stringify(checkpoint))
+  }
 
+  private persistAuthority(authority: DocumentEngineCheckpoint['authorities'][number]): void {
     const upsertDocument = this.sqlite.prepare(
       `INSERT INTO documents
         (document_id, authority_node_id, authority_epoch, head_revision_id,
@@ -543,104 +567,87 @@ export class SqliteDocumentEngine implements DocumentEngine {
        VALUES (?, ?, ?, ?)`,
     )
 
-    for (const authority of checkpoint.authorities) {
-      const document = authority.document
-      upsertDocument.run(
-        document.documentId,
-        document.authorityNodeId,
-        document.authorityEpoch,
-        document.headRevisionId,
-        document.generation,
-        document.status,
-        JSON.stringify(document),
-      )
-      for (const node of authority.nodes) {
-        upsertNode.run(
-          node.documentId,
-          node.nodeId,
-          node.parentId,
-          node.type,
-          node.orderKey,
-          node.generation,
-          JSON.stringify(node),
-        )
-      }
-      deleteNodes.run(
-        document.documentId,
-        JSON.stringify(authority.nodes.map((node) => node.nodeId)),
-      )
-      for (const revision of authority.revisions) {
-        insertRevision.run(
-          revision.revisionId,
-          revision.documentId,
-          revision.sequence,
-          revision.rootHash,
-          revision.committedAt,
-          JSON.stringify(revision),
-        )
-      }
-      for (const entry of authority.journal) {
-        entry.operations.forEach((operation, index) =>
-          insertOperation.run(
-            operation.operationId,
-            operation.documentId,
-            entry.revision.revisionId,
-            index,
-            operation.type,
-            JSON.stringify(operation),
-          ),
-        )
-        insertReceipt.run(
-          entry.receipt.receiptId,
-          entry.receipt.transactionId,
-          entry.receipt.documentId,
-          entry.receipt.revisionId,
-          entry.receipt.status,
-          JSON.stringify(entry.receipt),
-        )
-      }
-      for (const record of authority.idempotency) {
-        insertIdempotency.run(
-          document.documentId,
-          record.key,
-          record.fingerprint,
-          record.receipt.receiptId,
-        )
+    const document = authority.document
+    const previous = this.sqlite.prepare('SELECT MAX(sequence) AS sequence FROM document_revisions WHERE document_id = ?')
+      .get(document.documentId) as { sequence: number | null }
+    const lastSequence = previous.sequence ?? -1
+    const journal = authority.journal.filter(entry => entry.sequence > lastSequence)
+    const changedNodes = new Set<string>()
+    for (const entry of journal) {
+      for (const effect of entry.receipt.observedEffects) {
+        if ('nodeId' in effect) changedNodes.add(effect.nodeId)
+        if ('parentId' in effect && effect.parentId) changedNodes.add(effect.parentId)
+        if ('previousParentId' in effect && effect.previousParentId) changedNodes.add(effect.previousParentId)
       }
     }
-
-    const authorityIds = checkpoint.authorities.map((authority) => authority.document.documentId)
-    const authorityIdsJson = JSON.stringify(authorityIds)
-    const documentFilter = authorityIds.length
-      ? 'document_id NOT IN (SELECT value FROM json_each(?))'
-      : '1 = 1'
-    const cleanupParams = authorityIds.length ? [authorityIdsJson] : []
-    this.sqlite
-      .prepare(
-        `DELETE FROM document_reviews
-          WHERE change_set_id IN (
-            SELECT change_set_id FROM document_changesets WHERE ${documentFilter}
-          )`,
+    upsertDocument.run(
+      document.documentId,
+      document.authorityNodeId,
+      document.authorityEpoch,
+      document.headRevisionId,
+      document.generation,
+      document.status,
+      JSON.stringify(document),
+    )
+    for (const node of authority.nodes) {
+      if (lastSequence >= 0 && !changedNodes.has(node.nodeId)) continue
+      upsertNode.run(
+        node.documentId,
+        node.nodeId,
+        node.parentId,
+        node.type,
+        node.orderKey,
+        node.generation,
+        JSON.stringify(node),
       )
-      .run(...cleanupParams)
-    this.sqlite
-      .prepare(`DELETE FROM document_changesets WHERE ${documentFilter}`)
-      .run(...cleanupParams)
-    this.sqlite
-      .prepare(`DELETE FROM document_idempotency_records WHERE ${documentFilter}`)
-      .run(...cleanupParams)
-    this.sqlite
-      .prepare(`DELETE FROM document_receipts WHERE ${documentFilter}`)
-      .run(...cleanupParams)
-    this.sqlite
-      .prepare(`DELETE FROM document_operations WHERE ${documentFilter}`)
-      .run(...cleanupParams)
-    this.sqlite
-      .prepare(`DELETE FROM document_revisions WHERE ${documentFilter}`)
-      .run(...cleanupParams)
-    this.sqlite.prepare(`DELETE FROM document_nodes WHERE ${documentFilter}`).run(...cleanupParams)
-    this.sqlite.prepare(`DELETE FROM documents WHERE ${documentFilter}`).run(...cleanupParams)
+    }
+    if (journal.some(entry => entry.receipt.observedEffects.some(effect => effect.type === 'node-deleted'))) {
+      deleteNodes.run(document.documentId, JSON.stringify(authority.nodes.map(node => node.nodeId)))
+    }
+    for (const revision of authority.revisions) {
+      if (revision.sequence <= lastSequence) continue
+      insertRevision.run(
+        revision.revisionId,
+        revision.documentId,
+        revision.sequence,
+        revision.rootHash,
+        revision.committedAt,
+        JSON.stringify(revision),
+      )
+    }
+    for (const entry of journal) {
+      entry.operations.forEach((operation, index) =>
+        insertOperation.run(
+          operation.operationId,
+          operation.documentId,
+          entry.revision.revisionId,
+          index,
+          operation.type,
+          JSON.stringify(operation),
+        ),
+      )
+      insertReceipt.run(
+        entry.receipt.receiptId,
+        entry.receipt.transactionId,
+        entry.receipt.documentId,
+        entry.receipt.revisionId,
+        entry.receipt.status,
+        JSON.stringify(entry.receipt),
+      )
+    }
+    const receipts = new Set(journal.map(entry => entry.receipt.receiptId))
+    for (const record of authority.idempotency) {
+      if (lastSequence >= 0 && !receipts.has(record.receipt.receiptId)) continue
+      insertIdempotency.run(
+        document.documentId,
+        record.key,
+        record.fingerprint,
+        record.receipt.receiptId,
+      )
+    }
+  }
 
+  private persistChanges(checkpoint: DocumentEngineCheckpoint): void {
     const upsertChangeSet = this.sqlite.prepare(
       `INSERT INTO document_changesets
         (change_set_id, document_id, base_revision_id, status, updated_at, change_set_json)
@@ -648,7 +655,8 @@ export class SqliteDocumentEngine implements DocumentEngine {
        ON CONFLICT(change_set_id) DO UPDATE SET
          status = excluded.status,
          updated_at = excluded.updated_at,
-         change_set_json = excluded.change_set_json`,
+         change_set_json = excluded.change_set_json
+       WHERE document_changesets.change_set_json != excluded.change_set_json`,
     )
     for (const changeSet of checkpoint.changeSets) {
       upsertChangeSet.run(
@@ -676,27 +684,97 @@ export class SqliteDocumentEngine implements DocumentEngine {
     }
   }
 
-  private restore(): void {
-    this.assertOpen()
-    const table = this.sqlite
-      .prepare(
-        `SELECT name FROM sqlite_master
-          WHERE type = 'table' AND name = 'document_authority_state'`,
-      )
-      .get() as { name: string } | undefined
-    if (!table) return
+  private replaceDocuments(): void {
+    // 整库还原允许替换同一文稿的历史。先按外键顺序清理派生表，保留独立投递队列。
+    this.sqlite.exec(`
+      DELETE FROM document_reviews;
+      DELETE FROM document_changesets;
+      DELETE FROM document_idempotency_records;
+      DELETE FROM document_receipts;
+      DELETE FROM document_operations;
+      DELETE FROM document_revisions;
+      DELETE FROM documents;
+    `)
+    for (const { documentId } of this.engine.listDocuments()) {
+      this.persistDocument(this.engine.exportCheckpoint(documentId))
+    }
+  }
+
+  private writeHeader(): void {
+    this.sqlite.prepare(`
+      INSERT INTO document_authority_state(singleton, protocol_version, checkpoint_json, updated_at)
+      VALUES (1, 1, ?, ?) ON CONFLICT(singleton) DO UPDATE SET
+      checkpoint_json = excluded.checkpoint_json, updated_at = excluded.updated_at
+    `).run(JSON.stringify({ layout: 'per-document', clock: this.engine.checkpointClock }), new Date().toISOString())
+  }
+
+  private readStoreVersion(): number {
+    const row = this.sqlite.prepare("SELECT value FROM document_store_metadata WHERE key = 'write_version'").get() as { value: string } | undefined
+    return Number(row?.value ?? 0)
+  }
+
+  private readCheckpoint(): DocumentEngineCheckpoint {
+    const checkpoint: Required<DocumentEngineCheckpoint> = {
+      protocolVersion: 1, clock: 0, authorities: [], changeSets: [], reviews: [],
+      semanticDiffs: [], comments: [], collaborationBatches: [],
+    }
     const row = this.sqlite
       .prepare(
         `SELECT protocol_version, checkpoint_json
            FROM document_authority_state WHERE singleton = 1`,
       )
       .get() as StoredStateRow | undefined
-    if (!row) return
+    if (!row) {
+      if (this.sqlite.prepare('SELECT 1 FROM documents LIMIT 1').get())
+        failDocument('DOCUMENT_CHECKPOINT_CORRUPT', '文稿数据库缺少检查点索引')
+      return checkpoint
+    }
     if (row.protocol_version !== 1) {
       failDocument('DOCUMENT_CHECKPOINT_VERSION_UNSUPPORTED', '数据库 Checkpoint 版本不受支持')
     }
     try {
-      this.engine.restoreCheckpoint(JSON.parse(row.checkpoint_json) as DocumentEngineCheckpoint)
+      const header = JSON.parse(row.checkpoint_json) as DocumentEngineCheckpoint | { layout: string; clock: number }
+      if (!('layout' in header)) return header
+      if (header.layout !== 'per-document' || !Number.isSafeInteger(header.clock) || header.clock < 0)
+        failDocument('DOCUMENT_CHECKPOINT_CORRUPT', '文稿检查点索引无效')
+      checkpoint.clock = header.clock
+      const parts = this.sqlite.prepare(`
+        SELECT d.document_id, c.checkpoint_json FROM documents d
+        LEFT JOIN document_checkpoints c ON c.document_id = d.document_id ORDER BY d.rowid
+      `).iterate() as Iterable<{ document_id: string; checkpoint_json: string | null }>
+      for (const row of parts) {
+        const part = row.checkpoint_json ? JSON.parse(row.checkpoint_json) as DocumentEngineCheckpoint : null
+        if (!part || part.protocolVersion !== 1 || part.authorities.length !== 1 ||
+            part.authorities[0]!.document.documentId !== row.document_id) {
+          failDocument('DOCUMENT_CHECKPOINT_CORRUPT', '文稿检查点与索引不匹配')
+        }
+        checkpoint.authorities.push(part.authorities[0]!)
+        for (const changeSet of part.changeSets) checkpoint.changeSets.push(changeSet)
+        for (const review of part.reviews) checkpoint.reviews.push(review)
+        for (const diff of part.semanticDiffs ?? []) checkpoint.semanticDiffs.push(diff)
+        for (const comment of part.comments ?? []) checkpoint.comments.push(comment)
+        for (const batch of part.collaborationBatches ?? []) checkpoint.collaborationBatches.push(batch)
+      }
+      return checkpoint
+    } catch (error) {
+      failDocument('DOCUMENT_CHECKPOINT_CORRUPT', '数据库 Authority State 无法恢复', {
+        cause: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  private restore(): void {
+    this.assertOpen()
+    this.sqlite.transaction(() => {
+      if (!this.sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'document_authority_state'").get()) return
+      this.restoreFromStorage(this.readCheckpoint())
+      this.storeVersion = this.readStoreVersion()
+    })()
+  }
+
+  private restoreFromStorage(checkpoint: DocumentEngineCheckpoint): void {
+    try {
+      this.engine.restoreCheckpoint(checkpoint)
     } catch (error) {
       failDocument('DOCUMENT_CHECKPOINT_CORRUPT', '数据库 Authority State 无法恢复', {
         cause: error instanceof Error ? error.message : String(error),
@@ -713,23 +791,20 @@ export class SqliteDocumentEngine implements DocumentEngine {
       if (row && Number(row.value) > DOCUMENT_AUTHORITY_SCHEMA_VERSION) {
         failDocument('DOCUMENT_SCHEMA_VERSION_UNSUPPORTED', '数据库 Schema 版本高于当前引擎')
       }
-      if (
-        row &&
-        Number(row.value) < DOCUMENT_AUTHORITY_SCHEMA_VERSION &&
-        this.sqlite.name !== ':memory:'
-      ) {
-        const backup = this.sqlite
-          .prepare('SELECT protocol_version, checkpoint_json FROM document_authority_state LIMIT 1')
-          .get() as StoredStateRow | undefined
-        if (backup)
+      if (!row || Number(row.value) < DOCUMENT_AUTHORITY_SCHEMA_VERSION) {
+        const checkpoint = this.readCheckpoint()
+        if (row && this.sqlite.name !== ':memory:')
           writeFileSync(
             `${this.sqlite.name}.schema-${row.value}.${randomUUID()}.backup.json`,
             JSON.stringify({
               schemaVersion: Number(row.value),
-              checkpoint: JSON.parse(backup.checkpoint_json),
+              checkpoint,
             }),
             { encoding: 'utf8', flag: 'wx', flush: true },
           )
+        this.restoreFromStorage(checkpoint)
+        this.replaceDocuments()
+        this.writeHeader()
       }
       this.sqlite
         .prepare(
@@ -828,11 +903,6 @@ export class SqliteDocumentEngine implements DocumentEngine {
       status: row.status,
       ...(row.published_at ? { publishedAt: row.published_at } : {}),
     }
-  }
-
-  private latestTimestamp(checkpoint: DocumentEngineCheckpoint): string {
-    const values = checkpoint.authorities.map((authority) => authority.document.updatedAt)
-    return values.sort().at(-1) ?? new Date(0).toISOString()
   }
 
   private assertOpen(): void {
