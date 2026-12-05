@@ -282,7 +282,7 @@ describe('useThreadStore', () => {
   it('切屏重载Projection时应保留运行中的流式消息Shell', async () => {
     const store = useThreadStore()
     apiMocks.threadGet.mockResolvedValue({
-      data: { thread: { id: 'thread-1', agentId: 'pero', channel: 'desktop' } },
+      data: { thread: { id: 'thread-1', agentId: 'pero', channel: 'desktop', generation: 1 } },
     })
     apiMocks.threadProjection.mockResolvedValue({
       data: {
