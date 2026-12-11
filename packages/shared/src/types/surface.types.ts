@@ -186,6 +186,8 @@ export interface ApprovalSurfaceProps {
 
 export interface SurfaceDescriptor {
   threadGeneration?: number
+  /** 侧对话的实时预览与持久回复共用此消息对身份。 */
+  pairId?: string
   processCollapsed?: boolean
   generationStats?: ConversationGenerationStats
   surfaceId: SurfaceId
@@ -256,6 +258,7 @@ export interface ProgrammableIslandSurfaceProps {
 export type SurfaceOperation =
   | {
       type: 'surface.open'
+      pairId?: string
       processCollapsed?: boolean
       threadId: string
       principalId: string

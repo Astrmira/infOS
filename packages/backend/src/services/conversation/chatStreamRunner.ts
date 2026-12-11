@@ -108,6 +108,7 @@ export async function runChatStream(
           true,
           accepted.threadKind === 'main',
           accepted.generation,
+          accepted.threadKind === 'side' ? accepted.pairId : undefined,
         )
         ctx.conversationQueue.setLive(threadId, surfaceRef.current)
         await writeSurface(surfaceRef.current.open())

@@ -36,6 +36,7 @@ export class ConversationSurfaceSession {
     private readonly retainLiveSnapshot = false,
     private readonly processCollapsed = false,
     private readonly threadGeneration?: number,
+    private readonly pairId?: string,
   ) {
     this.surfaceId = `conversation:${threadId}:${executionId ?? this.generation}` as SurfaceId
   }
@@ -51,6 +52,7 @@ export class ConversationSurfaceSession {
       surfaceId: this.surfaceId,
       processCollapsed: this.processCollapsed,
       threadGeneration: this.threadGeneration,
+      pairId: this.pairId,
       generation: this.generation,
       threadId: this.threadId,
       principalId: this.principalId,
@@ -65,6 +67,7 @@ export class ConversationSurfaceSession {
   open(initialMessage?: string): SurfaceFrame {
     return this.frame({
       type: 'surface.open',
+      pairId: this.pairId,
       processCollapsed: this.processCollapsed,
       threadId: this.threadId,
       principalId: this.principalId,

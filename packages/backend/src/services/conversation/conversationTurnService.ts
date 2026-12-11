@@ -171,6 +171,7 @@ export interface PrepareTurnParams {
   onInputAccepted?: (info: {
     threadId: string
     agentId: string
+    pairId: string
     generation: number
     threadKind: 'main' | 'side'
   }) => void | Promise<void>
@@ -613,6 +614,7 @@ export class ConversationTurnService {
       await params.onInputAccepted?.({
         threadId: thread.id,
         agentId,
+        pairId,
         generation: thread.generation,
         threadKind: thread.threadKind,
       })
@@ -1066,8 +1068,10 @@ export class ConversationTurnService {
       processId: execution?.processId,
       deadline: execution?.deadline,
       pairId: prepared.pairId,
-        generation: prepared.generation,
-        characterStateVersion: prepared.characterStateVersion,
+      generation: prepared.generation,
+      characterStateVersion: prepared.characterStateVersion,
+      sceneRoomId: params.internalScene?.roomId,
+      sceneSourceMessageId: params.internalScene?.sourceMessageId,
       disabledTools: prepared.disabledTools,
       interactionMode: prepared.interactionMode,
       executionMode: prepared.executionMode,
@@ -1741,7 +1745,9 @@ export class ConversationTurnService {
       return this.deps.threadService.getLastConversationMessage(prepared.pairId)
     }
     const finalBlocks = completed.contentBlocks.filter((block) => block.kind === 'narration' && block.phase === 'final')
-    const reply = prepared.threadKind === 'main' && finalBlocks.length
+    const useFinal = prepared.threadKind === 'main' || (prepared.channel === 'desktop' &&
+      completed.toolCalls.some(call => call.name === 'finish_task' && !call.isError))
+    const reply = useFinal && finalBlocks.length
       ? finalBlocks.map((block) => block.kind === 'narration' ? block.content : '').join('\n')
       : completed.reply
     const achievementEligible = Boolean(

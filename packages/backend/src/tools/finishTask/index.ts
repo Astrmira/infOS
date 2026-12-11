@@ -189,9 +189,10 @@ export const finishTaskTool: BuiltinTool = {
   name: 'finish_task',
 
   async execute(args, ctx) {
-    if (args.participation !== undefined) {
+    // 旧工具菜单可能让普通对话仍携带据点字段；该字段仅在群聊参与结算。
+    if (ctx.channel === 'group' && args.participation !== undefined) {
       try {
-        if (ctx.channel !== 'group' || !ctx.sceneRoomId) throw new Error('STRONGHOLD_PARTICIPATION_INVALID')
+        if (!ctx.sceneRoomId) throw new Error('STRONGHOLD_PARTICIPATION_INVALID')
         parseStrongholdParticipation(args.participation)
       } catch {
         return toolFailure('STRONGHOLD_PARTICIPATION_INVALID', __t('server.tools', '请在据点提供有效的参与状态和发言目的。'))

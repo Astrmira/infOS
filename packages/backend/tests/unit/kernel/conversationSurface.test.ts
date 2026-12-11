@@ -5,13 +5,15 @@ import { ConversationSurfaceProjector } from '@infos/backend/projections/convers
 
 describe('Conversation Surface Session', () => {
   it('队列实时快照包含已生成正文和工具参数，可在断线后直接接续观察', () => {
-    const session = new ConversationSurfaceSession('thread', 'pero', 'run', true)
-    session.open()
+    const session = new ConversationSurfaceSession('thread', 'pero', undefined, true, false, 1, 'queue_42')
+    expect(session.open().operation).toMatchObject({ type: 'surface.open', pairId: 'queue_42' })
+    session.bindExecution('run')
     session.startNarration('text')
     session.appendText('text', '已生成的进度')
     session.startToolDraft('draft')
     session.appendToolDraft('draft', 'read_file', '{"path":"a.ts"}', 15)
     const snapshot = session.liveSnapshot()
+    expect(snapshot).toMatchObject({ pairId: 'queue_42', executionId: 'run', threadGeneration: 1 })
     expect(snapshot.state).toBe('open')
     expect(snapshot.nodes).toContainEqual(
       expect.objectContaining({

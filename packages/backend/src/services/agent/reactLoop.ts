@@ -2868,6 +2868,13 @@ export async function* runReActLoop(params: {
               yield { event: 'narration_start', data: { blockId, turn: turn + 1 } }
               yield { event: 'narration_delta', data: { blockId, turn: turn + 1, delta: reply } }
               yield { event: 'narration_end', data: { blockId, turn: turn + 1, phase: 'final' } }
+            } else if (reply && narrationStarted) {
+              // 同一段流式正文也用作最终交付时，只更新阶段，避免再次追加文本。
+              const narration = contentBlocks.find(block => block.kind === 'narration' && block.blockId === narrationBlockId)
+              if (narration?.kind === 'narration' && narration.phase !== 'final') {
+                narration.phase = 'final'
+                yield { event: 'narration_end', data: { blockId: narrationBlockId, turn: turn + 1, phase: 'final' } }
+              }
             } else if (!reply && !hasVisibleReply && !params.threadContext?.conversation && source !== 'group') {
               logger.warn(
                 __t(

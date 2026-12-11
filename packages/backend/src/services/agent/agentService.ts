@@ -29,6 +29,7 @@ import { slidePromptWindow } from '../context/promptWindow'
 import { modelOutputReservation } from '../llm/requestPolicy'
 import { workContextModelKey } from '../context/workContext'
 import { isMemoryToolAllowed } from '../../tools/memoryPolicy'
+import { scopeFinishTask } from '../../tools/finishTask/definition'
 import type { CapabilityScope } from '../../capabilities/types'
 import { AppError } from '../../lib/appError'
 import { createLogger } from '../../lib/logger'
@@ -268,6 +269,10 @@ export class AgentService {
     const capabilitySessionId = params.executionId ?? params.threadId
     const thread = await this.deps.threadService?.getThread(params.threadId)
     const interactionMode = channel === 'group' ? 'work' : params.interactionMode ?? thread?.interactionMode ?? 'work'
+    const finishScope = {
+      channel, sceneRoomId: params.sceneRoomId, main: thread?.threadKind === 'main', continuous: !!params.conversation,
+      taskId: params.taskId, realmId: params.realmId,
+    }
     const tools = params.capabilityScope === 'perception' ? [] : this.deps.getToolDefinitions?.(
       params.agentId,
       channel,
@@ -281,6 +286,7 @@ export class AgentService {
       (tool.name !== 'ask_user' || !params.conversation) &&
       (tool.name !== 'clear_work_context' || !!params.workContextBase) &&
       (tool.name !== 'search_chat_history' || (thread?.purpose === 'conversation' && !params.taskId && !params.realmId)))
+      .map(tool => scopeFinishTask(tool, finishScope))
 
     const replay =
       channel === 'desktop' &&
@@ -504,7 +510,8 @@ export class AgentService {
         thread?.enabledSkills ?? [],
       )?.filter((tool) => isMemoryToolAllowed(tool.name, thread?.threadKind) &&
         (tool.name !== 'conversation' || continuous) && (tool.name !== 'ask_user' || !continuous) &&
-        (tool.name !== 'search_chat_history' || thread?.purpose === 'conversation')) ?? [],
+        (tool.name !== 'search_chat_history' || thread?.purpose === 'conversation'))
+        .map(tool => scopeFinishTask(tool, { channel: input.channel, main: thread?.threadKind === 'main', continuous })) ?? [],
       false,
       messages,
       continuous || input.interactionMode === 'work' || input.interactionMode === 'minimal',

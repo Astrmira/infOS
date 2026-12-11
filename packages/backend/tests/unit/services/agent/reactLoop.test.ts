@@ -103,7 +103,7 @@ describe('runReActLoop', () => {
       { role: 'user', content: '只告诉我项数' },
     ])
   })
-  it('极简侧会话首轮提供心流与完成工具，可直接交付回复并结束', async () => {
+  it.each([false, true])('极简侧会话首轮交付一次最终正文，先流式发送正文=%s', async (streamReply) => {
     const args = { reply: '今天也想陪你聊聊。' }
     const menus: string[][] = []
     const chatStream = vi.fn((
@@ -112,7 +112,7 @@ describe('runReActLoop', () => {
       options?: { tools?: Array<{ function: { name: string } }> },
     ) => {
       menus.push(options?.tools?.map((tool) => tool.function.name) ?? [])
-      return streamFrom([{ choices: [{ delta: {
+      return streamFrom([...(streamReply ? [{ choices: [{ delta: { content: args.reply } }] }] : []), { choices: [{ delta: {
         toolCalls: [{ index: 0, id: 'minimal-finish', type: 'function',
           function: { name: 'finish_task', arguments: JSON.stringify(args) } }],
       }, finishReason: 'tool_calls' }] }])
@@ -141,6 +141,7 @@ describe('runReActLoop', () => {
     expect(result.contentBlocks).toContainEqual(expect.objectContaining({
       kind: 'narration', phase: 'final', content: args.reply,
     }))
+    expect(result.contentBlocks.filter(block => block.kind === 'narration')).toHaveLength(1)
   })
 
   it('据点可在首个模型请求中直接休息，执行结束工具收到等待意图', async () => {
