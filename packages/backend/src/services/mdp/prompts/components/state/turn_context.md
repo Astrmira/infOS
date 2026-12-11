@@ -16,7 +16,7 @@
 {% if relationships %}<relationships>{{ relationships | escape }}</relationships>{% endif %}
 </character_continuity>{% endif %}
 {% if flow_state %}<flow_state>
-心流描述你此刻的关注、理解和行动意图。涉及文件或操作时可简短引用实际路径、工具名和已有标识，正文与结果通过获准工具及真实回执取得。主动记录的要点写入记事本。
+心流描述你此刻的关注、理解和行动意图。{% if interaction_mode != 'solo' %}涉及文件或操作时可简短引用实际路径、工具名和已有标识，正文与结果通过获准工具及真实回执取得。主动记录的要点写入记事本。{% endif %}
 <current_goal>{{ (flow_state.currentGoal or '暂无特别关注的事情。') | escape }}</current_goal>
 <private_facts>{{ (flow_state.privateFacts or '暂无补充的理解。') | escape }}</private_facts>
 </flow_state>{% endif %}

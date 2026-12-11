@@ -1,6 +1,6 @@
 {
   "name": "infos-electron",
-  "version": "0.9.17",
+  "version": "0.9.18",
   "private": true,
   "main": "main/index.ts",
   "scripts": {

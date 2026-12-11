@@ -125,7 +125,7 @@ import { EventMemoryFallbackService } from './services/memory/eventMemoryFallbac
 import { memoryPersonaResolver } from './services/memory/memoryPersona'
 import { MemoryBackgroundControl } from './services/memory/memoryBackgroundControl'
 import { MemoryAgentScope } from './services/memory/memoryAgentScope'
-import { EMBEDDING_ENABLED_KEY } from '@infos/shared'
+import { allowsSessionSkills, EMBEDDING_ENABLED_KEY } from '@infos/shared'
 import { LlmBackgroundEventExtractor } from './services/memory/llmBackgroundEventExtractor'
 import { EventReflectionService } from './services/memory/eventReflectionService'
 import { LlmEventReflectionModel } from './services/memory/llmEventReflectionModel'
@@ -1392,7 +1392,7 @@ export async function createAppContext(config: AppConfig): Promise<AppContext> {
           ...applicationRealms.toolDefinitions(realmId),
         ].filter((tool) => !disabledTools.includes(tool.name))
       }
-      const hasSkills = interactionMode !== 'minimal' && capabilityScope === 'default' &&
+      const hasSkills = allowsSessionSkills(interactionMode) && capabilityScope === 'default' &&
         capabilityGate.resolve(agentId, channel, capabilitySessionId).enabledSkills
           .some((skill) => enabledSkills.includes(skill.id))
       const registryTools = knowledgeRecallService

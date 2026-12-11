@@ -346,7 +346,7 @@ export const threads = sqliteTable(
     /** 当前会话选用的 Skill ID；缺省为空，导入技能不会自动加入会话。 */
     enabledSkillsJson: text('enabled_skills_json').default('[]').notNull(),
     interactionMode: text('interaction_mode')
-      .$type<'minimal' | 'chat' | 'work'>()
+      .$type<import('@infos/shared').InteractionMode>()
       .default('chat')
       .notNull(),
     /** 自动执行模式仅跳过可审批决策，不跳过拒绝、终端与越界删除审批。 */

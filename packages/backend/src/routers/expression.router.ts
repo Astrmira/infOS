@@ -1,4 +1,4 @@
-import { EXPRESSION_MARKS_MAX_PAGE_SIZE } from '@infos/shared'
+import { EXPRESSION_MARKS_MAX_PAGE_SIZE, INTERACTION_MODES } from '@infos/shared'
 import { translateDiagnostic } from '@infos/shared/i18n'
 import { Hono } from 'hono'
 import { z } from 'zod'
@@ -125,7 +125,7 @@ export function createExpressionRouter(
     const input = z
       .object({
         agentId: id,
-        mode: z.enum(['chat', 'work', 'minimal']),
+        mode: z.enum(INTERACTION_MODES),
         message: z.string().max(20000),
       })
       .strict()

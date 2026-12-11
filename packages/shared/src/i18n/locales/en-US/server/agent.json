@@ -1,4 +1,7 @@
 {
+  "聊天模式未开放此工具。": "This tool is unavailable in chat mode.",
+  "极简模式未开放此工具。": "This tool is unavailable in minimal mode.",
+  "当前会话模式未开放此工具。": "This tool is unavailable in the current conversation mode.",
   "无法读取 Skill：{0}": "Could not read skill: {0}",
   "本会话未启用此 Skill：{0}": "This skill is not enabled in this conversation: {0}",
   "LLM 未配置：请在模型配置中设置主模型，或设置环境变量 PERO_LLM_MODEL": "LLM is not configured: select a main model in model settings or set the PERO_LLM_MODEL environment variable",

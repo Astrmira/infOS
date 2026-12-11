@@ -2,8 +2,8 @@
 
 ## 持久化与切换
 
-- `threads.interaction_mode` 保存交互模式（`chat` / `work` / `minimal`），独立于 Channel、用途和自动执行设置。
-- 新普通桌面 Thread 默认聊天模式；后台任务和应用内部 Thread 使用工作模式。
+- `threads.interaction_mode` 保存交互模式（`solo` / `minimal` / `chat` / `work`），独立于 Channel、用途和自动执行设置。
+- 角色首次创建普通桌面 Thread 时默认使用聊天模式。后台任务默认使用工作模式，来源会话设为单聊或极简时沿用来源模式。
 - 标准迁移 `0007_thread_interaction_mode` 将已有 Thread 标记为工作模式，保留原有能力。
 - 对话栏切换通过 `PUT /api/chat/threads/:id/interaction-mode` 保存；普通桌面会话空闲时才能切换。
 - 切换不新建会话、不清空历史、不改写 `disabled_tools_json`，也不改变已派发任务的独立 Thread。
@@ -18,7 +18,9 @@
 
 ## 能力门控
 
-模式是 Channel / 角色能力之上的减法层。工具定义、能力描述、Skills 指引和实际执行使用同一模式策略。Skills 选择独立保存在会话中，极简模式保留选择但暂停指引装配；接口和权限规则见[会话 Skills](M02_CAPABILITY_GATE.md#32-会话-skills)。
+模式是 Channel / 角色能力之上的减法层。工具定义、能力描述、Skills 指引和实际执行使用同一模式策略。Skills 选择独立保存在会话中，单聊与极简模式暂停装配指引，切回聊天或工作模式后沿用已选 Skills；接口和权限规则见[会话 Skills](M02_CAPABILITY_GATE.md#32-会话-skills)。
+
+单聊（`solo`）在主、侧会话都只开放 `finish_task`。首轮即可用 `finish_task.reply` 交付最终正文，也可直接输出文字。两种方式输出同一段正文时只保存一次。主会话继续沿用原有消息来源、补话和持久化流程。
 
 极简模式的主会话工具为 `conversation`、`update_flow_state` 和 `finish_task`，侧会话工具为 `update_flow_state` 和 `finish_task`。`MINIMAL_TOOLS` 定义模式上限，编译器、工具菜单和执行器再依据真实 Thread 类型限制连续交流协议。主线使用 `conversation` 发布消息、登记等待和处理待回应事项，SideThread 沿用普通回复，也可通过 `finish_task.reply` 交付。极简模式首个模型请求即提供并允许调用 `finish_task`。记事本主文件继续按上下文规则提供已有内容，文件维护和主动查询通过聊天或工作模式的获准工具完成。
 

@@ -689,7 +689,11 @@ export class RegistryToolExecutor implements ToolExecutor {
       !isToolAllowedInInteractionMode(name, interactionMode, this.registry, threadPolicy?.threadKind)
     ) {
       return {
-        output: `当前${interactionMode === 'minimal' ? '极简' : '聊天'}模式未开放此操作，请在该 Thread 中调整执行模式。`,
+        output: interactionMode === 'chat'
+          ? __t('server.agent', '聊天模式未开放此工具。')
+          : interactionMode === 'minimal'
+            ? __t('server.agent', '极简模式未开放此工具。')
+            : __t('server.agent', '当前会话模式未开放此工具。'),
         durationMs: Date.now() - startTime,
         isError: true,
         shouldTerminate: false,
@@ -765,6 +769,7 @@ export class RegistryToolExecutor implements ToolExecutor {
           )
         const context: ToolContext = {
           conversation: runtimeContext?.conversation,
+          interactionMode,
           sceneRoomId: runtimeContext?.sceneRoomId,
           sceneSourceMessageId: runtimeContext?.sceneSourceMessageId,
           realmId: runtimeContext?.realmId,

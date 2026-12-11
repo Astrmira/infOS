@@ -1,6 +1,8 @@
 <script setup lang="ts">
 /** 预览：选场景，看她实际读到的完整内容。后端没有专门的预览时退回预设预览，并说明缺了什么。 */
 import { computed, ref } from 'vue'
+import { INTERACTION_MODES } from '@infos/shared'
+import { interactionModeLabel } from '../../utils/threadPresentation'
 import { t as __t } from '../../i18n/index'
 import { expressionApi, isExpressionApiMissing } from '../../api/modules/expressionApi'
 import { promptApi } from '../../api/modules/promptApi'
@@ -25,11 +27,7 @@ const partial = ref(false)
 const loading = ref(false)
 const failure = ref('')
 
-const modeOptions = computed(() => [
-  { label: __t('ui.chat', '聊天'), value: 'chat' },
-  { label: __t('ui.chat', '工作'), value: 'work' },
-  { label: __t('ui.chat', '极简'), value: 'minimal' },
-])
+const modeOptions = computed(() => INTERACTION_MODES.map(value => ({ value, label: interactionModeLabel(value) })))
 const total = computed(() =>
   (entries.value ?? []).reduce((sum, entry) => sum + entry.content.length, 0),
 )

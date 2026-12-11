@@ -40,7 +40,7 @@ import { isSystemProtocolTool } from '../tools/systemProtocolTools'
 import { isToolAllowedInInteractionMode } from '../tools/interactionMode'
 import { publicWorkMetadata } from '../services/context/workContext'
 import type { ThreadChannel } from '@infos/shared'
-import { REASONING_EFFORT_VALUES } from '@infos/shared'
+import { INTERACTION_MODES, REASONING_EFFORT_VALUES } from '@infos/shared'
 
 // ─────────────────────────────────────────────
 // Zod Schema
@@ -124,7 +124,7 @@ const threadExecutionModeSchema = z
   })
 
 const threadInteractionModeSchema = z.object({
-  interactionMode: z.enum(['minimal', 'chat', 'work']),
+  interactionMode: z.enum(INTERACTION_MODES),
 })
 
 const rewindSchema = z

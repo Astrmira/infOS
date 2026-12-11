@@ -31,7 +31,7 @@ import { PixelIcon, PButton, PBadge, PEmpty } from '../../pixel'
 import MotionList from '../../motion/MotionList.vue'
 import { schedulerApi } from '../../../api/modules/schedulerApi'
 import { threadsApi, type ThreadInfo } from '../../../api/modules/threadsApi'
-import { threadDisplayName } from '../../../utils/threadPresentation'
+import { interactionModeLabel, threadDisplayName } from '../../../utils/threadPresentation'
 import type {
   SchedulerTask,
   ReminderItem as ReminderItemData,
@@ -922,13 +922,7 @@ onUnmounted(() => {
               <option value="">{{ __t('ui.settings', '使用角色最近的会话') }}</option>
               <option v-for="thread in scheduledThreads" :key="thread.id" :value="thread.id">
                 {{ threadDisplayName(thread) }} ·
-                {{
-                  thread.interactionMode === 'minimal'
-                    ? __t('ui.settings', '极简')
-                    : thread.interactionMode === 'chat'
-                      ? __t('ui.settings', '聊天')
-                      : __t('ui.settings', '工作')
-                }}
+                {{ interactionModeLabel(thread.interactionMode) }}
               </option>
             </select>
           </label>

@@ -348,7 +348,7 @@ surface.upsert-node / surface.patch-node / surface.commit / surface.fail / surfa
 - **输入栏工具轨与 Skills**（`InputBar.vue`、`input-toolbar.css`、`ThreadSkillControls.vue`、`ThreadExperiences.vue`）：
   - 入口统一使用 `input-tool-trigger` 机械分仓键帽样式；左侧会话设置、Skills 与会话工具采用「色块徽标仓 + 标签计数」双仓键帽，末尾为指令与添加文件；右侧承载角色主会话「生活经历」（`ThreadExperiences.vue`，展开右侧抽屉时自动收起输入栏弹层）、会话心流与像素切角晶环上下文容量指示器（默认展示顺时针占用晶环与百分比，悬停/聚焦显示精确现用／上限 Token 与轮次），紧接语音与发送主键帽；仅据点群聊在输入框上方保留房间与成员状态条。紧凑布局收敛为等宽图标键帽，移动布局扩大触控热区。
   - 会话工具弹窗按「已启用系统协议项 → 普通启用项 → 关闭项（含模式未开放项）」分组，组内按 `packageId` 聚合同包工具并按函数名排序，开关变化即时重排且搜索保持排序顺序。
-  - `ThreadSkillControls.vue` 提供本会话 Skills 勾选、搜索与一键全关，保存期间锁定发送与冲突配置操作，极简模式暂停生效但保留选择（契约见 [M02](./M02_CAPABILITY_GATE.md#32-会话-skills)）。
+  - `ThreadSkillControls.vue` 提供本会话 Skills 勾选、搜索与一键全关，保存期间锁定发送与冲突配置操作，单聊与极简模式暂停使用 Skills 并保留选择（契约见 [M02](./M02_CAPABILITY_GATE.md#32-会话-skills)）。
 - **Diff 预览与正文排版**：文件写入与编辑折叠栏与展开视图共用一次预览计算，参数流按 `75ms` 合并更新并在结束时对齐真实执行统计（支持读取引用、行范围与批量步骤；旧文不可用时删除数标为待确认）；折叠释放 Diff 轨道、后台暂停解析、长文件保持窗口化渲染。Markdown 正文行距 `1.9`（段落/标题/引用/列表各自留白，流式分块间保留同节奏且空块不占位），工具轨迹与原生思考宽度为正文的 `96%`（窄屏铺满）。
   - `ToolCardEdit.vue → FileDiffView.vue` 在展开且活跃时按需加载 `@pierre/diffs`，使用统一差异、语法高亮与行虚拟化。`fileDiffPatch.ts` 将已有预览行转为补丁片段，保留旧／新行号与批量步骤边界，统计与执行状态来自原有预览及后端结果。模块加载、补丁解析或行号数据不适配时，插槽承载原有窗口化差异行。隐藏详情会回收实例和观察器，主题变量与 `data-theme` 连接 Shadow DOM 中的字体、配色及明暗主题。
 

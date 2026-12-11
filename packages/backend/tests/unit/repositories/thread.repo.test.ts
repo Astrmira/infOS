@@ -16,6 +16,17 @@ describe('ThreadRepository 最近会话用途隔离', () => {
 
   afterEach(() => closeDrizzleConnection(db))
 
+  it('主会话保存单聊后，同角色新侧会话继承，切回聊天只修改当前会话', async () => {
+    const service = new ThreadService(new ThreadRepository(db))
+    const main = await service.getMainThread('pero')
+    await service.updateInteractionMode(main.id, 'solo')
+    const side = await service.createThread({ agentId: 'pero', channel: 'desktop' })
+    expect(side).toMatchObject({ threadKind: 'side', interactionMode: 'solo' })
+    await service.updateInteractionMode(side.id, 'chat')
+    expect(await service.getThread(main.id)).toMatchObject({ interactionMode: 'solo' })
+    expect(await service.getThread(side.id)).toMatchObject({ interactionMode: 'chat' })
+  })
+
   it('按消息条数读取正式聊天，在数量截取前排除工具、系统和已删除消息', async () => {
     sqlite.exec(`
       INSERT INTO threads (id, agent_id, channel, thread_kind) VALUES ('count-main', 'pero', 'desktop', 'main');

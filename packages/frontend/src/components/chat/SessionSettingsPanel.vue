@@ -9,7 +9,8 @@ import { t as __t } from '../../i18n/index'
  * 本组件只发出意图，避免同一状态出现两份写入逻辑。
  */
 import { computed, ref, watch } from 'vue'
-import type { ExecutionMode, InteractionMode, ThreadModelSettings } from '@infos/shared'
+import { INTERACTION_MODES, resolveInteractionMode, type ExecutionMode, type InteractionMode, type ThreadModelSettings } from '@infos/shared'
+import { interactionModeLabel } from '../../utils/threadPresentation'
 import { useExecutionLevels } from '../../composables/chat/useExecutionLevels'
 import PixelIcon from '../pixel/PixelIcon.vue'
 import InputBarFoldout from './InputBarFoldout.vue'
@@ -82,38 +83,27 @@ const modelSettings = ref<ThreadModelSettings | null>(null)
 const debug = ref({ enabled: false, busy: false })
 const resetSpin = ref(false)
 
-const modeOptions = computed(() => [
-  {
-    value: 'minimal' as const,
-    label: __t('ui.chat', '极简'),
-    icon: 'leaf',
-    title: __t('ui.chat', '极简模式：心流、完成任务与主会话发言'),
-    detail: __t('ui.input-controls', '仅保留基础对话工具'),
-  },
-  {
-    value: 'chat' as const,
-    label: __t('ui.chat', '聊天'),
-    icon: 'chat',
-    title: __t('ui.chat', '聊天模式'),
-    detail: __t('ui.input-controls', '自然交流与角色互动'),
-  },
-  {
-    value: 'work' as const,
-    label: __t('ui.chat', '工作'),
-    icon: 'tool',
-    title: __t('ui.chat', '工作模式'),
-    detail: __t('ui.input-controls', '使用工具处理任务'),
-  },
-])
-const shownMode = computed(() => props.pendingInteractionMode ?? props.interactionMode)
-const currentMode = computed(
-  () =>
-    modeOptions.value.find((option) => option.value === shownMode.value) ?? modeOptions.value[1]!,
-)
+const modeDetails = {
+  solo: { icon: 'heart', hint: '仅开放「完成任务」' },
+  minimal: { icon: 'leaf', hint: '仅保留基础对话工具' },
+  chat: { icon: 'chat', hint: '自然交流与角色互动' },
+  work: { icon: 'tool', hint: '使用工具处理任务' },
+} satisfies Record<InteractionMode, { icon: string; hint: string }>
+const modeOptions = computed(() => INTERACTION_MODES.map(value => ({
+  value,
+  icon: modeDetails[value].icon,
+  label: interactionModeLabel(value),
+  title: value === 'minimal'
+    ? __t('ui.chat', '极简模式：心流、完成任务与主会话发言')
+    : interactionModeLabel(value, 'full'),
+  detail: __t('ui.input-controls', modeDetails[value].hint),
+})))
+const shownMode = computed(() => resolveInteractionMode(props.pendingInteractionMode ?? props.interactionMode, 'chat'))
+const currentLabel = computed(() => interactionModeLabel(shownMode.value))
 const modeStatusLabel = computed(() =>
   __t('ui.chat', '{0}{1}模式', [
     props.modeBusy ? __t('ui.chat', '正在切换为') : __t('ui.chat', '当前为'),
-    currentMode.value.label,
+    currentLabel.value,
   ]),
 )
 
@@ -136,7 +126,7 @@ const triggerHint = computed(() =>
     ? __t('ui.input-controls', '执行权限已放开：{0}', [
         executionLevels.value[executionIndex.value]!.label,
       ])
-    : [__t('ui.input-controls', '会话设置'), currentMode.value.label, modelName.value].join(' · '),
+    : [__t('ui.input-controls', '会话设置'), currentLabel.value, modelName.value].join(' · '),
 )
 const resetDisabled = computed(() => props.modeDisabled || props.modelDisabled)
 
@@ -172,7 +162,7 @@ defineExpose({ close: (restoreFocus = false) => foldout.value?.close(restoreFocu
   <InputBarFoldout
     ref="foldout"
     class="session-settings-entry"
-    :label="currentMode.label"
+    :label="currentLabel"
     :title="__t('ui.input-controls', '会话设置')"
     :hint="triggerHint"
     icon="settings"
@@ -191,11 +181,11 @@ defineExpose({ close: (restoreFocus = false) => foldout.value?.close(restoreFocu
         :class="{ 'is-warn': executionRaised }"
         aria-hidden="true"
       >
-        <PixelIcon :name="currentMode.icon" size="xs" />
+        <PixelIcon :name="modeDetails[shownMode].icon" size="xs" />
       </span>
       <span v-if="!compact" class="session-trigger__copy">
         <span class="session-trigger__mode" :class="{ 'is-warn': executionRaised }" data-session-mode>
-          {{ currentMode.label }}
+          {{ currentLabel }}
         </span>
         <span class="session-trigger__model" data-session-model>{{ modelName }}</span>
       </span>

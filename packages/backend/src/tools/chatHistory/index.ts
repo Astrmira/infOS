@@ -36,7 +36,7 @@ export const searchChatHistoryTool: BuiltinTool = {
     const denied = () => toolFailure('CHAT_HISTORY_SCOPE', t('server.tools', '请在当前角色的有效私聊中查询；跨会话查询须在主会话引用用户本轮的明确请求。'))
     if (ctx.channel !== 'desktop' || ctx.taskId || ctx.realmId ||
       (ctx.capabilityScope && ctx.capabilityScope !== 'default') ||
-      ctx.generation === undefined || ctx.interactionMode === 'minimal') return denied()
+      ctx.generation === undefined || ctx.interactionMode === 'minimal' || ctx.interactionMode === 'solo') return denied()
     const input = inputSchema.safeParse(args)
     if (!input.success) return toolFailure('CHAT_HISTORY_ARGUMENTS', t('server.tools', '请提供关键词、单日或有效的起止日期，并核对查询范围。'))
     if (input.data.scope === 'agent' && ctx.requestedBy !== 'user') return denied()

@@ -1,5 +1,5 @@
 import type { InteractionMode } from '@infos/shared'
-import { resolveExecutionMode, type ExecutionMode } from '@infos/shared'
+import { resolveExecutionMode, resolveInteractionMode, type ExecutionMode } from '@infos/shared'
 import type { ThreadChannel, ThreadPurpose, ThreadRepository } from '../../repositories/thread.repo'
 
 /** 新会话可继承的会话设置。 */
@@ -28,10 +28,7 @@ export function inheritThreadSettings(previous: {
     Boolean(previous.autoExecuteTools),
   )
   return {
-    interactionMode:
-      previous.interactionMode === 'minimal' || previous.interactionMode === 'work'
-        ? previous.interactionMode
-        : 'chat',
+    interactionMode: resolveInteractionMode(previous.interactionMode, 'chat'),
     executionMode:
       executionMode === 'manual' || executionMode === 'auto' ? executionMode : 'manual',
     modelConfigId: previous.modelConfigId ?? null,

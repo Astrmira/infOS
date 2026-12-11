@@ -41,4 +41,16 @@ describe('完成工具的场景边界', () => {
     expect(await finishTaskTool.execute({ participation: { state: 'listening' } }, { ...ctx, channel: 'group', sceneRoomId: 'living' }))
       .toMatchObject({ ok: true })
   })
+
+  it('单聊主会话保留连续会话身份，完成工具仍要求并交付回复正文', async () => {
+    const ctx = {
+      agentId: 'pero', sessionId: 'main', threadId: 'main', channel: 'desktop', source: 'desktop',
+      interactionMode: 'solo' as const,
+      conversation: {
+        assertCurrent() {}, publish: async () => ({ messageId: 1 }), wait: async () => [], resolve: async () => {},
+      },
+    }
+    expect(await finishTaskTool.execute({}, ctx)).toMatchObject({ ok: false, error: { code: 'FINISH_TASK_NO_REPLY' } })
+    expect(await finishTaskTool.execute({ reply: '我在。' }, ctx)).toMatchObject({ ok: true, output: expect.stringContaining('我在。') })
+  })
 })

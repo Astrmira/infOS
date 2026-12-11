@@ -54,6 +54,7 @@ export function isToolAllowedInInteractionMode(
   registry: ToolRegistry,
   threadKind?: 'main' | 'side',
 ): boolean {
+  if (mode === 'solo') return name === 'finish_task'
   if (!isMemoryToolAllowed(name, 'main')) return false
   if (name === 'document' || name === 'runtime_debug' || registry.isRuntimeScoped(name))
     return mode === 'work'

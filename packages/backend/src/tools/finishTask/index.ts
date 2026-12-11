@@ -198,9 +198,9 @@ export const finishTaskTool: BuiltinTool = {
         return toolFailure('STRONGHOLD_PARTICIPATION_INVALID', __t('server.tools', '请在据点提供有效的参与状态和发言目的。'))
       }
     }
-    // 主线可以先独立发表消息，再结算执行；侧线和任务继续校验交付正文。
+    // 单聊通过完成工具交付时也需要正文；支持连续发言的主线可以单独结算。
     const reply = typeof args.reply === 'string' ? args.reply.trim() : ''
-    if (!reply && !ctx.conversation && ctx.channel !== 'group') {
+    if (!reply && ctx.channel !== 'group' && (!ctx.conversation || ctx.interactionMode === 'solo')) {
       logger.warn(__t('logs.tools', 'finish_task 缺少必填参数 reply (agent={0})', [ctx.agentId]))
       return toolFailure(
         'FINISH_TASK_NO_REPLY',

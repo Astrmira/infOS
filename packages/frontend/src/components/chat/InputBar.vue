@@ -9,8 +9,10 @@ import { t as __t } from '../../i18n/index'
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ConversationQueueItem, InteractionMode, ThreadModelSettings } from '@infos/shared'
+import { interactionModeLabel } from '../../utils/threadPresentation'
 import {
   EXECUTION_MODE_OPTIONS,
+  allowsSessionSkills,
   resolveExecutionMode,
   type ExecutionMode,
   MAX_ATTACHMENT_UPLOAD_BYTES,
@@ -1962,7 +1964,7 @@ defineExpose({
           ref="skillControls"
           :thread-id="threadStore.threadId"
           :compact="compact || isMobile"
-          :disabled="modeSwitchDisabled || modeSaving || modelSettingsBusy || threadStore.interactionMode === 'minimal'"
+          :disabled="modeSwitchDisabled || modeSaving || modelSettingsBusy || !allowsSessionSkills(threadStore.interactionMode)"
           @open="onFoldoutOpened"
           @busy="skillSettingsBusy = $event"
           @changed="scheduleTokenBudgetRefresh"
@@ -2316,13 +2318,7 @@ defineExpose({
             <strong>{{ __t('ui.chat', '本会话工具') }}</strong>
             <span>
               {{ channelLabel }} ·
-              {{
-                threadStore.interactionMode === 'minimal'
-                  ? __t('ui.chat', '极简模式')
-                  : threadStore.interactionMode === 'chat'
-                    ? __t('ui.chat', '聊天模式')
-                    : __t('ui.chat', '工作模式')
-              }}
+              {{ interactionModeLabel(threadStore.interactionMode, 'full') }}
             </span>
           </div>
           <b>{{ enabledToolCount }}/{{ availableToolCount }} {{ __t('ui.chat', '启用') }}</b>

@@ -11,7 +11,16 @@
 export type ThreadChannel = 'desktop' | 'group'
 
 /** Thread 的交互能力模式，与通道和工具审批设置相互独立。 */
-export type InteractionMode = 'minimal' | 'chat' | 'work'
+export const INTERACTION_MODES = ['solo', 'minimal', 'chat', 'work'] as const
+export type InteractionMode = (typeof INTERACTION_MODES)[number]
+
+export function resolveInteractionMode(value: unknown, fallback: InteractionMode): InteractionMode {
+  return INTERACTION_MODES.find((mode) => mode === value) ?? fallback
+}
+
+export function allowsSessionSkills(mode: InteractionMode): boolean {
+  return mode === 'chat' || mode === 'work'
+}
 
 /** API 统一响应格式 */
 export interface ApiResponse<T = unknown> {

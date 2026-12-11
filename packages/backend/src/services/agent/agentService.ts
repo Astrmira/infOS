@@ -269,8 +269,9 @@ export class AgentService {
     const capabilitySessionId = params.executionId ?? params.threadId
     const thread = await this.deps.threadService?.getThread(params.threadId)
     const interactionMode = channel === 'group' ? 'work' : params.interactionMode ?? thread?.interactionMode ?? 'work'
+    const continuousTools = !!params.conversation && interactionMode !== 'solo'
     const finishScope = {
-      channel, sceneRoomId: params.sceneRoomId, main: thread?.threadKind === 'main', continuous: !!params.conversation,
+      channel, sceneRoomId: params.sceneRoomId, main: thread?.threadKind === 'main', continuous: continuousTools,
       taskId: params.taskId, realmId: params.realmId,
     }
     const tools = params.capabilityScope === 'perception' ? [] : this.deps.getToolDefinitions?.(
@@ -282,7 +283,7 @@ export class AgentService {
       capabilitySessionId,
       interactionMode,
       thread?.enabledSkills ?? [],
-    )?.filter((tool) => isMemoryToolAllowed(tool.name, thread?.threadKind) && (tool.name !== 'conversation' || !!params.conversation) &&
+    )?.filter((tool) => isMemoryToolAllowed(tool.name, thread?.threadKind) && (tool.name !== 'conversation' || continuousTools) &&
       (tool.name !== 'ask_user' || !params.conversation) &&
       (tool.name !== 'clear_work_context' || !!params.workContextBase) &&
       (tool.name !== 'search_chat_history' || (thread?.purpose === 'conversation' && !params.taskId && !params.realmId)))
@@ -497,7 +498,7 @@ export class AgentService {
       input.disabledTools,
     )
     const thread = await this.deps.threadService?.getThread(input.threadId)
-    const continuous = thread?.threadKind === 'main' && input.channel === 'desktop'
+    const continuous = thread?.threadKind === 'main' && input.channel === 'desktop' && input.interactionMode !== 'solo'
     let tools = initialReActTools(
       this.deps.getToolDefinitions?.(
         input.agentId,
@@ -514,7 +515,7 @@ export class AgentService {
         .map(tool => scopeFinishTask(tool, { channel: input.channel, main: thread?.threadKind === 'main', continuous })) ?? [],
       false,
       messages,
-      continuous || input.interactionMode === 'work' || input.interactionMode === 'minimal',
+      continuous || input.interactionMode !== 'chat',
       capability.residentTools,
     )
     if (this.deps.resolveToolDefinitions)

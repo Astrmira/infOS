@@ -29,6 +29,26 @@ function createRegistry() {
 }
 
 describe('RegistryToolExecutor', () => {
+  it.each(['main', 'side'] as const)('单聊 %s 只执行完成工具，即使调用方请求工作权限', async (threadKind) => {
+    const registry = new ToolRegistry()
+    const handler = vi.fn(async () => '已处理')
+    const names = ['finish_task', 'conversation', 'update_flow_state', 'run_script', 'read_file', 'custom_tool']
+    for (const name of names)
+      registry.register({ name, description: '对话工具', parameters: {} }, handler, ['desktop'], { chatEnabled: true })
+    const executor = new RegistryToolExecutor(registry)
+    executor.setThreadPolicyResolver(async () => ({
+      agentId: 'pero', threadKind, generation: 1, status: 'active', interactionMode: 'solo', disabledTools: [],
+    }))
+    for (const name of names) {
+      const result = await executor.execute(name, { reply: '收到' }, 'desktop', {
+        agentId: 'pero', threadId: 'solo-thread', generation: 1, interactionMode: 'work',
+      })
+      expect(result.isError, name).toBe(name !== 'finish_task')
+    }
+    expect(handler).toHaveBeenCalledOnce()
+    expect(handler).toHaveBeenCalledWith({ reply: '收到' }, expect.objectContaining({ interactionMode: 'solo' }))
+  })
+
   it.each([
     'conversation',
     'take_screenshot',

@@ -270,6 +270,22 @@ describe('ChatRouter', () => {
     expect((await request()).status).toBe(409)
     expect(ctx.threadService.updateEnabledSkills).not.toHaveBeenCalled()
   })
+  it.each(['main', 'side'])('单聊模式在 %s 会话的工具清单中仅启用完成任务', async (threadKind) => {
+    const ctx = createCtx()
+    const names = ['conversation', 'update_flow_state', 'finish_task', 'web_search', 'run_script']
+    ctx.toolRegistry.getDefinitions.mockReturnValue(names.map(name => ({ name, description: name })))
+    ctx.capabilityGate.resolve.mockReturnValue({ allowedTools: new Set(names) })
+    ctx.threadService.getThread.mockResolvedValue({ ...createThread(), threadKind, interactionMode: 'solo' })
+    const router = createChatRouter(ctx as never)
+    const response = await router.request('/threads/t1/interaction-mode', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ interactionMode: 'solo' }),
+    })
+    expect(response.status).toBe(200)
+    expect(ctx.threadService.updateInteractionMode).toHaveBeenCalledWith('t1', 'solo')
+    const { data } = await response.json() as { data: { tools: { name: string; enabled: boolean }[] } }
+    expect(data.tools.filter(tool => tool.enabled).map(tool => tool.name)).toEqual(['finish_task'])
+  })
+
   it('切换非工作模式、清除整条会话及删除历史均撤销当前调试', async () => {
     const ctx = createCtx()
     const router = createChatRouter(ctx as never)

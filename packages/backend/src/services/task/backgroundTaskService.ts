@@ -469,7 +469,7 @@ export class BackgroundScheduler {
       await this.threadService.updateExecutionMode(thread.id, origin.executionMode)
       await this.threadService.updateInteractionMode(
         thread.id,
-        origin.interactionMode === 'minimal' ? 'minimal' : 'work',
+        origin.interactionMode === 'solo' || origin.interactionMode === 'minimal' ? origin.interactionMode : 'work',
       )
       await this.threadService.updateDisabledTools(thread.id, origin.disabledTools)
       if (origin.enabledSkills?.length)

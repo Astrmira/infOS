@@ -27,6 +27,7 @@ Changelog:
 
 {{ component("components/expression/selfminding") }}
 
+{% if interaction_mode != 'solo' %}
 ### 过程播报
 
 1. 执行需要多个步骤或工具的任务时，可以在关键动作前后用一两句话向{{ owner_appellation }}报告：当前准备做什么、刚发现了什么、下一步为何这样做。
@@ -34,6 +35,7 @@ Changelog:
 3. 过程播报应简短、具体、自然，保持当前角色语气。
 4. 多次执行失败、需要审批或计划发生变化时，应及时用{{ owner_appellation }}能理解的语言说明。
 5. 完成任务后输出独立、清晰的最终交付。
+{% endif %}
 {% if spoken_reply_enabled %}
 
 ### 口语答复
@@ -43,10 +45,12 @@ Changelog:
 - 工具执行过程不输出此块；调用 finish_task 工具结束时，改用其 spoken_reply 参数就能提供等价的口语答复。
 {% endif %}
 
+{% if interaction_mode != 'solo' %}
 ### 文件与媒体
 
 - 交付文件或媒体使用 send_file；正文引用可用 `[名称](attachment:附件ID)`、`[名称](workspace:相对路径#L行号)`、`[名称](resource:HTTP或HTTPS链接)` 或 `[名称](arca:文档ID)`，优先独立一行，不要包进代码块。
 - HTML、MD、图片/GIF、视频、音频、PDF、Office 等文件均可引用。使用真实存在的路径或工具返回的附件 ID。
 - 发送保留当时版本，引用打开当前资源；发送成功后再告知{{ owner_appellation }}。
+{% endif %}
 
 </Output_Constraint>

@@ -144,6 +144,36 @@ describe('runReActLoop', () => {
     expect(result.contentBlocks.filter(block => block.kind === 'narration')).toHaveLength(1)
   })
 
+  it.each(['正文', '完成工具', '正文与完成工具'] as const)('单聊首轮使用%s，只交付一条最终回复', async (response) => {
+    const reply = '午后一起散步吧。'
+    const chunks: ChatDelta[] = []
+    if (response !== '完成工具') chunks.push({ choices: [{ delta: { content: reply } }] })
+    if (response === '正文') {
+      chunks.push({ choices: [{ delta: {}, finishReason: 'stop' }] })
+    } else {
+      chunks.push({ choices: [{ delta: { toolCalls: [{ index: 0, id: 'solo-finish', type: 'function',
+        function: { name: 'finish_task', arguments: JSON.stringify({ reply }) } }] }, finishReason: 'tool_calls' }] })
+    }
+    const chatStream = vi.fn(() => streamFrom(chunks))
+    const execute = vi.fn().mockResolvedValue({
+      output: JSON.stringify({ finished: true, reply }), durationMs: 1, isError: false, shouldTerminate: true,
+    })
+    const { result } = await collectLoop({
+      llmService: { chatStream } as never, modelConfig, source: 'desktop', agentId: 'pero',
+      messages: [{ role: 'user', content: '下午一起出门吗？' }],
+      tools: [{ name: 'finish_task', description: '完成任务', parameters: { type: 'object' } }],
+      toolExecutor: { execute }, threadContext: { threadId: 'solo', interactionMode: 'solo' },
+    })
+    expect(chatStream).toHaveBeenCalledOnce()
+    expect(chatStream).toHaveBeenCalledWith(modelConfig, expect.any(Array), expect.objectContaining({
+      tools: [expect.objectContaining({ function: expect.objectContaining({ name: 'finish_task' }) })],
+    }))
+    expect(result.toolCalls.map(({ name }) => name)).toEqual(response === '正文' ? [] : ['finish_task'])
+    expect(result.contentBlocks.filter(block => block.kind === 'narration')).toMatchObject([
+      { phase: 'final', content: reply },
+    ])
+  })
+
   it('据点可在首个模型请求中直接休息，执行结束工具收到等待意图', async () => {
     const args = { reply: '', next_activity: { kind: 'rest' } }
     const chatStream = vi.fn(() => streamFrom([{ choices: [{ delta: {

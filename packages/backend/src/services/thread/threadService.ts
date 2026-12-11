@@ -21,7 +21,7 @@ import { t as __t } from '../../lib/i18n'
  */
 
 import type { InteractionMode, KernelExecutionDescriptor } from '@infos/shared'
-import { resolveExecutionMode, type ExecutionMode } from '@infos/shared'
+import { resolveExecutionMode, resolveInteractionMode, type ExecutionMode } from '@infos/shared'
 import type { ThreadRepository } from '../../repositories/thread.repo'
 import { type ThreadChannel, type ThreadPurpose } from '../../repositories/thread.repo'
 import type { AttachmentRepository } from '../../repositories/attachment.repo'
@@ -963,12 +963,7 @@ export class ThreadService {
       contextPolicy: (r.contextPolicy as string) ?? null,
       disabledTools: this.parseDisabledTools(r.disabledToolsJson),
       enabledSkills: this.parseDisabledTools(r.enabledSkillsJson),
-      interactionMode:
-        r.interactionMode === 'minimal'
-          ? 'minimal'
-          : r.interactionMode === 'chat'
-            ? 'chat'
-            : 'work',
+      interactionMode: resolveInteractionMode(r.interactionMode, 'work'),
       autoExecuteTools: Boolean(r.autoExecuteTools),
       executionMode: resolveExecutionMode(r.executionMode, Boolean(r.autoExecuteTools)),
       purpose: (r.purpose as string) ?? 'conversation',

@@ -64,7 +64,7 @@ export interface ExpressionSettings {
   handbookMaxChars: number
 }
 
-export type ExpressionPreviewMode = 'chat' | 'work' | 'minimal'
+export type { InteractionMode as ExpressionPreviewMode } from '@infos/shared'
 
 /** 实际编译后的消息和一份清单；清单的字段后端还在定，先原样显示。 */
 export interface ExpressionPreviewResult {

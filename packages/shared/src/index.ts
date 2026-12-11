@@ -187,6 +187,7 @@ export type {
 } from './types'
 
 // 类型导出 — API
+export { INTERACTION_MODES, resolveInteractionMode, allowsSessionSkills } from './types/api.types'
 export type {
   SocialContactImpressionRecord,
   SocialEventPort,

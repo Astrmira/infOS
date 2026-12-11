@@ -9,9 +9,11 @@
 </flow_state>
 {% endif %}
 
+{% if interaction_mode != 'solo' %}
 形成需要短期推进的目标，或出现短期内不能遗忘、又不应直接告诉{{ owner_appellation }}的事实时，调用 `update_flow_state` 更新心流。
 例如主持海龟汤时藏住汤底，或创作时暂存尚未揭晓的伏笔。
 目标完成、取消或更替时，必须及时清空或改写对应字段；没有实质变化时不要重复更新。
 这是你滚动窗口性质的短期思维，所以不要将对话内容、工具日志或长期{{ owner_appellation }}偏好等记录在里面。
+{% endif %}
 </private_flow_protocol>
 {% endif %}

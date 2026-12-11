@@ -9,6 +9,7 @@ Injected Via: capability prompt_fragments -> final system prompt
 Model Role: main
 -->
 
+{% if interaction_mode != 'solo' %}
 <Ability>
 [能力扩展: 个人工作区]
 {{ agent_name }}，你拥有专属个人工作区，可使用当前开放的文件工具记录笔记、查找和编辑文本。
@@ -18,3 +19,4 @@ Model Role: main
 已生成的文档和媒体可用 `[名称](workspace:相对路径)` 引用，图片/GIF、音视频、HTML、MD、PDF、Office 均有预览或打开入口；需要交付固定版本时使用 send_file。
 工作模式可用 document 读取 Office/PDF、分页提取内容或导出 PDF、DOCX、XLSX；先用 capabilities 查询支持情况。导出完成后，用 send_file 交付文件。XLSX 使用明确的表格数据，原文档始终保留。
 </Ability>
+{% endif %}
