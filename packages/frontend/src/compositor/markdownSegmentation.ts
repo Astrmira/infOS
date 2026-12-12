@@ -29,7 +29,9 @@ export class StreamMarkdownSegmenter {
     this.source = source
     this.committed = committed
     if (committed) {
-      this.result = segmentStreamMarkdown(source, this.nodeId, true)
+      // 已经冻结的段落沿用原对象，提交时只拆分尚未完成的尾部。
+      this.freeze(source.length)
+      this.result = this.blocks
       return this.result
     }
     let newline: number
@@ -41,8 +43,11 @@ export class StreamMarkdownSegmenter {
       if (this.mathFence) this.mathFence = updateMathFence(line, this.mathFence)
       else if (marker) {
         if (!this.fence) this.fence = marker[1]!
-        else if (marker[1]![0] === this.fence[0] && marker[1]!.length >= this.fence.length) {
+        else if (marker[1]![0] === this.fence[0] && marker[1]!.length >= this.fence.length &&
+            !line.slice(marker[0].length).trim()) {
           this.fence = ''
+          // 代码围栏已完整闭合，可以立即高亮，无须等待下一段。
+          this.boundary = end
           boundary = true
         }
       } else if (!this.fence) {
@@ -52,15 +57,7 @@ export class StreamMarkdownSegmenter {
       }
       if (boundary) {
         // 保留最近一个完整段落，列表、引用和未闭合结构继续留在尾部。
-        if (this.boundary > this.cutoff) {
-          let cursor = this.cutoff
-          for (const range of splitStableRanges(source.slice(this.cutoff, this.boundary))) {
-            const start = cursor
-            cursor += range.length
-            this.blocks.push(makeBlock(range, this.nodeId, start, cursor))
-          }
-          this.cutoff = this.boundary
-        }
+        this.freeze(this.boundary)
         this.boundary = end
       }
       this.lineStart = end
@@ -76,6 +73,15 @@ export class StreamMarkdownSegmenter {
         stable: false,
       })
     return this.result
+  }
+
+  private freeze(end: number): void {
+    if (end <= this.cutoff) return
+    for (const range of splitStableRanges(this.source.slice(this.cutoff, end))) {
+      const start = this.cutoff
+      this.cutoff += range.length
+      this.blocks.push(makeBlock(range, this.nodeId, start, this.cutoff))
+    }
   }
 
   private reset(): void {
@@ -115,24 +121,7 @@ export function segmentStreamMarkdown(
   nodeId: SurfaceNodeId,
   committed = false,
 ): MarkdownRenderBlock[] {
-  if (!source) return []
-  const cutoff = committed ? source.length : findStableCutoff(source)
-  const blocks: MarkdownRenderBlock[] = []
-  let cursor = 0
-  for (const range of splitStableRanges(source.slice(0, cutoff))) {
-    const start = cursor
-    cursor += range.length
-    blocks.push(makeBlock(range, nodeId, start, cursor))
-  }
-  if (cutoff < source.length) {
-    blocks.push({
-      id: `${nodeId}:tail`,
-      kind: 'markdown',
-      source: source.slice(cutoff),
-      stable: false,
-    })
-  }
-  return blocks
+  return new StreamMarkdownSegmenter(nodeId).update(source, committed)
 }
 
 function updateHtmlDepth(line: string, depth: number): number {
@@ -155,34 +144,6 @@ function updateMathFence(line: string, fence: string): string {
   return ''
 }
 
-function findStableCutoff(source: string): number {
-  const boundaries: number[] = []
-  let fence: { marker: string; start: number } | null = null
-  let htmlDepth = 0
-  let mathFence = ''
-  let offset = 0
-  for (const line of source.split(/(?<=\n)/)) {
-    const marker = line.match(/^[ \t]{0,3}(`{3,}|~{3,})/)
-    if (mathFence) mathFence = updateMathFence(line, mathFence)
-    else if (marker) {
-      if (!fence) fence = { marker: marker[1]!, start: offset }
-      else if (marker[1]![0] === fence.marker[0] && marker[1]!.length >= fence.marker.length) {
-        fence = null
-        boundaries.push(offset + line.length)
-      }
-    } else if (!fence) {
-      htmlDepth = updateHtmlDepth(line, htmlDepth)
-      mathFence = updateMathFence(line, '')
-      if (!mathFence && htmlDepth === 0 && /^[ \t]*\r?\n$/.test(line)) {
-        boundaries.push(offset + line.length)
-      }
-    }
-    offset += line.length
-  }
-  if (boundaries.length <= 1) return 0
-  return boundaries[boundaries.length - 2]!
-}
-
 function splitStableRanges(source: string): string[] {
   if (!source) return []
   const ranges: string[] = []
@@ -203,7 +164,8 @@ function splitStableRanges(source: string): string[] {
       marker &&
       fenceStart >= 0 &&
       marker[1]![0] === fenceMarker[0] &&
-      marker[1]!.length >= fenceMarker.length
+      marker[1]!.length >= fenceMarker.length &&
+      !line.slice(marker[0].length).trim()
     ) {
       const end = offset + line.length
       if (fenceStart > cursor) ranges.push(source.slice(cursor, fenceStart))

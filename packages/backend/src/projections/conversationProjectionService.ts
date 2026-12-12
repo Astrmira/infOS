@@ -77,12 +77,13 @@ export class ConversationProjectionService {
     const thread = await this.threadService.getThread(threadId)
     if (!thread) throw new Error(`Conversation Projection 找不到 Thread: ${threadId}`)
     // 在提交事件抵达前，落盘的输入、原地编辑和过程记录撤下也应使旧缓存失效。
-    const cached = useCache ? this.cache.get(threadId) : undefined
+    const cached = beforeMessageId === undefined ? this.cache.get(threadId) : undefined
     const stamp = conversationHistoryVersion(thread)
-    if (cached && cached.stamp === stamp && cached.snapshot.threadGeneration === thread.generation) {
+    if (cached && cached.stamp === stamp && cached.snapshot.threadGeneration === thread.generation &&
+        (useCache || (!cached.snapshot.hasMoreBefore && thread.messageCount <= pageSize))) {
       this.cache.delete(threadId)
       this.cache.set(threadId, cached)
-      return cached.snapshot
+      return useCache ? cached.snapshot : { ...cached.snapshot, pageSize }
     }
     if (!useCache) return this.buildSnapshot(thread, pageSize, beforeMessageId)
     const ticket = Symbol()
@@ -147,6 +148,13 @@ export class ConversationProjectionService {
         message = { ...message, rawContent: String(trace.rawContent ?? '') }
       }
       const parsed = message.role === 'assistant' ? splitSpokenReply(message.content) : undefined
+      const resources = attachments.get(message.id) ?? []
+      if (message.role === 'user' && Array.isArray(metadata.attachments) && resources.length > 1) {
+        // 快照只决定顺序，附件是否仍然有效由绑定表决定。
+        const order = metadata.attachments.map(item => item?.id)
+        const position = (id: string) => order.includes(id) ? order.indexOf(id) : order.length
+        resources.sort((a, b) => position(a.id) - position(b.id))
+      }
       return {
         messageId: String(message.id),
         threadId: message.threadId,
@@ -173,7 +181,7 @@ export class ConversationProjectionService {
         generationStats: this.parseGenerationStats(metadata),
         contentBlocks: this.parseContentBlocks(metadata),
         toolCalls: this.parseToolCalls(metadata),
-        attachments: (attachments.get(message.id) ?? []).map((item) => ({
+        attachments: resources.map((item) => ({
           id: item.id,
           kind: item.kind,
           name: item.originalName,
@@ -304,6 +312,7 @@ export class ConversationProjectionService {
     const snapshot: ConversationProjectionSnapshot = {
       threadGeneration: thread.generation,
       historyRevision: thread.historyRevision,
+      historyVersion: conversationHistoryVersion(thread),
       protocolVersion: 1,
       threadId,
       principalId: thread.agentId,
@@ -332,6 +341,15 @@ export class ConversationProjectionService {
   recordQueueTerminal(snapshot: ConversationProjectionSnapshot, queueId: string, operationId: string): void {
     const cached = this.cache.get(snapshot.threadId)
     if (cached?.snapshot === snapshot) cached.terminal = { queueId, operationId }
+  }
+
+  /** 首屏可以比终态页更短，只有读取前后结算身份与历史版本均未改变，才能一并确认。 */
+  async getOpeningPage(thread: ProjectionThread, options: { beforeCursor?: string; pageSize?: number } = {}) {
+    const terminal = options.beforeCursor ? undefined : this.currentQueueTerminal(thread)
+    const projection = await this.getSnapshot(thread.id, options)
+    const terminalOperationId = terminal && projection.historyVersion === conversationHistoryVersion(thread) &&
+      this.currentQueueTerminal(thread) === terminal ? terminal : undefined
+    return { projection, terminalOperationId }
   }
 
   currentQueueTerminal(

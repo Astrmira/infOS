@@ -24,10 +24,11 @@ import { chatApi } from '../api/modules/chatApi'
 import { agentInputsApi } from '../api/modules/agentInputsApi'
 import { threadsApi } from '../api/modules/threadsApi'
 import { ApiError } from '../api/errors'
-import type { ThreadChannel, ThreadAttachmentInfo } from '../api/modules/threadsApi'
+import type { ThreadChannel, ThreadAttachmentInfo, ThreadInfo } from '../api/modules/threadsApi'
 import { logger } from '../lib/logger'
 import { useCompositorStore, type CompositorSurface } from './useCompositorStore'
 import { createPendingTurnTracker } from './threadPendingTurn'
+import { sameProjectionData } from '../compositor/projectionEquality'
 import { mainConversationTimeline } from './mainConversationTimeline'
 
 export interface RagFailureTrace {
@@ -165,9 +166,11 @@ export const useThreadStore = defineStore('thread', () => {
   const hasMoreHistory = ref(false)
   const historyCursor = ref<string | undefined>(undefined)
   const HISTORY_PAGE_SIZE = 60
+  const INITIAL_PAGE_SIZE = 24
 
   /** 历史记录加载错误 */
   const historyError = ref<string | null>(null)
+  const historyStamp = ref<string>()
 
   /**
    * 消息加载请求序号（非响应式）。
@@ -175,8 +178,11 @@ export const useThreadStore = defineStore('thread', () => {
    * 直接丢弃本次结果，避免快速切换会话时旧响应覆盖新会话（竞态防护，等价于任务系统的串行链锁）。
    */
   let loadGeneration = 0
+  let historyController: AbortController | undefined
   let olderRequest: symbol | undefined
   function invalidateHistoryReads(): number {
+    historyController?.abort()
+    historyController = undefined
     olderRequest = undefined
     isLoadingOlderHistory.value = false
     return ++loadGeneration
@@ -208,6 +214,7 @@ export const useThreadStore = defineStore('thread', () => {
     ragFailureTrace,
     ragProgressMessage,
     installLocalMessageSurface,
+    disposeLocalMessage: id => compositor.dispose(id),
   })
 
   // ── 动作 ──
@@ -237,9 +244,21 @@ export const useThreadStore = defineStore('thread', () => {
     messages.value = [...nextMessages]
   }
 
+  const sourceMessages = new WeakMap<ChatMessage, ConversationMessageProjection>()
+  function reuseMessage(current: ChatMessage | undefined, item: ConversationMessageProjection) {
+    if (current && current.revision === item.revision && current.content === item.content &&
+        sameProjectionData(sourceMessages.get(current), item)) {
+      sourceMessages.set(current, item)
+      return current
+    }
+    const message = fromProjection(item)
+    if (current?.ragFailureTrace) message.ragFailureTrace = current.ragFailureTrace
+    return message
+  }
+
   /** 将 Projection 消息映射为仅承担布局与业务操作的本地 Shell。 */
   function fromProjection(message: ConversationMessageProjection): ChatMessage {
-    return {
+    const shell: ChatMessage = {
       id: message.messageId,
       role: message.role,
       content: message.content,
@@ -272,6 +291,8 @@ export const useThreadStore = defineStore('thread', () => {
       outputTokens: message.outputTokens,
       isStreaming: false,
     }
+    sourceMessages.set(shell, message)
+    return shell
   }
 
   function isConversationExecution(surface: CompositorSurface, thread: string, agent: string): boolean {
@@ -367,6 +388,7 @@ export const useThreadStore = defineStore('thread', () => {
   }
 
   function writeThreadCache(entry: CachedThreadSnapshot): void {
+    if (entry.threadId === threadId.value) historyStamp.value = entry.projection.historyVersion
     threadSnapshotCache.delete(entry.threadId)
     threadSnapshotCache.set(entry.threadId, entry)
     while (threadSnapshotCache.size > THREAD_CACHE_LIMIT) {
@@ -448,6 +470,7 @@ export const useThreadStore = defineStore('thread', () => {
 
   function applyCachedSnapshot(cached: CachedThreadSnapshot): void {
     clearRenderKeys()
+    historyStamp.value = cached.projection.historyVersion
     threadId.value = cached.threadId
     threadKind.value = cached.threadKind
     canFork.value = cached.canFork
@@ -468,6 +491,8 @@ export const useThreadStore = defineStore('thread', () => {
     nextThreadId: string,
     currentAgentId: string,
     signal?: AbortSignal,
+    initial?: ConversationProjectionSnapshot & { thread: ThreadInfo; terminalOperationId?: string },
+    retryGeneration = true,
   ): Promise<ThreadLoadResult> {
     if (!nextThreadId || signal?.aborted) return { status: 'superseded' }
     let sameConversation = threadId.value === nextThreadId && agentId.value === currentAgentId
@@ -479,7 +504,10 @@ export const useThreadStore = defineStore('thread', () => {
     }
 
     const generation = invalidateHistoryReads()
-    if (!hydratedFromCache) {
+    const controller = new AbortController()
+    historyController = controller
+    const background = sameConversation && threadSnapshotCache.get(nextThreadId)?.threadGeneration === threadGeneration.value
+    if (!background) {
       navigationTarget.value =
         threadId.value !== nextThreadId || agentId.value !== currentAgentId
           ? { agentId: currentAgentId, threadId: nextThreadId }
@@ -499,17 +527,23 @@ export const useThreadStore = defineStore('thread', () => {
     }
     signal?.addEventListener('abort', abandon, { once: true })
     try {
-      const readSignal = signal && AbortSignal.any([signal, AbortSignal.timeout(15_000)])
-      const [threadResponse, projectionResponse] = await Promise.all([
-        threadsApi.get(nextThreadId, { page: 1, pageSize: 1, signal: readSignal }),
-        threadsApi.getProjection(nextThreadId, { pageSize: HISTORY_PAGE_SIZE, signal: readSignal }),
-      ])
+      const readSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
+      const page = initial ?? (await threadsApi.getProjection(nextThreadId, {
+        pageSize: sameConversation ? HISTORY_PAGE_SIZE : INITIAL_PAGE_SIZE,
+        signal: readSignal, includeThread: true,
+      })).data
       if (generation !== loadGeneration) return { status: 'superseded' }
-      const thread = threadResponse.data?.thread
-      const projection = projectionResponse.data
-      if (!thread || !projection) throw new Error('服务端未返回 Conversation Projection')
-      if (projection.threadGeneration !== undefined && projection.threadGeneration < thread.generation)
-        return loadThreadProjection(nextThreadId, currentAgentId, signal)
+      if (!page) throw new Error(__t('ui.chat', '会话数据不完整，请重新加载'))
+      const { thread: includedThread, terminalOperationId, ...projection } = page
+      // 新服务端随首页返回会话设置，兼容尚未更新的远程节点。
+      const thread = includedThread ??
+        (await threadsApi.get(nextThreadId, { page: 1, pageSize: 1, signal: readSignal })).data?.thread
+      if (generation !== loadGeneration) return { status: 'superseded' }
+      if (!thread) throw new Error(__t('ui.chat', '会话数据不完整，请重新加载'))
+      if (projection.threadGeneration !== undefined && projection.threadGeneration !== thread.generation) {
+        if (retryGeneration) return loadThreadProjection(nextThreadId, currentAgentId, signal, undefined, false)
+        throw new Error(__t('ui.chat', '会话版本发生变化，请重新加载'))
+      }
       if (thread.id !== nextThreadId || projection.threadId !== nextThreadId ||
           thread.agentId !== currentAgentId || projection.principalId !== currentAgentId) {
         threadSnapshotCache.delete(nextThreadId)
@@ -539,15 +573,10 @@ export const useThreadStore = defineStore('thread', () => {
         ? [...compositor.surfaces.values()].filter(surface => isConversationExecution(surface, thread.id, currentAgentId))
         : []
       const previous = sameConversation ? threadSnapshotCache.get(thread.id)?.projection : undefined
-      const cachedHead = previous && previous.generatedAt === projection.generatedAt &&
-        previous.revision === projection.revision && previous.historyRevision === projection.historyRevision
+      const cachedHead = previous
         ? new Map(messages.value.map(message => [message.id, message]))
         : undefined
-      const projected = projection.messages.map(item => {
-        const cached = cachedHead?.get(item.messageId)
-        if (cached && cached.revision === item.revision && cached.executionPending === item.executionPending && cached.content === item.content) return cached
-        return fromProjection(item)
-      })
+      const projected = projection.messages.map(item => reuseMessage(cachedHead?.get(item.messageId), item))
       const retained = sameConversation ? olderPrefix(projection, projected) : []
       const nextProjection = retained.length
         ? mergeProjectionForCache(previous, projection, new Set(retained.map(message => message.id)))
@@ -591,6 +620,8 @@ export const useThreadStore = defineStore('thread', () => {
         thread.agentId,
         sameConversation,
       )
+      if (terminalOperationId && !pending.length && !streamingMessageId.value)
+        terminalOperations.set(messages.value, terminalOperationId)
       return { status: 'loaded', threadId: thread.id }
     } catch (err) {
       if (generation !== loadGeneration) return { status: 'superseded' }
@@ -600,6 +631,7 @@ export const useThreadStore = defineStore('thread', () => {
       return { status: 'failed', error }
     } finally {
       signal?.removeEventListener('abort', abandon)
+      if (historyController === controller) historyController = undefined
       if (generation === loadGeneration) {
         isLoadingHistory.value = false
         navigationTarget.value = null
@@ -713,15 +745,22 @@ export const useThreadStore = defineStore('thread', () => {
           forgetThread(selected, currentAgentId)
           historyError.value = null
         }
-        const latest = (
-          await threadsApi.getLatest({ agentId: currentAgentId, channel: nextChannel })
-        ).data?.thread
+        const controller = new AbortController()
+        historyController = controller
+        const data = (await threadsApi.getLatest({
+          agentId: currentAgentId, channel: nextChannel, includeProjection: true,
+          projectionPageSize: INITIAL_PAGE_SIZE,
+        }, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])).finally(() => {
+          if (historyController === controller) historyController = undefined
+        })).data
+        const latest = data?.thread
         if (generation !== latestGeneration) return { status: 'superseded' }
         if (!latest) throw new Error('服务端未返回最近会话')
         if (latest.agentId !== currentAgentId) throw new Error('服务端返回了其他 Agent 的最新会话')
 
         channel.value = latest.channel || nextChannel
-        const result = await loadThreadProjection(latest.id, currentAgentId)
+        const result = await loadThreadProjection(latest.id, currentAgentId, undefined,
+          data?.projection ? { ...data.projection, thread: latest, terminalOperationId: data.terminalOperationId } : undefined)
         if (generation !== latestGeneration) return { status: 'superseded' }
         return result
       } catch (err) {
@@ -774,6 +813,7 @@ export const useThreadStore = defineStore('thread', () => {
     if (
       !threadId.value ||
       navigationTarget.value ||
+      historyController ||
       isLoadingHistory.value ||
       currentAgentId !== agentId.value
     )
@@ -801,21 +841,12 @@ export const useThreadStore = defineStore('thread', () => {
       await refreshCurrentThread(currentAgentId)
   }
 
-  function mergeProjectionMessages(
-    snapshot: import('@infos/shared').ConversationProjectionSnapshot,
-    terminal = false,
-  ): ChatMessage[] {
+  function mergeProjectionMessages(snapshot: ConversationProjectionSnapshot): ChatMessage[] {
     const existing = new Map<string, ChatMessage>(
       messages.value.map((message) => [message.id, message]),
     )
     const deleted = new Set(snapshot.deletedMessageIds ?? [])
-    const projected = snapshot.messages.map((item) => {
-      const current = existing.get(item.messageId)
-      if (!terminal && current && current.revision === item.revision && current.executionPending === item.executionPending) return current
-      const message = fromProjection(item)
-      if (current?.ragFailureTrace) message.ragFailureTrace = current.ragFailureTrace
-      return message
-    })
+    const projected = snapshot.messages.map(item => reuseMessage(existing.get(item.messageId), item))
     adoptPendingMessages(projected, false)
     const retained = olderPrefix(snapshot, projected)
     return [...retained, ...projected.filter(message => !deleted.has(message.id))]
@@ -945,7 +976,7 @@ export const useThreadStore = defineStore('thread', () => {
     const committedMessageId = frame.operation.type === 'surface.commit' ? frame.operation.message.messageId : undefined
     if (committedMessageId) inheritStreamingRenderKey(committedMessageId)
     compositor.mergeSnapshot(snapshot, true)
-    messages.value = mergeProjectionMessages(snapshot, true)
+    messages.value = mergeProjectionMessages(snapshot)
     if (committedMessageId && ragFailureTrace.value) {
       const failure = { ...ragFailureTrace.value }
       messages.value = messages.value.map((message) =>
@@ -1025,6 +1056,7 @@ export const useThreadStore = defineStore('thread', () => {
     messages.value = []
     clearRenderKeys()
     threadId.value = ''
+    historyStamp.value = undefined
     threadKind.value = 'side'
     canFork.value = false
     threadGeneration.value = 1
@@ -1094,7 +1126,8 @@ export const useThreadStore = defineStore('thread', () => {
     return () => {
       rollbackSurface?.()
       messages.value = messages.value.map((message) =>
-        message.id === id && message.content === newContent ? previousMessage : message,
+        message.id === id && message.content === newContent && message.revision === previousMessage.revision
+          ? previousMessage : message,
       )
     }
   }
@@ -1104,25 +1137,34 @@ export const useThreadStore = defineStore('thread', () => {
     newContent: string,
     expectedRevision?: number,
     origin?: { message: ChatMessage; occurrenceFromEnd: number },
+    attachmentIds?: string[],
   ) {
     const requestThread = threadId.value,
-      requestAgent = agentId.value
+      requestAgent = agentId.value,
+      generation = threadGeneration.value
     const target = await resolvePersistedMessage(id, origin)
-    if (threadId.value !== requestThread || agentId.value !== requestAgent)
+    if (threadId.value !== requestThread || agentId.value !== requestAgent || generation !== threadGeneration.value)
       throw new Error('会话已切换')
     const response = await chatApi.editMessage(
       requestThread,
       target.id,
       newContent,
       expectedRevision ?? target.revision,
+      attachmentIds,
     )
     if (!response.data) throw new Error('服务端未返回保存后的消息')
-    if (threadId.value === requestThread && agentId.value === requestAgent) {
+    if (threadId.value === requestThread && agentId.value === requestAgent && generation === threadGeneration.value) {
+      if (!navigationTarget.value) {
+        invalidateHistoryReads()
+        isLoadingHistory.value = false
+      }
       compositor.mergeSnapshot(response.data)
       const updated = new Map(response.data.messages.map((message) => [message.messageId, message]))
-      messages.value = messages.value.map((message) => {
+      const deleted = new Set(response.data.deletedMessageIds ?? [])
+      for (const messageId of deleted) compositor.dispose(`conversation-message:${messageId}`)
+      messages.value = messages.value.filter(message => !deleted.has(message.id)).map((message) => {
         const changed = updated.get(message.id)
-        return changed ? fromProjection(changed) : message
+        return changed ? reuseMessage(message, changed) : message
       })
       syncActiveThreadCache(response.data)
     } else {
@@ -1226,9 +1268,12 @@ export const useThreadStore = defineStore('thread', () => {
 
   /** 是否正在生成 (便捷 getter) */
   const isGenerating = computed(() => generationState.value !== 'idle')
+  let lastForegroundSync = 0
   const syncOnForeground = () => {
     compositor.flush()
-    if (document.hidden || isGenerating.value || isLoadingHistory.value || !threadId.value) return
+    if (document.hidden || isGenerating.value || isLoadingHistory.value || !threadId.value ||
+        historyController || Date.now() - lastForegroundSync < 10_000) return
+    lastForegroundSync = Date.now()
     void refreshCurrentThread()
   }
   const onThreadReset = (event: Event) => {
@@ -1237,7 +1282,7 @@ export const useThreadStore = defineStore('thread', () => {
     threadSnapshotCache.delete(data.threadId)
     compositor.invalidateThreadGeneration(data.threadId, data.generation)
     if (threadId.value !== data.threadId) return
-      if (data.generation < threadGeneration.value) return
+    if (data.generation < threadGeneration.value) return
     threadGeneration.value = data.generation
     generationState.value = 'idle'
     streamingMessageId.value = null
@@ -1246,7 +1291,6 @@ export const useThreadStore = defineStore('thread', () => {
   }
   if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     window.addEventListener('infos:conversation-rewound', onConversationRewound)
-    window.addEventListener('focus', syncOnForeground)
     window.addEventListener('infos:thread-reset', onThreadReset)
     window.addEventListener('online', syncOnForeground)
     window.addEventListener('pageshow', syncOnForeground)
@@ -1254,8 +1298,8 @@ export const useThreadStore = defineStore('thread', () => {
     window.addEventListener('infos:gateway-snapshot-required', syncOnForeground)
     document.addEventListener('visibilitychange', syncOnForeground)
     onScopeDispose(() => {
+      invalidateHistoryReads()
       window.removeEventListener('infos:conversation-rewound', onConversationRewound)
-      window.removeEventListener('focus', syncOnForeground)
       window.removeEventListener('infos:thread-reset', onThreadReset)
       window.removeEventListener('online', syncOnForeground)
       window.removeEventListener('pageshow', syncOnForeground)
@@ -1289,6 +1333,7 @@ export const useThreadStore = defineStore('thread', () => {
     isLoadingOlderHistory,
     hasMoreHistory,
     historyError,
+    historyStamp,
     installLocalMessageSurface,
     renderKey,
     beginPendingTurn,
@@ -1299,6 +1344,9 @@ export const useThreadStore = defineStore('thread', () => {
     applyProjection,
     applySurfaceFrame,
     hasAppliedTerminal,
+    hasHistoryVersion: (version: string) =>
+      !isLoadingHistory.value && !historyError.value &&
+      threadSnapshotCache.get(threadId.value)?.projection.historyVersion === version,
     setRagProgress,
     setRagFailure,
     finishStreaming,

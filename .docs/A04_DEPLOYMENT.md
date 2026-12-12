@@ -49,6 +49,8 @@ Electron 首次启动先显示本地透明开屏，并在同一窗口内选择�
 
 前端 Nginx 对 `assets/` 下带内容哈希的 JS、CSS、字体、图片和 WASM 返回一年不可变缓存；HTML 入口和固定文件名资源使用 `no-cache` 与 ETag，刷新时协商更新，确保更新后的入口能及时引用新模块。TTF、MJS、WASM、PDF CMap 等资源纳入静态规则。业务 API、预览与附件沿用各自鉴权和缓存策略，不启用共享业务响应缓存。
 
+`docker/nginx.conf` 使用 `infos_backend` 转发到 `backend:9120`。每个 Nginx 工作进程最多保留 32 条空闲 HTTP/1.1 上游连接，空闲超时 4 秒。普通请求清空上游 `Connection` 头，升级请求保留握手头，WebSocket 使用独立长连接。API 和 WebSocket 继续关闭响应缓冲。上述连接复用发生在前端容器与后端容器之间，公网传输仍受带宽、往返延迟和外层代理影响。
+
 Docker 前端镜像在前端构建后运行 `scripts/precompress-web-assets.mjs`，为压缩后确有收益的公开文本、字体及解码资源生成 gzip 副本；Nginx 通过 `gzip_static` 按请求协商发送，并设置 `Vary: Accept-Encoding`。未预压缩的响应仍可动态 gzip；原文件保留供未声明 gzip 的客户端使用；PNG、WOFF2 等已压缩格式跳过重复预压缩。
 
 主应用的后端静态入口及 `/applications/arca/`、`/applications/pictoria/` 共用 `StaticAssetService.response`（`packages/backend/src/services/system/staticAssetService.ts`），提供 ETag、Last-Modified、HEAD 和条件命中的 304（命中时不读取或传输文件正文）。固定文件名资源不使用 `immutable`，内容哈希资源允许长期复用。开发代理保留 `no-store` 以支持 HMR 与源码更新。
@@ -739,6 +741,8 @@ Asset Invocation
 | `INFOS_BACKEND_BIND` | Compose 业务与能力端口的宿主绑定地址，默认 `127.0.0.1` |
 
 ### 11.4 Docker 与 HTTPS
+
+Docker 前端在 `/api/attachments` 精确路径设置 `proxy_request_buffering off`，上传请求体随接收进度转发给后端。Nginx 请求上限为 101 MB，后端限制原件 100 MB 并另留 64 KiB 表单开销。后端仍在接收完整表单后处理原件。外层反向代理若启用请求缓冲，仍可能在转发前暂存整个文件。客户端上传、确认和取消规则见[输入附件与历史编辑](B12_MESSAGE_RESOURCES.md#输入附件与历史编辑)。
 
 Docker 保留现有 Nginx 同源 Web 入口，默认通过 `http://宿主机IP:3000` 访问，不再额外开 `9122`。Compose 默认仅将 Web 端口发布到外部网络，业务与能力端口绑定宿主回环地址；需要外部节点接入时再显式调整绑定与相应通道认证。
 

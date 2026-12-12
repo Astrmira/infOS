@@ -461,6 +461,8 @@ export interface StrongholdProjectionSnapshot {
 
 /** 从领域表重建的权威 Conversation 读模型快照。 */
 export interface ConversationProjectionSnapshot {
+  /** 投影所依据的持久历史版本，用于与队列通知核对。 */
+  historyVersion?: string
   /** 消息原地修改、撤下执行等历史改写会使已加载的旧页失效。 */
   historyRevision?: number
   /** 独立撤回的墓碑用于同步客户端已经加载的较早历史。 */

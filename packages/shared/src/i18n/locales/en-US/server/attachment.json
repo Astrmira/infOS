@@ -1,3 +1,6 @@
 {
+  "附件不可用或已被其他消息使用，请重新打开编辑": "An attachment is unavailable or already in use. Reopen the message to edit it.",
+  "修改附件需要提供消息修订号": "A message revision is required to change attachments.",
+  "消息已更新，请重新打开编辑后再保存": "The message changed. Reopen it before saving.",
   "图片列表：\n{0}": "picture list:\n{0}"
 }

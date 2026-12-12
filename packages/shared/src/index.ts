@@ -444,6 +444,7 @@ export type {
   QueuedConversationInput,
   ConversationQueueItem,
   ConversationQueueSnapshot,
+  ConversationQueueSync,
 } from './conversationQueue'
 export {
   WHOLESOME_MODE_KEY,

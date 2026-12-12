@@ -66,6 +66,31 @@ export class ConversationQueueRepository {
     return row ? this.dto(row) : undefined
   }
 
+  /** 仅取推送需要的版本与身份。复杂队列仍通知客户端读取完整快照。 */
+  syncState(threadId: string) {
+    const rows = this.db.select({
+      id: conversationThreads.id,
+      generation: conversationThreads.generation,
+      historyRevision: conversationThreads.historyRevision,
+      messageCount: conversationThreads.messageCount,
+      lastMessageAt: conversationThreads.lastMessageAt,
+      paused: threads.paused,
+      reason: threads.reason,
+      itemId: items.id,
+      state: items.state,
+      revision: items.revision,
+    }).from(conversationThreads)
+      .leftJoin(threads, eq(threads.threadId, conversationThreads.id))
+      .leftJoin(items, and(eq(items.threadId, conversationThreads.id), inArray(items.state, [...visibleStates, 'draft'])))
+      .where(and(eq(conversationThreads.id, threadId), eq(conversationThreads.status, 'active')))
+      .limit(2).all()
+    const row = rows[0]
+    if (!row || rows.length > 1 || row.paused || row.reason != null) return
+    if (row.state === null) return { thread: row, running: null }
+    if (row.state === 'running' && row.itemId && row.revision !== null)
+      return { thread: row, running: { id: row.itemId, revision: row.revision } }
+  }
+
   snapshot(threadId: string): ConversationQueueSnapshot {
     const thread = this.db.select().from(threads).where(eq(threads.threadId, threadId)).get()
     const entries = this.db

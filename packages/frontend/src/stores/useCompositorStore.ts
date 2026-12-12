@@ -6,6 +6,7 @@ import { t as __t } from '../i18n/index'
  * 调用方依赖这里的稳定契约，不直接耦合底层传输或运行时实现。
  */
 import { frontendPerformance } from '../compositor/performanceBaseline'
+import { sameProjectionData } from '../compositor/projectionEquality'
 import { defineStore } from 'pinia'
 import { shallowReactive, shallowRef, onScopeDispose } from 'vue'
 import type {
@@ -56,6 +57,7 @@ export interface CompositorInputSeat {
 /** Internal Surface Protocol 的客户端合成状态；不持有业务权威数据。 */
 export const useCompositorStore = defineStore('compositor', () => {
   const surfaces = shallowReactive(new Map<SurfaceId, CompositorSurface>())
+  const projected = new WeakMap<CompositorSurface, import('@infos/shared').SurfaceDescriptor>()
   const pinnedSurfaceIds = shallowReactive(new Set<SurfaceId>())
   const interactionSurfaceIds = shallowReactive(new Set<SurfaceId>())
 
@@ -117,7 +119,7 @@ export const useCompositorStore = defineStore('compositor', () => {
       invalidateThreadGeneration(frame.threadId, frame.threadGeneration)
     frameArrivals.set(frame.operationId, performance.now())
     // 帧大小只抽样，避免监控本身逐帧序列化大型终态快照。
-    if (++byteSample % 32 === 1)
+    if (!('snapshot' in frame.operation) && ++byteSample % 32 === 1)
       frontendPerformance.observe(
         'surface_frame_bytes',
         encoder.encode(JSON.stringify(frame)).byteLength,
@@ -160,6 +162,8 @@ export const useCompositorStore = defineStore('compositor', () => {
       const previous = surfaces.get(surfaceId)
       let surface = previous
       let operationIds = surface?.operationIds ?? new Set<string>()
+      // 只在同一批内复用本批首次追加所创建的节点，不能修改旧画面或协议对象。
+      const batch: { textNode?: SurfaceNode } = {}
       for (const frame of frames) {
         const arrival = frameArrivals.get(frame.operationId)
         if (arrival !== undefined) {
@@ -183,7 +187,7 @@ export const useCompositorStore = defineStore('compositor', () => {
           operationIds = new Set(surface.operationIds)
           surface = { ...surface, operationIds, nodes: [...surface.nodes] }
         }
-        surface = reduceFrame(surface, frame, operationIds)
+        surface = reduceFrame(surface, frame, operationIds, batch)
       }
       if (surface === previous) continue
       if (surface?.surfaceId !== surfaceId) removeSurface(surfaceId)
@@ -225,7 +229,13 @@ export const useCompositorStore = defineStore('compositor', () => {
   function replaceSnapshot(snapshot: import('@infos/shared').ConversationProjectionSnapshot): void {
     if (snapshot.threadGeneration !== undefined && snapshot.threadGeneration < (threadGenerations.get(snapshot.threadId) ?? 0)) return
     if (snapshot.threadGeneration !== undefined) invalidateThreadGeneration(snapshot.threadId, snapshot.threadGeneration)
-    replaceScope(`conversation:${snapshot.threadId}`, snapshot.surfaces)
+    flush()
+    const scopeId = `conversation:${snapshot.threadId}`
+    const incoming = new Set(snapshot.surfaces.map(surface => surface.surfaceId))
+    for (const [id, surface] of surfaces) {
+      if (surface.scopeId === scopeId && !incoming.has(id)) removeSurface(id)
+    }
+    mergeSnapshot(snapshot)
   }
 
   function mergeSnapshot(snapshot: import('@infos/shared').ConversationProjectionSnapshot, terminal = false): void {
@@ -243,13 +253,21 @@ export const useCompositorStore = defineStore('compositor', () => {
     }
     for (const descriptor of snapshot.surfaces) {
       const current = surfaces.get(descriptor.surfaceId)
-      if (!terminal && current?.revision === descriptor.revision) continue
-      storeSurface({
+      // 工具结算、附件和审批可能改变同修订内容，必须核对完整描述。
+      if (current && current.revision === descriptor.revision &&
+          current.generation === descriptor.generation &&
+          sameProjectionData(projected.get(current), descriptor)) {
+        projected.set(current, descriptor)
+        continue
+      }
+      const next = {
         ...descriptor,
         scopeId,
         suspended: current?.suspended ?? false,
-        operationIds: current?.operationIds ?? new Set(),
-      })
+        operationIds: current?.operationIds ?? new Set<string>(),
+      }
+      projected.set(next, descriptor)
+      storeSurface(next)
     }
   }
 
@@ -381,14 +399,15 @@ export const useCompositorStore = defineStore('compositor', () => {
       revision: targetNode.revision + 1,
       props: { ...targetNode.props, source: content },
     }
-    storeSurface({
+    const preview = {
       ...snapshot,
       revision: snapshot.revision + 1,
       nodes: nextNodes,
-    })
+    }
+    storeSurface(preview)
     return () => {
       const current = surfaces.get(snapshot.surfaceId)
-      if (!current) return
+      if (current !== preview) return
       storeSurface(snapshot)
     }
   }
@@ -524,13 +543,19 @@ export const useCompositorStore = defineStore('compositor', () => {
   }
 })
 
+function rememberOperation(ids: Set<string>, id: string): void {
+  ids.add(id)
+  if (ids.size > 2048) ids.delete(ids.values().next().value!)
+}
+
 function reduceFrame(
   current: CompositorSurface | undefined,
   frame: SurfaceFrame,
   operationIds: Set<string>,
+  batch: { textNode?: SurfaceNode },
 ): CompositorSurface | undefined {
-  operationIds.add(frame.operationId)
-  if (operationIds.size > 2048) operationIds.delete(operationIds.values().next().value!)
+  rememberOperation(operationIds, frame.operationId)
+  if (frame.operation.type !== 'surface.append-text') batch.textNode = undefined
 
   if (frame.operation.type === 'surface.open') {
     return {
@@ -577,6 +602,12 @@ function reduceFrame(
       break
     }
     case 'surface.append-text': {
+      if (batch.textNode?.nodeId === operation.nodeId) {
+        const props = batch.textNode.props as { source: string }
+        props.source += operation.delta
+        batch.textNode.revision = frame.revision
+        break
+      }
       const existing = surface.nodes.find((node) => node.nodeId === operation.nodeId)
       const previous = (existing?.props as { source?: string } | undefined)?.source ?? ''
       const node: SurfaceNode = existing
@@ -592,6 +623,7 @@ function reduceFrame(
             revision: frame.revision,
             props: { source: previous + operation.delta, phase: 'preview' },
           }
+      batch.textNode = node
       surface.nodes = upsertNode(surface.nodes, node)
       break
     }

@@ -37,6 +37,7 @@ import {
   messageAttachments,
 } from '../database/schema'
 import { editedMessageMetadata } from './messageEdit'
+import { editMessageAttachments } from './editMessageAttachments'
 import type { DrizzleDb } from '../database'
 import type { KernelOutboxRepository } from '../kernel/kernelOutboxRepository'
 import type { ExecutionMode } from '@infos/shared'
@@ -1325,38 +1326,31 @@ export class ThreadRepository {
     return result.changes
   }
 
-  /** 编辑消息内容（创建新 revision） */
+  /** 修订号、正文、附件绑定和重新生成所读的快照必须一起提交。 */
   async editMessage(
     messageId: number,
     newContent: string,
     expectedRevision?: number,
+    attachmentIds?: string[],
   ): Promise<boolean> {
-    const [current] = await this.db
-      .select()
-      .from(threadMessages)
-      .where(and(eq(threadMessages.id, messageId), ne(threadMessages.status, 'deleted')))
-      .limit(1)
-    if (!current) return false
-    // 更新当前消息的内容和 revision
-    const result = await this.db
-      .update(threadMessages)
-      .set({
-        content: newContent,
-        metadataJson: editedMessageMetadata(current.metadataJson, newContent),
-        revision: sql`coalesce(${threadMessages.revision}, 1) + 1`,
-      })
-      .where(
-        and(
-          eq(threadMessages.id, messageId),
-          ne(threadMessages.status, 'deleted'),
-          eq(
-            sql`coalesce(${threadMessages.revision}, 1)`,
-            expectedRevision ?? current.revision ?? 1,
-          ),
-        ),
-      )
+    return this.db.transaction((tx) => {
+      const current = tx.select().from(threadMessages)
+        .where(and(eq(threadMessages.id, messageId), ne(threadMessages.status, 'deleted'))).get()
+      if (!current || (expectedRevision !== undefined && (current.revision ?? 1) !== expectedRevision))
+        return false
+      if (attachmentIds !== undefined && expectedRevision === undefined)
+        throw new AppError('BAD_REQUEST', { message: t('server.attachment', '修改附件需要提供消息修订号') })
 
-    return result.changes > 0
+      const attachments = attachmentIds === undefined
+        ? undefined
+        : editMessageAttachments(tx, current, attachmentIds)
+      tx.update(threadMessages).set({
+        content: newContent,
+        metadataJson: editedMessageMetadata(current.metadataJson, newContent, attachments),
+        revision: (current.revision ?? 1) + 1,
+      }).where(eq(threadMessages.id, messageId)).run()
+      return true
+    })
   }
 
   // ── 摘要操作（已废弃，见 .docs/archived/03-context-runtime.md 第 0 节决策） ──

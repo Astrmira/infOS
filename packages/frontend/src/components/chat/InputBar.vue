@@ -24,12 +24,18 @@ import PixelIcon from '../pixel/PixelIcon.vue'
 import { useWatchAlongInput } from '../../composables/chat/useWatchAlongInput'
 import { cacheThreadUsableModel } from '../../composables/chat/sendModelGuard'
 import { attachmentsApi, type AttachmentInfo } from '../../api/modules/attachmentsApi'
+import AttachmentDraftRow from './AttachmentDraftRow.vue'
+import {
+  cleanupPendingAttachment, createPendingAttachment, formatSize, releaseAttachmentPreview,
+  retryAttachmentPdf, transferAttachment, waitForAttachmentPdf, type PendingAttachment,
+} from '../../composables/chat/attachmentDraft'
 import { ApiError } from '../../api/errors'
 import { configApi } from '../../api/modules/configApi'
 import ThreadSkillControls from './ThreadSkillControls.vue'
 import ThreadExperiences from './ThreadExperiences.vue'
 import SessionSettingsPanel from './SessionSettingsPanel.vue'
 import { voiceApi } from '../../api/modules/voiceApi'
+import { sharedChatRead } from '../../api/chatReadCache'
 import { useAgentStore, useNotificationStore, useThreadStore } from '../../stores'
 import {
   threadsApi,
@@ -121,14 +127,6 @@ const emit = defineEmits<{
   newThread: []
 }>()
 
-interface PendingAttachment extends AttachmentInfo {
-  uploadState: 'uploading' | 'checking' | 'processing' | 'success' | 'failed'
-  localKey: string
-  previewUrl?: string
-  sourceFile?: File
-  error?: string
-}
-
 const threadStore = useThreadStore()
 const displayPlaceholder = computed(
   () => props.placeholder ?? __t('ui.chat', '向角色下达指令或输入 / 打开命令面板…'),
@@ -152,13 +150,12 @@ const executionModeOptions = computed(() =>
     description: __t('common.interface', option.description),
   })),
 )
-const sendActionLabel = computed(() =>
-  submitting.value || props.submissionBusy
-    ? __t('ui.chat', '提交中…')
-    : canSupplement.value ? __t('ui.chat', '补充本轮') : queueAction.value
-      ? __t('ui.chat', '加入队列')
-      : __t('ui.chat', '发送'),
-)
+const sendActionLabel = computed(() => {
+  if (hasUploading.value) return __t('ui.attachments', '等待附件')
+  if (submitting.value || props.submissionBusy) return __t('ui.chat', '提交中…')
+  if (canSupplement.value) return __t('ui.chat', '补充本轮')
+  return queueAction.value ? __t('ui.chat', '加入队列') : __t('ui.chat', '发送')
+})
 const restoredQueueDrafts = new Set<string>()
 watch(
   () => props.draftRequest,
@@ -206,6 +203,7 @@ let lastFocusSyncAt = 0
 function onIntegrationsChanged(): void {
   pdfCapabilitiesLoaded = false
   capabilitiesLoadedKey = ''
+  scheduleTokenBudgetRefresh()
   void loadPdfCapabilities(true)
   void loadCapabilities(true)
   if (!toolsSaving.value) void loadThreadTools()
@@ -234,6 +232,7 @@ const flowStates = ref<FlowStateInfo[]>([])
 const tokenBudget = ref<TokenBudgetPreview | null>(null)
 let tokenBudgetTimer: ReturnType<typeof setTimeout> | null = null
 let tokenBudgetRequest = 0
+let tokenBudgetController: AbortController | undefined
 const threadTools = ref<ThreadToolSetting[]>([])
 const toolsLoading = ref(false)
 const toolsSaving = ref(false)
@@ -369,10 +368,14 @@ const channelLabel = computed(
 const successfulAttachments = computed(() =>
   pendingAttachments.value.filter((item) => item.uploadState === 'success'),
 )
+const unfinishedAttachments = computed(() =>
+  pendingAttachments.value.filter(item => item.uploadState !== 'success'),
+)
 const hasUploading = computed(() =>
-  pendingAttachments.value.some((item) =>
-    ['uploading', 'checking', 'processing'].includes(item.uploadState),
-  ),
+  unfinishedAttachments.value.some(item => item.uploadState !== 'failed'),
+)
+const hasFailedAttachment = computed(() =>
+  unfinishedAttachments.value.some(item => item.uploadState === 'failed'),
 )
 const enabledToolCount = computed(() => threadTools.value.filter((tool) => tool.enabled).length)
 const availableToolCount = computed(
@@ -398,7 +401,30 @@ const budgetIsRunning = computed(() => Boolean(props.isSending || threadStore.is
 const currentLiveContextBudget = computed(() =>
   threadStore.agentId === agentStore.activeAgentId ? threadStore.liveContextBudget : null,
 )
-const displayedTokenBudget = computed(() => currentLiveContextBudget.value ?? tokenBudget.value)
+// 草稿只在本地估算。尾部连续增删时仅统计变化的部分，中间编辑重新计数。
+let countedDraft = ''
+let draftUnits = 0
+function countDraftUnits(text: string, start = 0): number {
+  let units = 0
+  for (let index = start; index < text.length; index++)
+    units += text.charCodeAt(index) < 128 ? 1 : 4
+  return units
+}
+const draftTokens = computed(() => {
+  const text = inputText.value
+  if (text.startsWith(countedDraft)) draftUnits += countDraftUnits(text, countedDraft.length)
+  else if (countedDraft.startsWith(text)) draftUnits -= countDraftUnits(countedDraft, text.length)
+  else draftUnits = countDraftUnits(text)
+  countedDraft = text
+  return Math.ceil(draftUnits / 4)
+})
+const displayedTokenBudget = computed(() => {
+  const live = currentLiveContextBudget.value
+  if (live) return live
+  const base = tokenBudget.value
+  if (!base || budgetIsRunning.value || !draftTokens.value) return base
+  return { ...base, usedTokens: base.usedTokens + draftTokens.value }
+})
 const tokenBudgetTitle = computed(() => {
   const budget = currentLiveContextBudget.value
   if (budget) {
@@ -411,8 +437,16 @@ const tokenBudgetTitle = computed(() => {
   const note = tokenBudget.value?.memoryRetrievalDeferred
     ? __t('ui.chat', '（不含待检索记忆）')
     : ''
-  return `${budgetIsRunning.value ? __t('ui.chat', '等待输入统计') : __t('ui.chat', '预计输入{0}', [note])}：${tokenBudgetLabel.value}`
+  return __t('ui.chat', '{0}：{1}', [
+    budgetIsRunning.value ? __t('ui.chat', '等待输入统计') : previewBudgetNote(note),
+    tokenBudgetLabel.value,
+  ])
 })
+function previewBudgetNote(note: string): string {
+  return draftTokens.value
+    ? __t('ui.chat', '预计输入{0}，草稿为本地估算', [note])
+    : __t('ui.chat', '预计输入{0}', [note])
+}
 const tokenBudgetRatio = computed(() => {
   const budget = displayedTokenBudget.value
   if (!budget?.maxInputTokens) return 0
@@ -454,7 +488,7 @@ const tokenBudgetStatusNote = computed(() => {
   const note = tokenBudget.value?.memoryRetrievalDeferred
     ? __t('ui.chat', '（不含待检索记忆）')
     : ''
-  return __t('ui.chat', '预计输入{0}', [note])
+  return previewBudgetNote(note)
 })
 const tokenBudgetLabel = computed(() => {
   const budget = displayedTokenBudget.value
@@ -493,12 +527,13 @@ async function refreshTokenBudget(): Promise<void> {
     return
   }
   const request = ++tokenBudgetRequest
+  const controller = new AbortController()
+  tokenBudgetController = controller
   const threadId = threadStore.threadId
   const agentId = agentStore.activeAgentId
   try {
-    const response = await threadsApi.previewTokenBudget(threadId, {
-      content: inputText.value,
-    })
+    const response = await threadsApi.previewTokenBudget(threadId, { content: '' },
+      AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]))
     if (
       request === tokenBudgetRequest &&
       threadId === threadStore.threadId &&
@@ -517,12 +552,15 @@ async function refreshTokenBudget(): Promise<void> {
       return
     tokenBudget.value = null
     logger.warn('InputBar', __t('logs.frontend.chat', '计算下一轮 Token 预算失败'), error)
+  } finally {
+    if (tokenBudgetController === controller) tokenBudgetController = undefined
   }
 }
 
 function scheduleTokenBudgetRefresh(): void {
   if (tokenBudgetTimer) clearTimeout(tokenBudgetTimer)
   tokenBudgetRequest++
+  tokenBudgetController?.abort()
   if (budgetIsRunning.value) return
   tokenBudgetTimer = setTimeout(() => void refreshTokenBudget(), 350)
 }
@@ -711,10 +749,10 @@ async function clearFlowState(agentId: string): Promise<void> {
   }
 }
 
-watch(() => inputText.value, scheduleTokenBudgetRefresh)
+watch([() => threadStore.historyStamp, () => threadStore.interactionMode, executionMode], scheduleTokenBudgetRefresh)
 
 watch(
-  [() => threadStore.threadId, () => agentStore.activeAgentId],
+  [() => threadStore.threadId, () => threadStore.threadGeneration, () => agentStore.activeAgentId],
   () => {
     tokenBudget.value = null
     scheduleTokenBudgetRefresh()
@@ -807,6 +845,7 @@ const commands = computed(() => [
 
 let capabilitiesLoadedKey = ''
 let capabilitiesPromise: Promise<void> | null = null
+let voiceStatusPromise = Promise.resolve()
 
 async function loadCapabilities(force = false): Promise<void> {
   // 据点群聊当前仅支持文本，不读取 desktop 模型和语音能力。
@@ -821,14 +860,18 @@ async function loadCapabilities(force = false): Promise<void> {
   capabilitiesLoadedKey = `pending:${scopeKey}`
   const task = (async () => {
     try {
-      const [modelResult, voiceResult, relayResult] = await Promise.allSettled([
+      // 识图能力一旦就绪即可上传，录音才需要等待语音服务响应。
+      voiceStatusPromise = sharedChatRead('voice', () => voiceApi.getStatus(), 15_000).catch(() => null).then(response => {
+        if (request === capabilitiesRequest && threadId === threadStore.threadId)
+          asrAvailable.value = response?.data?.asr?.available === true
+      })
+      const [modelResult, relayResult] = await Promise.allSettled([
         threadId ? threadsApi.getModelSettings(threadId) : Promise.resolve(null),
-        voiceApi.getStatus(),
-        configApi.batch(['multimodalRelay.enabled', 'multimodalRelay.modelConfigId']),
+        sharedChatRead('relay', () =>
+          configApi.batch(['multimodalRelay.enabled', 'multimodalRelay.modelConfigId']), 15_000),
       ])
       if (request !== capabilitiesRequest || threadId !== threadStore.threadId) return
       const modelRes = modelResult.status === 'fulfilled' ? modelResult.value : null
-      const voiceRes = voiceResult.status === 'fulfilled' ? voiceResult.value : null
       const relayRes = relayResult.status === 'fulfilled' ? relayResult.value : null
       const relayConfig = relayRes?.data ?? {}
       if (threadId && modelRes?.data) {
@@ -837,7 +880,6 @@ async function loadCapabilities(force = false): Promise<void> {
       relayAvailable.value =
         relayConfig['multimodalRelay.enabled'] === 'true' &&
         Boolean(relayConfig['multimodalRelay.modelConfigId'])
-      asrAvailable.value = voiceRes?.data?.asr?.available === true
       enableVision.value = modelRes?.data?.effective.enableVision === true
       enableAudioInput.value = modelRes?.data?.effective.enableAudioInput === true
       nativeAudioAvailable.value = modelRes?.data?.effective.nativeAudioAvailable === true
@@ -863,11 +905,12 @@ watch(
 
 function onModelCapabilitiesChanged(): void {
   capabilitiesLoadedKey = ''
+  scheduleTokenBudgetRefresh()
   void loadCapabilities(true)
 }
 
 watch(
-  [() => threadStore.threadId, () => agentStore.activeAgentId],
+  [() => threadStore.threadId, () => agentStore.activeAgentId, () => threadStore.threadGeneration],
   ([_next, agentId], [previous, previousAgentId]) => {
     if (previous || agentId !== previousAgentId) void clearPendingAttachments()
   },
@@ -934,11 +977,16 @@ function canNavigateHistory(event: KeyboardEvent): boolean {
   return false
 }
 
+let resizeFrame: number | undefined
 function autoResize() {
-  const element = textareaRef.value
-  if (!element) return
-  element.style.height = 'auto'
-  element.style.height = `${Math.min(element.scrollHeight, 180)}px`
+  if (resizeFrame !== undefined || !textareaRef.value) return
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = undefined
+    const element = textareaRef.value
+    if (!element) return
+    element.style.height = 'auto'
+    element.style.height = `${Math.min(element.scrollHeight, 180)}px`
+  })
 }
 
 function onKeydown(event: KeyboardEvent) {
@@ -1017,25 +1065,20 @@ function stagePendingAttachment(file: File): PendingAttachment | null {
     notify.toast(__t('ui.chat', '每轮最多添加 5 个附件'), { type: 'warning' })
     return null
   }
-  const localKey = `${Date.now()}-${Math.random()}`
-  const previewUrl = kind === 'image' || kind === 'audio' ? URL.createObjectURL(file) : undefined
-  const pending: PendingAttachment = {
-    id: '',
-    threadId: '',
-    messageId: null,
-    kind,
-    originalName: file.name,
-    mimeType: file.type,
-    sizeBytes: file.size,
-    contextPolicy: 'once',
-    status: 'uploaded',
-    uploadState: 'uploading',
-    localKey,
-    previewUrl,
-    sourceFile: file,
-  }
+  const pending = createPendingAttachment(file, kind)
   pendingAttachments.value = [...pendingAttachments.value, pending]
   return pending
+}
+
+async function attachmentReferenceOnly(file: File, kind: AttachmentInfo['kind']): Promise<boolean> {
+  if (kind === 'pdf') await loadPdfCapabilities()
+  if (kind === 'image') await loadCapabilities()
+  return kind === 'file' ||
+    (kind === 'pdf' && (!pdfAvailable.value || file.size > maxPdfBytes.value)) ||
+    (kind === 'image' &&
+      ((!enableVision.value && !relayAvailable.value) ||
+        (imageMode.value === 'native' && !enableVision.value) ||
+        (imageMode.value === 'relay' && !relayAvailable.value)))
 }
 
 async function uploadStagedAttachment(
@@ -1050,44 +1093,26 @@ async function uploadStagedAttachment(
     !signal?.aborted &&
     version === attachmentDraftVersion &&
     agentId === agentStore.activeAgentId &&
-    !props.disabled &&
     pendingAttachments.value.some((item) => item.localKey === localKey)
   try {
-    if (kind === 'pdf' || file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
-      await loadPdfCapabilities()
-    } else if (kind === 'image') {
-      await loadCapabilities()
-    }
-    if (!validDraft()) {
-      if (signal?.aborted || version !== attachmentDraftVersion || agentId !== agentStore.activeAgentId) {
-        detachAttachment(pending)
-      }
-      return
-    }
-    const referenceOnly =
-      kind === 'file' ||
-      (kind === 'pdf' && (!pdfAvailable.value || file.size > maxPdfBytes.value)) ||
-      (kind === 'image' &&
-        ((!enableVision.value && !relayAvailable.value) ||
-          (imageMode.value === 'native' && !enableVision.value) ||
-          (imageMode.value === 'relay' && !relayAvailable.value)))
     const threadId = await ensureThread()
     if (!validDraft() || threadStore.threadId !== threadId) {
       detachAttachment(pending)
       return
     }
-    const response = await attachmentsApi.upload(file, threadId, {
-      referenceOnly,
-      ...(signal ? { signal } : {}),
-    })
-    if (!response.data) throw new Error('服务端未返回附件信息')
+    const referenceOnly = await attachmentReferenceOnly(file, kind)
     if (!validDraft() || threadStore.threadId !== threadId) {
       detachAttachment(pending)
-      await cleanupPendingAttachment(response.data)
       return
     }
-    Object.assign(pending, response.data, { uploadState: 'success' })
-    if (response.data.status === 'processing') {
+    const uploaded = await transferAttachment(pending, threadId, referenceOnly, signal)
+    if (!validDraft() || threadStore.threadId !== threadId) {
+      detachAttachment(pending)
+      await cleanupPendingAttachment(uploaded)
+      return
+    }
+    Object.assign(pending, uploaded, { uploadState: 'success' })
+    if (uploaded.status === 'processing') {
       pending.uploadState = 'processing'
       pendingAttachments.value = [...pendingAttachments.value]
       void waitForPdf(pending).catch((cause) => failPendingAttachment(pending, cause))
@@ -1114,18 +1139,18 @@ async function uploadFile(file: File, signal?: AbortSignal) {
 function failPendingAttachment(item: PendingAttachment, cause: unknown): void {
   if (!pendingAttachments.value.some((entry) => entry.localKey === item.localKey)) return
   item.uploadState = 'failed'
-  item.error = cause instanceof Error ? cause.message : '附件处理失败'
+  item.error = cause instanceof Error ? cause.message : __t('ui.chat', '上传失败')
   pendingAttachments.value = [...pendingAttachments.value]
   notify.toast(item.error, { type: 'error' })
 }
 
 async function handleFiles(event: Event) {
   const input = event.target as HTMLInputElement
-  await uploadFiles(Array.from(input.files ?? []))
+  const files = Array.from(input.files ?? [])
   input.value = ''
+  await uploadFiles(files)
 }
 
-const UPLOAD_CONCURRENCY = 3
 async function uploadFiles(files: File[]): Promise<void> {
   if (props.disabled || isGroupChannel.value || !files.length) return
   const version = attachmentDraftVersion
@@ -1140,19 +1165,9 @@ async function uploadFiles(files: File[]): Promise<void> {
     }
     staged.push({ pending, file })
   }
-  if (!staged.length) return
-  let cursor = 0
-  const workers = Array.from(
-    { length: Math.min(UPLOAD_CONCURRENCY, staged.length) },
-    async () => {
-      while (cursor < staged.length) {
-        const entry = staged[cursor++]
-        if (!entry) break
-        await uploadStagedAttachment(entry.pending, entry.file, version, agentId)
-      }
-    },
-  )
-  await Promise.all(workers)
+  await Promise.all(staged.map(({ pending, file }) =>
+    uploadStagedAttachment(pending, file, version, agentId),
+  ))
 }
 const fileDrop = useFileDrop({
   enabled: () => !props.disabled && !isGroupChannel.value,
@@ -1172,29 +1187,11 @@ async function onPaste(event: ClipboardEvent) {
   await uploadFiles(files)
 }
 
-function releaseAttachmentPreview(item: PendingAttachment): void {
-  if (item.previewUrl) {
-    URL.revokeObjectURL(item.previewUrl)
-    item.previewUrl = undefined
-  }
-}
-
 function detachAttachment(item: PendingAttachment): void {
   pendingAttachments.value = pendingAttachments.value.filter(
     (entry) => entry.localKey !== item.localKey,
   )
   releaseAttachmentPreview(item)
-}
-
-async function cleanupPendingAttachment(item: AttachmentInfo): Promise<void> {
-  // 已绑定附件归历史消息管理，取消输入区的缩略图不能删除消息中的图片。
-  if (!item.id || item.messageId !== null || ['bound', 'deleted'].includes(item.status)) return
-  try {
-    await attachmentsApi.removeUnbound(item.id)
-  } catch (error) {
-    if (error instanceof ApiError && error.code === 'NOT_FOUND') return
-    logger.warn('InputBar', __t('logs.frontend.chat', '待发送附件已移除，后台清理未完成'), error)
-  }
 }
 
 async function removeAttachment(item: PendingAttachment): Promise<void> {
@@ -1219,7 +1216,7 @@ async function reconcileFailedAttachment(item: PendingAttachment): Promise<void>
     const response = await attachmentsApi.get(item.id)
     if (!pendingAttachments.value.some((entry) => entry.localKey === item.localKey)) return
     const current = response.data
-    if (!current) throw new Error('附件状态暂时无法读取')
+    if (!current) throw new Error(__t('ui.attachments', '附件状态暂时无法读取'))
     if (current.messageId !== null || ['bound', 'deleted'].includes(current.status)) {
       detachAttachment(item)
       return
@@ -1244,50 +1241,24 @@ async function reconcileFailedAttachment(item: PendingAttachment): Promise<void>
     }
     // 状态未知时禁止直接重发旧 ID，用户仍可随时移除并重新添加。
     item.uploadState = 'failed'
-    item.error = '附件状态确认失败，请移除后重新添加'
+    item.error = __t('ui.attachments', '附件状态确认失败，请移除后重新添加')
     pendingAttachments.value = [...pendingAttachments.value]
   }
 }
 
 async function waitForPdf(item: PendingAttachment): Promise<void> {
-  const started = Date.now()
-  while (pendingAttachments.value.some((entry) => entry.localKey === item.localKey)) {
-    await new Promise<void>((resolve) => setTimeout(resolve, 2000))
-    if (!pendingAttachments.value.some((entry) => entry.localKey === item.localKey)) return
-    const response = await attachmentsApi.get(item.id)
-    if (!pendingAttachments.value.some((entry) => entry.localKey === item.localKey)) return
-    if (!response.data) throw new Error('附件状态暂时无法读取')
-    Object.assign(item, response.data)
-    if (response.data.status === 'uploaded') {
-      item.uploadState = 'success'
-      pendingAttachments.value = [...pendingAttachments.value]
-      return
-    }
-    if (response.data.status === 'failed' || response.data.status === 'deleted')
-      throw new Error(response.data.error || 'PDF 解析未完成，请重试')
-    if (Date.now() - started > 11 * 60_000) throw new Error('PDF 解析等待超时，请稍后重试')
-  }
+  await waitForAttachmentPdf(item, () =>
+    pendingAttachments.value.some(entry => entry.localKey === item.localKey),
+  )
 }
 
 async function retryPdf(item: PendingAttachment): Promise<void> {
   try {
-    const current = await attachmentsApi.get(item.id)
-    const response =
-      current.data?.status === 'failed' ? await attachmentsApi.retry(item.id) : current
-    if (!response.data) throw new Error('未能重新开始解析')
-    if (!pendingAttachments.value.some((entry) => entry.localKey === item.localKey)) return
-    Object.assign(item, response.data, {
-      uploadState: response.data.status === 'uploaded' ? 'success' : 'processing',
-      error: undefined,
-    })
-    pendingAttachments.value = [...pendingAttachments.value]
-    if (item.uploadState === 'processing') await waitForPdf(item)
+    await retryAttachmentPdf(item, () =>
+      pendingAttachments.value.some(entry => entry.localKey === item.localKey),
+    )
   } catch (cause) {
-    if (!pendingAttachments.value.some((entry) => entry.localKey === item.localKey)) return
-    item.uploadState = 'failed'
-    item.error = cause instanceof Error ? cause.message : 'PDF 解析失败'
-    pendingAttachments.value = [...pendingAttachments.value]
-    notify.toast(item.error, { type: 'error' })
+    failPendingAttachment(item, cause)
   }
 }
 
@@ -1450,7 +1421,7 @@ function send(nextTurn = false) {
   )
     return
   const text = inputText.value.trim()
-  if ((!text && !successfulAttachments.value.length) || hasUploading.value) return
+  if ((!text && !successfulAttachments.value.length) || unfinishedAttachments.value.length) return
   const audioBytes = successfulAttachments.value
     .filter(
       (item) =>
@@ -1473,15 +1444,12 @@ function send(nextTurn = false) {
   saveInputHistory(text)
   // 提交给流式管道后立刻清空本地输入，避免等待模型完整回复才更新指挥台。
   inputText.value = ''
-  // 失败的附件留在输入区供重试，不能显示成已经随消息发送。
-  pendingAttachments.value = pendingAttachments.value.filter(
-    (item) => item.uploadState === 'failed',
-  )
+  pendingAttachments.value = []
   mentionOpen.value = false
   nextTick(autoResize)
   emit(
     'send',
-    text || '请查看本轮附件。',
+    text || __t('ui.attachments', '请查看本轮附件。'),
     mentions,
     ids,
     sentAttachments.map(
@@ -1490,6 +1458,8 @@ function send(nextTurn = false) {
         localKey: _localKey,
         previewUrl: _previewUrl,
         sourceFile: _sourceFile,
+        controller: _controller,
+        progress: _progress,
         error: _error,
         ...item
       }) => item,
@@ -1562,6 +1532,7 @@ async function startRecording(mode: 'asr' | 'native' | 'auto'): Promise<void> {
       throw new Error(__t('ui.audio-input', '麦克风需要 HTTPS 或本地客户端环境'))
     const threadId = await ensureThread()
     await loadCapabilities()
+    await voiceStatusPromise
     if (
       request !== recordingRequest ||
       agentId !== agentStore.activeAgentId ||
@@ -1638,17 +1609,16 @@ function audioAttachmentLabel(item: PendingAttachment): string {
 }
 
 async function retryUpload(item: PendingAttachment): Promise<void> {
+  if (item.kind === 'pdf' && item.id) return retryPdf(item)
   const file = item.sourceFile
-  if (!file) return
-  detachAttachment(item)
-  await cleanupPendingAttachment(item)
-  await uploadFile(file)
-}
-
-function formatSize(bytes: number) {
-  return bytes < 1024 * 1024
-    ? `${Math.ceil(bytes / 1024)} KB`
-    : `${(bytes / 1024 / 1024).toFixed(1)} MB`
+  if (!file || item.uploadState !== 'failed' || props.disabled) return
+  const index = pendingAttachments.value.indexOf(item)
+  if (index < 0) return
+  const next = createPendingAttachment(file, classifyAttachmentUpload(file.name, file.type, file.size))
+  pendingAttachments.value.splice(index, 1, next)
+  releaseAttachmentPreview(item)
+  void cleanupPendingAttachment(item)
+  await uploadStagedAttachment(next, file, attachmentDraftVersion, agentStore.activeAgentId)
 }
 
 onMounted(() => {
@@ -1660,12 +1630,14 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame)
   window.removeEventListener('infos:integrations-changed', onIntegrationsChanged)
   window.removeEventListener('focus', onWindowFocus)
   window.removeEventListener('infos:model-capabilities-changed', onModelCapabilitiesChanged)
   window.removeEventListener('infos:input-foldout-open', onFoldoutOpened)
   if (tokenBudgetTimer) clearTimeout(tokenBudgetTimer)
   tokenBudgetRequest++
+  tokenBudgetController?.abort()
   cancelRecording()
   void clearPendingAttachments()
 })
@@ -1739,6 +1711,8 @@ defineExpose({
   clearPendingAttachments,
   restoreQueuedDraft,
   uploadFiles,
+  attachmentReferenceOnly,
+  validateFile,
 })
 </script>
 
@@ -1770,9 +1744,18 @@ defineExpose({
       </span>
     </div>
 
-    <div v-if="!isGroupChannel && pendingAttachments.length" class="attachment-list">
+    <div v-if="!isGroupChannel && unfinishedAttachments.length" class="attachment-progress">
+      <div role="status" class="attachment-hint">
+        {{ hasFailedAttachment
+          ? __t('ui.attachments', '请重试或移除失败的附件后再发送')
+          : __t('ui.attachments', '可以继续输入，附件就绪后再发送') }}
+      </div>
+      <AttachmentDraftRow v-for="item in unfinishedAttachments" :key="item.localKey"
+        :item="item" @remove="removeAttachment(item)" @retry="retryUpload(item)" />
+    </div>
+    <div v-if="!isGroupChannel && successfulAttachments.length" class="attachment-list">
       <article
-        v-for="item in pendingAttachments"
+        v-for="item in successfulAttachments"
         :key="item.localKey"
         class="attachment-card"
         :class="{
@@ -1782,20 +1765,7 @@ defineExpose({
       >
         <template v-if="item.kind === 'image' && item.previewUrl">
           <img :src="item.previewUrl" :alt="__t('ui.chat', '待发送图片')" />
-          <span
-            class="attachment-image-state"
-            :class="`attachment-image-state--${item.uploadState}`"
-            :title="
-              item.error ||
-              (item.uploadState === 'uploading'
-                ? __t('ui.chat', '上传中')
-                : item.uploadState === 'checking'
-                  ? __t('ui.chat', '确认附件状态中')
-                  : item.uploadState === 'success'
-                    ? __t('ui.chat', '已就绪')
-                    : __t('ui.chat', '上传失败'))
-            "
-          />
+          <span class="attachment-image-state" :title="__t('ui.chat', '已就绪')" />
         </template>
         <div v-else-if="item.kind === 'audio'" class="attachment-audio">
           <ResourceAudioPlayer
@@ -1805,13 +1775,8 @@ defineExpose({
             compact
           />
           <span class="attachment-audio__mode">
-            {{
-              item.uploadState === 'uploading'
-                ? __t('ui.audio-input', '正在上传音频…')
-                : audioAttachmentLabel(item)
-            }}
+            {{ audioAttachmentLabel(item) }}
           </span>
-          <span v-if="item.error" class="attachment-error">{{ item.error }}</span>
         </div>
         <template v-else>
           <PixelIcon name="file" size="md" />
@@ -1819,46 +1784,16 @@ defineExpose({
             <strong>{{ item.originalName }}</strong>
             <span>
               {{ formatSize(item.sizeBytes) }} ·
-              {{
-                item.uploadState === 'uploading'
-                  ? __t('ui.chat', '上传中')
-                  : item.uploadState === 'checking'
-                    ? __t('ui.chat', '确认状态中')
-                    : item.uploadState === 'processing'
-                      ? __t('ui.chat', '解析中')
-                      : item.uploadState === 'success'
-                        ? __t('ui.chat', '已就绪')
-                        : item.kind === 'pdf'
-                          ? __t('ui.chat', '解析失败')
-                          : __t('ui.chat', '上传失败')
-              }}
+              {{ __t('ui.chat', '已就绪') }}
             </span>
-            <span v-if="item.error" class="attachment-error">{{ item.error }}</span>
             <span
-              v-else-if="item.uploadState === 'success' && item.contextMode === 'reference'"
+              v-if="item.contextMode === 'reference'"
               class="attachment-reference"
             >
               {{ __t('ui.attachments', '已保存原件，可按需读取') }}
             </span>
           </div>
         </template>
-        <button
-          v-if="item.uploadState === 'failed' && item.sourceFile"
-          type="button"
-          :aria-label="__t('ui.audio-input', '重新上传')"
-          :title="__t('ui.audio-input', '重新上传')"
-          @click="retryUpload(item)"
-        >
-          <PixelIcon name="refresh" size="xs" />
-        </button>
-        <button
-          v-if="item.kind === 'pdf' && item.uploadState === 'failed' && item.id"
-          :title="__t('ui.chat', '重试解析')"
-          :aria-label="__t('ui.chat', '重试解析')"
-          @click="retryPdf(item)"
-        >
-          <PixelIcon name="refresh" size="xs" />
-        </button>
         <button
           :title="__t('ui.chat', '取消附件')"
           :aria-label="__t('ui.chat', '取消附件')"
@@ -2154,7 +2089,7 @@ defineExpose({
           :class="{ 'send-btn--queue': queueAction }"
           :aria-label="sendActionLabel"
           :title="sendActionLabel"
-          :aria-busy="submitting || submissionBusy"
+          :aria-busy="submitting || submissionBusy || hasUploading"
           :disabled="
             disabled ||
             voiceBusy ||
@@ -2165,7 +2100,7 @@ defineExpose({
             modelSettingsBusy ||
             skillSettingsBusy ||
             modeSaving ||
-            hasUploading ||
+            unfinishedAttachments.length > 0 ||
             (!inputText.trim() && !successfulAttachments.length)
           "
           @click="send()"
@@ -2181,7 +2116,7 @@ defineExpose({
         <button v-if="canSupplement" type="button" class="send-btn"
           :title="__t('ui.chat', '下一轮发送（Alt+Enter）')"
           :disabled="disabled || voiceBusy || startingVoice || submitting || submissionBusy || modelSettingsBusy ||
-            skillSettingsBusy || modeSaving || hasUploading || (!inputText.trim() && !successfulAttachments.length)"
+            skillSettingsBusy || modeSaving || unfinishedAttachments.length > 0 || (!inputText.trim() && !successfulAttachments.length)"
           @click="send(true)">{{ __t('ui.chat', '下一轮') }}</button>
       </div>
     </div>
@@ -2854,10 +2789,15 @@ defineExpose({
   font-size: 10px;
   color: var(--ui-text-tertiary);
 }
-.attachment-info .attachment-error {
-  color: var(--ui-danger);
-  white-space: normal;
-  font-size: 10px;
+.attachment-progress {
+  padding: 8px 10px 0;
+  max-height: min(30dvh, 230px);
+  overflow-y: auto;
+  border-bottom: 1px solid var(--ui-border-subtle);
+}
+.attachment-hint {
+  font-size: 12px;
+  color: var(--ui-text-secondary);
 }
 .attachment-list {
   display: flex;
@@ -2954,20 +2894,6 @@ button {
   border-radius: 50%;
   background: var(--ui-success, #4cc38a);
   box-shadow: 0 2px 6px color-mix(in srgb, var(--ui-text-primary) 25%, transparent);
-}
-.attachment-image-state--uploading,
-.attachment-image-state--checking {
-  background: var(--ui-accent-sky);
-  animation: attachment-state-pulse 0.9s ease-in-out infinite alternate;
-}
-.attachment-image-state--failed {
-  background: var(--ui-danger, #ef5b72);
-}
-@keyframes attachment-state-pulse {
-  to {
-    opacity: 0.45;
-    transform: scale(0.72);
-  }
 }
 .deck-footer {
   display: flex;

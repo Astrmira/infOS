@@ -8,6 +8,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { AttachmentRepository, AttachmentRow } from '../../repositories/attachment.repo'
+import { attachmentSnapshot, type AttachmentDto } from '../../repositories/attachmentSnapshot'
 import type { ThreadRepository } from '../../repositories/thread.repo'
 import { AppError } from '../../lib/appError'
 import {
@@ -19,7 +20,6 @@ import {
   MAX_ATTACHMENT_UPLOAD_BYTES,
   MAX_NATIVE_AUDIO_BYTES,
   inspectAudio,
-  type AudioMetadata,
 } from '@infos/shared'
 import type { AttachmentKind } from '../../repositories/attachment.repo'
 import { tokenCounter } from '../tokenizer/tokenCounter'
@@ -30,26 +30,7 @@ import { resourceMime } from './resourceSource'
 export const MAX_ATTACHMENT_TEXT_CHARS = 120_000
 export const MAX_ATTACHMENT_TEXT_TOKENS = 30_000
 
-export interface AttachmentDto {
-  id: string
-  threadId: string
-  messageId: number | null
-  kind: string
-  originalName: string
-  mimeType: string
-  sizeBytes: number
-  sha256: string
-  contextPolicy: string
-  status: string
-  tokenEstimate: number | null
-  createdAt: string | null
-  boundAt: string | null
-  error?: string
-  caption?: string
-  origin?: ResourceOrigin
-  contextMode?: 'inline' | 'reference'
-  audio?: AudioMetadata
-}
+export type { AttachmentDto } from '../../repositories/attachmentSnapshot'
 
 export class AttachmentService {
   private pdfJobs = new Map<string, { controller: AbortController; promise: Promise<void> }>()
@@ -361,44 +342,7 @@ export class AttachmentService {
   }
 
   toDto(row: AttachmentRow): AttachmentDto {
-    let error: string | undefined
-    let resource: { caption?: string; origin?: ResourceOrigin } | undefined
-    let contextMode: 'inline' | 'reference' | undefined
-    let audio: AudioMetadata | undefined
-    try {
-      const metadata = JSON.parse(row.metadataJson) as {
-        pdf?: { error?: string }
-        resource?: typeof resource
-        upload?: { contextMode?: 'inline' | 'reference' }
-        audio?: AudioMetadata
-      }
-      error = metadata.pdf?.error
-      resource = metadata.resource
-      contextMode = metadata.upload?.contextMode
-      audio = metadata.audio
-    } catch {
-      /* 旧附件没有解析元数据。 */
-    }
-    return {
-      id: row.id,
-      threadId: row.threadId,
-      messageId: row.messageId,
-      kind: row.kind,
-      originalName: row.originalName,
-      mimeType: row.mimeType,
-      sizeBytes: row.sizeBytes,
-      sha256: row.sha256,
-      contextPolicy: row.contextPolicy,
-      status: row.status,
-      tokenEstimate: row.tokenEstimate,
-      createdAt: row.createdAt,
-      boundAt: row.boundAt,
-      error,
-      caption: resource?.caption,
-      origin: resource?.origin,
-      contextMode,
-      audio,
-    }
+    return attachmentSnapshot(row)
   }
 
   async retryPdf(id: string): Promise<AttachmentDto> {

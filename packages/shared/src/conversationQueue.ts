@@ -39,6 +39,14 @@ export interface ConversationQueueItem {
   error?: string
 }
 
+/** 单轮执行或空闲时的队列摘要，正文和草稿只通过已授权的 HTTP 快照读取。 */
+export interface ConversationQueueSync {
+  generation: number
+  historyVersion: string
+  terminalOperationId?: string
+  running: { id: string; revision: number } | null
+}
+
 export interface ConversationQueueSnapshot {
   threadId: string
   /** 最近一次队列终态仍对应当前历史首页时，返回该帧的操作标识。 */

@@ -15,6 +15,7 @@ export function useGateway() {
 
   return {
     isConnected: gateway.isConnected,
+    verifyingConnection: gateway.verifyingConnection,
     state: gateway.state,
     retryCount: gateway.retryCount,
     lastError: gateway.lastError,

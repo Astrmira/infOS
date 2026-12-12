@@ -70,8 +70,81 @@ export function getClientToken(refresh = false): string {
     : sessionStorage.getItem(WEB_SERVER_TOKEN_KEY) || ''
 }
 
+export interface ApiRequestInit extends RequestInit {
+  /** 浏览器报告的是整个请求体的传输比例。传完以后仍需等待服务端确认。 */
+  onUploadProgress?: (fraction: number) => void
+}
+
+function uploadForm(
+  url: string,
+  form: FormData,
+  headers: Headers,
+  options: ApiRequestInit,
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const { signal, onUploadProgress } = options
+    if (signal?.aborted) return reject(signal.reason)
+    const xhr = new XMLHttpRequest()
+    const abort = () => xhr.abort()
+    let idle: ReturnType<typeof setTimeout>
+    const cleanup = () => {
+      clearTimeout(idle)
+      signal?.removeEventListener('abort', abort)
+    }
+    // 只限制连续无进展时间，低带宽下持续传输的大文件不受总时长限制。
+    const resetIdle = () => {
+      clearTimeout(idle)
+      idle = setTimeout(() => {
+        cleanup()
+        reject(new Error(translate('ui.attachments', '上传长时间没有响应，请重试')))
+        xhr.abort()
+      }, 120_000)
+    }
+    xhr.open(options.method ?? 'POST', url)
+    xhr.withCredentials = true
+    headers.forEach((value, key) => xhr.setRequestHeader(key, value))
+    xhr.upload.onprogress = (event) => {
+      resetIdle()
+      if (event.lengthComputable && event.total > 0)
+        onUploadProgress?.(Math.min(1, event.loaded / event.total))
+    }
+    xhr.upload.onload = () => {
+      resetIdle()
+      onUploadProgress?.(1)
+    }
+    xhr.onload = () => {
+      cleanup()
+      if (!xhr.status) {
+        reject(new TypeError(translate('ui.attachments', '上传连接中断，请重试')))
+        return
+      }
+      resolve(new Response([204, 205, 304].includes(xhr.status) ? null : xhr.responseText, {
+        status: xhr.status,
+        statusText: xhr.statusText,
+        headers: { 'Content-Type': xhr.getResponseHeader('Content-Type') ?? 'application/json' },
+      }))
+    }
+    xhr.onerror = xhr.ontimeout = () => {
+      cleanup()
+      reject(new TypeError(translate('ui.attachments', '上传连接中断，请重试')))
+    }
+    xhr.onabort = () => {
+      cleanup()
+      reject(signal?.reason ?? new DOMException('AbortError', 'AbortError'))
+    }
+    signal?.addEventListener('abort', abort, { once: true })
+    try {
+      resetIdle()
+      xhr.send(form)
+    } catch (error) {
+      cleanup()
+      reject(error)
+    }
+  })
+}
+
 /** 普通请求、SSE 和二进制上传共用凭据与未授权通知。 */
-export async function clientFetch(url: string, options: RequestInit = {}): Promise<Response> {
+export async function clientFetch(url: string, options: ApiRequestInit = {}): Promise<Response> {
   const headers = new Headers(options.headers)
   if (!headers.has('Accept-Language')) headers.set('Accept-Language', getLocale())
   const selectedOrigin = () =>
@@ -83,7 +156,10 @@ export async function clientFetch(url: string, options: RequestInit = {}): Promi
   let token = belongsToServer ? getClientToken() : ''
   const explicitAuthorization = headers.has('Authorization')
   if (token && !explicitAuthorization) headers.set('Authorization', 'Bearer ' + token)
-  const request = () => fetch(url, { ...options, headers, credentials: 'include' })
+  const request = () => options.onUploadProgress && options.body instanceof FormData &&
+    typeof XMLHttpRequest !== 'undefined'
+    ? uploadForm(url, options.body, headers, options)
+    : fetch(url, { ...options, headers, credentials: 'include' })
   let response = await request()
   const method = (options.method ?? 'GET').toUpperCase()
   const stillCurrent = () => selectedOrigin() === origin
@@ -143,7 +219,7 @@ export function getGatewayWsUrl(): string {
 
 export interface Transport {
   /** HTTP API 请求 */
-  request<T>(endpoint: string, options?: RequestInit): Promise<ApiResponse<T>>
+  request<T>(endpoint: string, options?: ApiRequestInit): Promise<ApiResponse<T>>
   /** 系统能力调用 (Electron IPC / HTTP 替代) */
   invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T>
 }
@@ -153,7 +229,7 @@ export interface Transport {
 // ─────────────────────────────────────────────
 
 class HttpTransport implements Transport {
-  async request<T>(endpoint: string, options?: RequestInit): Promise<ApiResponse<T>> {
+  async request<T>(endpoint: string, options?: ApiRequestInit): Promise<ApiResponse<T>> {
     const headers = new Headers(options?.headers)
     if (!(options?.body instanceof FormData) && !headers.has('Content-Type'))
       headers.set('Content-Type', 'application/json')

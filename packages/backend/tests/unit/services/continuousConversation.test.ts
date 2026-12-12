@@ -5,6 +5,7 @@ import { backgroundTasks, conversationExecutions, conversationMessageSources } f
 import { ThreadRepository } from '../../../src/repositories/thread.repo'
 import { ConversationQueueRepository } from '../../../src/repositories/conversationQueue.repo'
 import { AttachmentRepository } from '../../../src/repositories/attachment.repo'
+import { AttachmentService } from '../../../src/services/attachment/attachmentService'
 import { MainConversationInbox } from '../../../src/services/conversation/mainConversationInbox'
 import { ThreadService } from '../../../src/services/thread/threadService'
 import { ConversationTurnService, type ConversationTurnDeps } from '../../../src/services/conversation/conversationTurnService'
@@ -69,7 +70,8 @@ function createEndpoint() {
   const runtime = new RuntimeStateService()
   const queue = new ConversationQueueService(new ConversationQueueRepository(db), runtime, threads,
     new AttachmentRepository(db), () => false)
-  const projection = new ConversationProjectionService(threads, { listForMessages: async () => new Map() } as never)
+  const projection = new ConversationProjectionService(threads,
+    new AttachmentService(new AttachmentRepository(db), repo, 'TEMP'))
   const router = createChatRouter({
     runtimeStateService: runtime, threadService: threads, conversationQueue: queue,
     conversationProjection: projection, conversationTurnService: createTurns(async () => ''),
@@ -107,6 +109,37 @@ describe('主线连续交流的持久合同', () => {
     })
   })
 
+  it('队列摘要只包含空闲或唯一执行项的版本，出现待发消息立即改用完整快照', async () => {
+    const queue = new ConversationQueueRepository(db)
+    const thread = (await threads.getThread(mainId))!
+    expect(queue.syncState(mainId)).toMatchObject({
+      thread: { id: mainId, generation: thread.generation, messageCount: 0 }, running: null,
+    })
+    queue.enqueue('a', { threadId: mainId, content: '仅通过正式快照读取的正文' })
+    expect(queue.syncState(mainId)).toBeUndefined()
+    queue.claim(mainId)
+    expect(queue.syncState(mainId)?.running).toEqual({ id: 'a', revision: 2 })
+    queue.enqueue('b', { threadId: mainId, content: '下一轮' })
+    expect(queue.syncState(mainId)).toBeUndefined()
+  })
+
+  it('短首页携带同版结算身份，游标补页不能代替首页确认', async () => {
+    const { projection } = createEndpoint()
+    const first = await threads.appendUserMessage(mainId, '先前消息')
+    const last = await threads.appendUserMessage(mainId, '最新消息')
+    const page = await projection.getSnapshot(mainId)
+    projection.recordQueueTerminal(page, 'request', 'terminal')
+    const thread = (await threads.getThread(mainId))!
+    const head = await projection.getOpeningPage(thread, { pageSize: 1 })
+    expect(head.terminalOperationId).toBe('terminal')
+    expect(head.projection).toMatchObject({
+      beforeCursor: String(last.id), hasMoreBefore: true, messages: [{ content: '最新消息' }],
+    })
+    const older = await projection.getOpeningPage(thread, { beforeCursor: String(last.id), pageSize: 1 })
+    expect(older.terminalOperationId).toBeUndefined()
+    expect(older.projection.messages.map(message => message.messageId)).toEqual([String(first.id)])
+  })
+
   it('编辑正文使队列历史版本、已缓存的首页和终态同步失效', async () => {
     const { router, projection } = createEndpoint()
     const version = async () => {
@@ -119,11 +152,92 @@ describe('主线连续交流的持久合同', () => {
     projection.recordQueueTerminal(page, 'request', 'terminal')
     const before = await version()
     expect(before.terminalOperationId).toBe('terminal')
+    const response = await router.request(`http://test/threads/${mainId}/projection?includeThread=1&pageSize=24`)
+    expect(await response.json()).toMatchObject({ code: 'OK', data: {
+      thread: { id: mainId, agentId: 'pero' }, threadId: mainId, principalId: 'pero',
+      messages: [{ content: '原文', revision: 1 }], historyVersion: before.historyVersion,
+      terminalOperationId: 'terminal',
+    } })
     await threads.editMessage(user.id, '修改后的正文', mainId, user.revision)
     const after = await version()
     expect(after.terminalOperationId).toBeUndefined()
     expect(after.historyVersion).not.toBe(before.historyVersion)
     expect((await projection.getSnapshot(mainId)).messages).toMatchObject([{ content: '修改后的正文', revision: 2 }])
+  })
+
+  it('编辑后投影和重生成读取同一组有序附件，移除图片同时撤下旧转述', async () => {
+    const { router } = createEndpoint()
+    const attachments = new AttachmentRepository(db)
+    for (const id of ['old', 'keep', 'replacement']) {
+      await attachments.create({
+        id, threadId: mainId, kind: 'image', originalName: id + '.png',
+        mimeType: 'image/png', sizeBytes: 7, sha256: id, storageKey: id,
+      })
+    }
+    const user = await threads.appendUserMessage(mainId, '旧图', undefined,
+      JSON.stringify({ attachments: [{ id: 'old' }, { id: 'keep' }] }))
+    await attachments.bind(['old', 'keep'], mainId, user.id)
+    const transcript = await threads.appendSystemMessage({
+      threadId: mainId, content: '旧图转述',
+      metadataJson: JSON.stringify({ kind: 'image_transcription', source: 'attachment', attachmentIds: ['old', 'keep'] }),
+    })
+    const response = await router.request(`http://test/threads/${mainId}/messages/${user.id}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: '换图', expectedRevision: 1, attachmentIds: ['replacement', 'keep'] }),
+    })
+    expect(await response.json()).toMatchObject({ code: 'OK', data: {
+      messages: [{ content: '换图', revision: 2, attachments: [{ id: 'replacement' }, { id: 'keep' }] }],
+      deletedMessageIds: [String(transcript.id)],
+    } })
+    expect((await threads.getRegenerationSource(mainId, user.id, 2)).attachmentIds).toEqual(['replacement', 'keep'])
+    expect(await attachments.findById('old')).toMatchObject({ status: 'deleted' })
+    expect(await attachments.findById('replacement')).toMatchObject({ status: 'bound', messageId: user.id })
+  })
+
+  it('只改正文保留附件，显式空列表清空本次输入的绑定和重生成来源', async () => {
+    const { router } = createEndpoint()
+    const attachments = new AttachmentRepository(db)
+    await attachments.create({ id: 'file', threadId: mainId, kind: 'file', originalName: '原件',
+      mimeType: 'application/octet-stream', sizeBytes: 32, sha256: 'file', storageKey: 'file' })
+    const user = await threads.appendUserMessage(mainId, '原文', undefined, '{"attachments":[{"id":"file"}]}')
+    await attachments.bind(['file'], mainId, user.id)
+    const edit = (body: { content: string; expectedRevision: number; attachmentIds?: string[] }) =>
+      router.request(`http://test/threads/${mainId}/messages/${user.id}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      })
+    const kept = await edit({ content: '修订正文', expectedRevision: 1 })
+    expect(await kept.json()).toMatchObject({ code: 'OK', data: {
+      messages: [{ content: '修订正文', revision: 2, attachments: [{ id: 'file' }] }],
+    } })
+    expect((await threads.getRegenerationSource(mainId, user.id, 2)).attachmentIds).toEqual(['file'])
+    const cleared = await edit({ content: '去掉附件', expectedRevision: 2, attachmentIds: [] })
+    expect(await cleared.json()).toMatchObject({ code: 'OK', data: {
+      messages: [{ content: '去掉附件', revision: 3, attachments: [] }],
+    } })
+    expect((await threads.getRegenerationSource(mainId, user.id, 3)).attachmentIds).toEqual([])
+    expect(await attachments.listByMessageIds([user.id])).toEqual([])
+  })
+
+  it('修订冲突或部分附件不能绑定时，不改变原消息，也不占用有效的新上传', async () => {
+    const attachments = new AttachmentRepository(db)
+    for (const id of ['old', 'new', 'used']) {
+      await attachments.create({ id, threadId: mainId, kind: 'text', originalName: id + '.txt',
+        mimeType: 'text/plain', sizeBytes: 10, sha256: id, storageKey: id })
+    }
+    const user = await threads.appendUserMessage(mainId, '原消息', undefined, '{"attachments":[{"id":"old"}]}')
+    const other = await threads.appendUserMessage(mainId, '另一条消息')
+    await attachments.bind(['old'], mainId, user.id)
+    await attachments.bind(['used'], mainId, other.id)
+    await expect(threads.editMessage(user.id, '修订冲突', mainId, 2, ['new']))
+      .rejects.toMatchObject({ code: 'CONFLICT' })
+    await expect(threads.editMessage(user.id, '绑定冲突', mainId, 1, ['new', 'used']))
+      .rejects.toMatchObject({ code: 'CONFLICT' })
+    expect(await threads.getRegenerationSource(mainId, user.id, 1)).toMatchObject({
+      message: { content: '原消息' }, attachmentIds: ['old'],
+    })
+    expect(await attachments.findById('old')).toMatchObject({ status: 'bound', messageId: user.id })
+    expect(await attachments.findById('new')).toMatchObject({ status: 'uploaded', messageId: null })
+    expect(await attachments.findById('used')).toMatchObject({ status: 'bound', messageId: other.id })
   })
 
   it('仅完成和等待的执行消费对应修订，已失效来源可随新版本再次接续', async () => {

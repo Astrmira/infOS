@@ -143,6 +143,7 @@ const rewindSchema = z
 const editMessageSchema = z.object({
   content: z.string().min(1),
   expectedRevision: z.number().int().positive().optional(),
+  attachmentIds: z.array(z.string().min(1)).max(5).optional(),
 })
 
 // ─────────────────────────────────────────────
@@ -549,10 +550,13 @@ export function createChatRouter(ctx: AppContext) {
     const pageSize = Number.isFinite(requestedPageSize)
       ? Math.min(100, Math.max(1, requestedPageSize))
       : 60
-    const data = await ctx.conversationProjection.getSnapshot(threadId, {
-      beforeCursor,
-      pageSize,
-    })
+    const options = { beforeCursor, pageSize }
+    if (c.req.query('includeThread') === '1') {
+      const { projection, terminalOperationId } = await ctx.conversationProjection.getOpeningPage(thread, options)
+      return c.json({ code: 'OK', message: __t('server.routers', '获取成功'),
+        data: { ...projection, thread, terminalOperationId } })
+    }
+    const data = await ctx.conversationProjection.getSnapshot(threadId, options)
     return c.json({ code: 'OK', message: __t('server.routers', '获取成功'), data })
   })
 
@@ -586,6 +590,7 @@ export function createChatRouter(ctx: AppContext) {
       content?: string
     }
     const data = await ctx.conversationTurnService.previewTokenBudget({
+      signal: c.req.raw.signal,
       threadId: c.req.param('id'),
       agentId: body.agentId,
       content: body.content,
@@ -861,7 +866,13 @@ export function createChatRouter(ctx: AppContext) {
     const channel = 'desktop'
 
     const thread = await ctx.threadService.getOrCreateLatest(agentId, channel, 'conversation')
-    return c.json({ code: 'OK', message: __t('server.routers', '获取成功'), data: { thread } })
+    const page = body.includeProjection === true
+      ? await ctx.conversationProjection.getOpeningPage(thread, {
+          pageSize: typeof body.projectionPageSize === 'number' && Number.isSafeInteger(body.projectionPageSize)
+            ? body.projectionPageSize : undefined,
+        })
+      : undefined
+    return c.json({ code: 'OK', message: __t('server.routers', '获取成功'), data: { thread, ...page } })
   })
 
   router.post('/threads/:id/reset', historyMutation, async (c) => {
@@ -991,7 +1002,7 @@ export function createChatRouter(ctx: AppContext) {
   // ─────────────────────────────────────────────
 
   /**
-   * PATCH /api/threads/:id/messages/:msgId — 编辑消息内容
+   * PATCH /api/chat/threads/:id/messages/:msgId — 编辑消息正文和用户输入附件
    */
   router.patch(
     '/threads/:id/messages/:msgId',
@@ -1008,11 +1019,16 @@ export function createChatRouter(ctx: AppContext) {
         })
       }
       const body = c.req.valid('json')
+      if (body.attachmentIds?.some(id => ctx.conversationQueue.referencesAttachment(id)))
+        throw new AppError('CONFLICT', {
+          message: __t('server.attachment', '附件不可用或已被其他消息使用，请重新打开编辑'),
+        })
       const success = await ctx.threadService.editMessage(
         msgId,
         body.content,
         threadId,
         body.expectedRevision,
+        body.attachmentIds,
       )
       if (!success) {
         throw new AppError('NOT_FOUND', { message: '消息不存在' })
@@ -1023,7 +1039,10 @@ export function createChatRouter(ctx: AppContext) {
         pageSize: 100,
       })
       ctx.conversationQueue.historyChanged(threadId, false)
-      return c.json({ code: 'OK', message: __t('server.routers', '消息已更新'), data })
+      const snapshot = body.attachmentIds && !data.deletedMessageIds
+        ? { ...data, deletedMessageIds: ctx.threadService.getDeletedMessageIds(threadId).map(String) }
+        : data
+      return c.json({ code: 'OK', message: __t('server.routers', '消息已更新'), data: snapshot })
     },
   )
 

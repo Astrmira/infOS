@@ -43,6 +43,7 @@ export function useChatScroll(
   let active = true
   let scrollFrame = 0
   let followFrame = 0
+  let readingRevision = 0
   const resizeObserver =
     typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleFollow) : undefined
 
@@ -128,6 +129,7 @@ export function useChatScroll(
       event.type === 'touchmove' ||
       (event instanceof KeyboardEvent && ['PageUp', 'Home', 'ArrowUp'].includes(event.key))
     ) {
+      readingRevision++
       isAtBottom.value = false
       showScrollDown.value = true
     }
@@ -165,6 +167,8 @@ export function useChatScroll(
   return {
     isAtBottom,
     showScrollDown,
+    scheduleFollow,
+    readingRevision: () => readingRevision,
     scrollToBottom,
     checkBottom,
     observeContent,

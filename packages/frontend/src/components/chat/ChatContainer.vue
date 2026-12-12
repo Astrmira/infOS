@@ -30,6 +30,8 @@ import ThreadMessageBubble from './ThreadMessageBubble.vue'
 import { continuesSpeaker } from '../../stores/mainConversationTimeline'
 import { isLocalOwnerMessage } from '../../lib/userMessageIdentity'
 import InputBar from './InputBar.vue'
+import AttachmentDraftRow from './AttachmentDraftRow.vue'
+import { useEditAttachments } from '../../composables/chat/useEditAttachments'
 import ConversationQueue from './ConversationQueue.vue'
 import { useConversationQueue } from '../../composables/chat/useConversationQueue'
 import { queueErrorMessage } from '../../composables/chat/queueFeedback'
@@ -120,7 +122,7 @@ function observeInputArea() {
   inputResizeObserver ??= new ResizeObserver(() => {
     inputAreaHeight.value = inputAreaRef.value?.offsetHeight ?? 112
     // 清单收放时保持底部阅读位置，用户翻阅历史时不抢滚动。
-    if (isAtBottom.value && !props.focusRequest && !disposed) scrollToBottom(false)
+    if (!props.focusRequest && !disposed) scheduleFollow()
   })
   inputResizeObserver.observe(inputAreaRef.value)
 }
@@ -327,7 +329,7 @@ const messageCount = computed(() => messages.value.length)
 
 // ── 滚动管理 ──
 
-const { showScrollDown, scrollToBottom, isAtBottom, observeContent, unobserveContent } =
+const { showScrollDown, scrollToBottom, isAtBottom, observeContent, unobserveContent, scheduleFollow, readingRevision } =
   useChatScroll(
     containerRef,
     messageCount,
@@ -514,18 +516,8 @@ async function handleSend(
   const requestThreadId = threadStore.threadId
   const expectedGeneration = threadStore.threadGeneration
   const ownsInput = () => threadStore.threadId === requestThreadId &&
-    threadStore.threadGeneration === expectedGeneration && props.agentId === requestAgentId
-  // 没有可用模型时直接提示并把文字留在输入框；检查期间切走会话也不再发送。
-  if (!(await ensureUsableModel(requestThreadId)) || !ownsInput()) {
-    complete(false)
-    return
-  }
-  // 环境事件（默认关闭）：取走自上次以来记下的变化，随这条消息附带给她。
-  const environmentEvents = await takeEnvironmentEvents(requestAgentId)
-  if (!ownsInput()) {
-    complete(false)
-    return
-  }
+    threadStore.threadGeneration === expectedGeneration && props.agentId === requestAgentId &&
+    threadStore.agentId === requestAgentId && !props.switching && !threadStore.navigationTarget && !disposed
   const success = await queue.enqueue(
     {
       threadId: requestThreadId,
@@ -536,9 +528,17 @@ async function handleSend(
       attachmentIds,
       imageMode,
       workspaceContext,
-      ...(environmentEvents ? { environmentEvents } : {}),
     },
-    { attachments },
+    {
+      attachments,
+      // 先给出本地反馈。只有模型可用且仍在原会话，才消费环境事件并提交。
+      async prepare(input) {
+        if (!(await ensureUsableModel(requestThreadId)) || !ownsInput()) return false
+        const events = await takeEnvironmentEvents(requestAgentId)
+        if (events) input.environmentEvents = events
+        return ownsInput()
+      },
+    },
   )
   if (success && ownsInput()) {
     returnedWorkspaceContext.value = undefined
@@ -546,8 +546,6 @@ async function handleSend(
     emit('contextConsumed')
   }
   complete(success)
-  await nextTick()
-  scrollToBottom()
 }
 
 async function handleNewThread() {
@@ -574,9 +572,26 @@ const editSaving = ref(false)
 const editContext = ref<{
   threadId: string
   agentId: string
+  generation: number
   revision?: number
   origin?: { message: StoredMessage; occurrenceFromEnd: number }
 } | null>(null)
+const canEditAttachments = computed(() =>
+  editingMessage.value?.role === 'user' && editContext.value?.origin?.message.role === 'user',
+)
+const editFiles = useEditAttachments(() =>
+  canEditAttachments.value && !editSaving.value && !props.switching && !threadStore.navigationTarget
+    ? inputBarRef.value : null,
+)
+const { items: editItems, drop: editDrop } = editFiles
+const canSaveEdit = computed(() =>
+  !editSaving.value && !isGenerating.value && editFiles.ready.value &&
+  (!!editText.value.trim() || editItems.value.length > 0),
+)
+
+watch([() => threadStore.threadId, () => threadStore.threadGeneration, () => props.agentId], () => {
+  if (editingMessage.value) cancelEdit()
+})
 
 /** 进入编辑模式 */
 function handleEdit(msg: BubbleMessage) {
@@ -591,6 +606,7 @@ function handleEdit(msg: BubbleMessage) {
   editContext.value = {
     threadId: threadStore.threadId,
     agentId: props.agentId,
+    generation: threadStore.threadGeneration,
     revision: snapshot?.revision,
     origin: snapshot
       ? {
@@ -599,6 +615,7 @@ function handleEdit(msg: BubbleMessage) {
         }
       : undefined,
   }
+  editFiles.begin(threadStore.threadId, canEditAttachments.value ? snapshot?.attachments ?? [] : [])
   editText.value = msg.content
   nextTick(() => {
     if (editingMessage.value?.id === msg.id) editTextarea.value?.focus()
@@ -607,12 +624,14 @@ function handleEdit(msg: BubbleMessage) {
 
 /** 保存编辑：首帧乐观更新文本与重生成气泡，持久化失败时无痕回滚并恢复编辑弹窗。 */
 async function saveEdit(regenerate = false) {
-  if (!editingMessage.value || !editContext.value || editSaving.value || isGenerating.value) return
+  if (!editingMessage.value || !editContext.value || !canSaveEdit.value) return
   const target = editingMessage.value
   const context = editContext.value
-  const nextContent = editText.value
-  if (!nextContent.trim()) return
+  const draftText = editText.value
+  const nextContent = draftText.trim() ? draftText : __t('ui.attachments', '请查看本轮附件。')
+  const attachmentIds = editFiles.changes()
   const stillCurrent = () =>
+    !disposed && threadStore.threadGeneration === context.generation &&
     threadStore.threadId === context.threadId &&
     threadStore.agentId === context.agentId &&
     currentAgent.activeAgentId === context.agentId &&
@@ -631,17 +650,16 @@ async function saveEdit(regenerate = false) {
     regenerate && threadStore.threadKind === 'main'
       ? queue.beginOptimisticRegeneration(context.threadId)
       : null
-  if (pendingRegen) {
-    void nextTick(() => scrollToBottom())
-  }
   try {
     const response = await threadStore.editMessage(
       target.id,
       nextContent,
       context.revision,
       context.origin,
+      attachmentIds,
     )
     saved = true
+    editFiles.clear(true)
     notif.toast(__t('ui.chat', '消息已保存'), { type: 'success' })
     if (regenerate) {
       if (!stillCurrent()) {
@@ -759,8 +777,8 @@ async function saveEdit(regenerate = false) {
       queue.cancelOptimisticTurn(pendingRegen)
       if (stillCurrent()) {
         editingMessage.value = target
-        editText.value = nextContent
-      }
+        editText.value = draftText
+      } else editFiles.clear()
     }
     logger.error('ChatContainer', __t('logs.frontend.chat', '消息编辑保存失败'), err)
     notif.toast(
@@ -775,7 +793,9 @@ async function saveEdit(regenerate = false) {
 /** 取消编辑 */
 function cancelEdit() {
   if (editSaving.value) return
+  editFiles.clear()
   editingMessage.value = null
+  editContext.value = null
 }
 
 /** 退场后再清理草稿，避免淡出期间输入内容突然变空。 */
@@ -924,6 +944,7 @@ watch(
   () => [props.agentId, props.threadId, props.switching] as const,
   async ([agentId, threadId, switching]) => {
     const generation = ++historyActivationGeneration
+    const reading = readingRevision()
     // 外层正在执行明确导航时只呈现过渡，避免默认会话恢复抢占指定目标。
     if (switching) return
     try {
@@ -940,7 +961,7 @@ watch(
       await nextTick()
       if (generation !== historyActivationGeneration || props.agentId !== agentId) return
       if (props.focusRequest) await focusRequestedMessage()
-      else scrollToBottom(false)
+      else if (reading === readingRevision()) scrollToBottom(false)
     } catch (error) {
       if (generation !== historyActivationGeneration || props.agentId !== agentId) return
       // 真实错误由已有的历史加载错误区显示，异步 watch 不再抛到全局异常处理器。
@@ -967,7 +988,6 @@ onMounted(() => {
     if (disposed) remove()
     else removeSpeechAction = remove
   })
-  window.addEventListener('online', restoreProjection)
 
   if (!props.focusRequest) scrollToBottom(false)
 })
@@ -979,6 +999,7 @@ onActivated(() => {
 onDeactivated(() => inputResizeObserver?.disconnect())
 
 onUnmounted(() => {
+  cancelEdit()
   window.removeEventListener('infos:stop-message-audio', stopMessageAudio)
   disposed = true
   inputResizeObserver?.disconnect()
@@ -988,7 +1009,6 @@ onUnmounted(() => {
   stopMessageAudio()
   if (scrollFrame !== null) cancelAnimationFrame(scrollFrame)
   scrollFrame = null
-  window.removeEventListener('online', restoreProjection)
 
 })
 </script>
@@ -1241,6 +1261,11 @@ onUnmounted(() => {
           class="chat-edit-overlay"
           @click.self="cancelEdit"
           @keydown.esc.stop="cancelEdit"
+          @dragenter="editDrop.enter"
+          @dragover="editDrop.over"
+          @dragleave="editDrop.leave"
+          @drop="editDrop.drop"
+          @paste="editFiles.paste"
         >
           <div
             class="chat-edit-dialog"
@@ -1271,6 +1296,23 @@ onUnmounted(() => {
                 :disabled="editSaving"
                 rows="5"
               />
+              <div v-if="canEditAttachments" class="edit-files">
+                <input :ref="editFiles.picker" type="file" hidden @change="editFiles.selected" />
+                <AttachmentDraftRow v-for="item in editItems" :key="item.localKey"
+                  :item="item" editable :can-restore="editFiles.canRestore(item)" @remove="editFiles.remove(item)"
+                  @replace="editFiles.choose(item)" @retry="editFiles.retry(item)" />
+                <div class="edit-file-actions">
+                  <button type="button" class="chat-edit-btn chat-edit-cancel"
+                    :disabled="editItems.length >= 5" @click="editFiles.choose()">
+                    {{ __t('ui.attachments', '添加文件') }}
+                  </button>
+                  <span role="status">
+                    {{ editDrop.dragging.value ? __t('ui.attachments', '松开以上传文件')
+                      : editFiles.ready.value ? __t('ui.attachments', '附件更改在保存后生效')
+                      : __t('ui.attachments', '请等待附件就绪，或移除失败的附件') }}
+                  </span>
+                </div>
+              </div>
             </div>
             <footer class="chat-edit-actions">
               <button class="chat-edit-btn chat-edit-cancel" type="button" @click="cancelEdit">
@@ -1279,7 +1321,7 @@ onUnmounted(() => {
               <button
                 class="chat-edit-btn chat-edit-cancel"
                 type="button"
-                :disabled="editSaving || isGenerating || !editText.trim()"
+                :disabled="!canSaveEdit"
                 @click="saveEdit(false)"
               >
                 {{ __t('ui.chat', '仅保存') }}
@@ -1287,7 +1329,7 @@ onUnmounted(() => {
               <button
                 class="chat-edit-btn chat-edit-save"
                 type="button"
-                :disabled="editSaving || isGenerating || !editText.trim()"
+                :disabled="!canSaveEdit"
                 @click="saveEdit(true)"
               >
                 <PixelIcon name="check" size="xs" />
@@ -1701,6 +1743,17 @@ onUnmounted(() => {
   overscroll-behavior: contain;
 }
 
+.edit-files { margin-top: 10px; }
+.edit-file-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-top: 6px;
+  color: var(--ui-text-secondary);
+  font-size: 12px;
+}
+.chat-edit-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .chat-edit-textarea {
   display: block;
   box-sizing: border-box;

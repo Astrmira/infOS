@@ -1,5 +1,5 @@
 /** 编辑正文时同步展示块，保留工具、思考及原始审计信息。 */
-export function editedMessageMetadata(raw: string | null, content: string): string {
+export function editedMessageMetadata(raw: string | null, content: string, attachments?: unknown[]): string {
   let metadata: Record<string, unknown> = {}
   try {
     const value = JSON.parse(raw || '{}')
@@ -7,6 +7,7 @@ export function editedMessageMetadata(raw: string | null, content: string): stri
   } catch {
     /* 损坏的元数据不能阻止正文保存。 */
   }
+  if (attachments !== undefined) metadata.attachments = attachments
   if (Array.isArray(metadata.contentBlocks)) {
     let replaced = false
     const blocks = metadata.contentBlocks.flatMap((block: Record<string, unknown> | null) => {

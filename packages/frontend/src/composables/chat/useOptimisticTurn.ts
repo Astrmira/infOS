@@ -143,6 +143,7 @@ export function useOptimisticTurn(snapshot: Ref<ConversationQueueSnapshot>) {
     accept,
     cancel,
     inFlight,
+    owns: (id: string) => optimistic?.id === id,
     take,
     warnIfUnsent,
     reset,

@@ -157,7 +157,9 @@ export const chatApi = {
       signal: AbortSignal.timeout(10_000),
     }),
 
-  editMessage: (threadId: string, msgId: string, content: string, expectedRevision?: number) =>
+  editMessage: (
+    threadId: string, msgId: string, content: string, expectedRevision?: number, attachmentIds?: string[],
+  ) =>
     historyRequest(
       threadId,
       apiClient.patch<ConversationProjectionSnapshot>(
@@ -165,6 +167,7 @@ export const chatApi = {
         {
           content,
           expectedRevision,
+          attachmentIds,
         },
       ),
       false,

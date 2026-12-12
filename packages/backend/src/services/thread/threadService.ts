@@ -886,6 +886,7 @@ export class ThreadService {
     newContent: string,
     expectedThreadId?: string,
     expectedRevision?: number,
+    attachmentIds?: string[],
   ): Promise<boolean> {
     const context = await this.threadRepo.getMessageCoverageContext(messageId)
     if (
@@ -894,9 +895,9 @@ export class ThreadService {
       (expectedThreadId && context.threadId !== expectedThreadId)
     )
       return false
-    const success = await this.threadRepo.editMessage(messageId, newContent, expectedRevision)
+    const success = await this.threadRepo.editMessage(messageId, newContent, expectedRevision, attachmentIds)
     if (!success && expectedRevision !== undefined)
-      throw new AppError('CONFLICT', { message: '消息已更新，请重新打开编辑后再保存' })
+      throw new AppError('CONFLICT', { message: __t('server.attachment', '消息已更新，请重新打开编辑后再保存') })
     if (success) {
       await this.invalidateConversationSource(messageId, context.threadId)
       if (context?.pairId) {

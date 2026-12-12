@@ -336,7 +336,10 @@ describe('useThreadStore', () => {
               imageTranscription: false,
               contentBlocks: [],
               toolCalls: [],
-              attachments: [],
+              attachments: id === '12' ? [
+                { id: 'new', kind: 'image', name: '新图.png', mimeType: 'image/png', sizeBytes: 64 },
+                { id: 'keep', kind: 'file', name: '原件.bin', mimeType: 'application/octet-stream', sizeBytes: 80 },
+              ] : [],
             },
           ],
           surfaces: [],
@@ -355,13 +358,19 @@ describe('useThreadStore', () => {
       revision: 1,
     })
 
-    await store.editMessage('12', '新内容')
-    expect(store.messages[0]).toMatchObject({ id: '12', content: '新内容', revision: 2 })
+    await store.editMessage('12', '新内容', undefined, undefined, ['new', 'keep'])
+    expect(store.messages[0]).toMatchObject({
+      id: '12', content: '新内容', revision: 2,
+      attachments: [
+        { id: 'new', messageId: 12, originalName: '新图.png', status: 'bound' },
+        { id: 'keep', messageId: 12, originalName: '原件.bin', status: 'bound' },
+      ],
+    })
     store.deleteMessage('12')
     await store.editMessage('13', '新草稿')
 
-    expect(apiMocks.chatEditMessage).toHaveBeenCalledWith('thread-1', '12', '新内容', 1)
-    expect(apiMocks.chatEditMessage).toHaveBeenCalledWith('thread-1', '13', '新草稿', 1)
+    expect(apiMocks.chatEditMessage).toHaveBeenCalledWith('thread-1', '12', '新内容', 1, ['new', 'keep'])
+    expect(apiMocks.chatEditMessage).toHaveBeenCalledWith('thread-1', '13', '新草稿', 1, undefined)
     expect(apiMocks.chatDeleteMessage).toHaveBeenCalledWith('thread-1', '12')
     expect(store.messages).toEqual([
       expect.objectContaining({ id: '13', role: 'assistant', content: '新草稿', revision: 2 }),

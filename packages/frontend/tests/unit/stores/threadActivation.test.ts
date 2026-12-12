@@ -386,9 +386,8 @@ describe('最近会话激活与初始化竞态', () => {
     api.projection.mockReturnValueOnce(delayed.promise)
     const controller = new AbortController()
     const restoring = store.loadThreadMessages('pero-thread', 'pero', controller.signal)
-    expect(store.isLoadingHistory).toBe(true)
+    expect(store.isLoadingHistory).toBe(false)
     controller.abort()
-    expect(api.get.mock.lastCall?.[1].signal.aborted).toBe(true)
     expect(api.projection.mock.lastCall?.[1].signal.aborted).toBe(true)
     expect(store.isLoadingHistory).toBe(false)
     store.addMessage({
@@ -657,8 +656,21 @@ describe('最近会话激活与初始化竞态', () => {
     expect(api.projection).toHaveBeenCalledTimes(1)
     await store.loadLatestThread('pero')
     expect(api.latest).toHaveBeenCalledTimes(1)
-    expect(api.get).toHaveBeenCalledWith('pero-thread', { page: 1, pageSize: 1 })
+    expect(api.get).toHaveBeenCalledWith('pero-thread', expect.objectContaining({ page: 1, pageSize: 1 }))
     expect(api.projection).toHaveBeenCalledTimes(2)
+  })
+  it('同一响应中的会话、历史和结算身份作为同一个版本接收', async () => {
+    const store = useThreadStore()
+    const projection = { ...historyPage([7, 8], 8), historyVersion: '1:3:8:time' }
+    api.latest.mockResolvedValueOnce({ data: {
+      thread: recordFor('pero-thread'), projection, terminalOperationId: 'terminal-8',
+    } })
+    await store.ensureLatestThread('pero')
+    expect(store.messages.map(message => message.id)).toEqual(['7', '8'])
+    expect(store.hasAppliedTerminal('terminal-8')).toBe(true)
+    expect(store.hasHistoryVersion('1:3:8:time')).toBe(true)
+    expect(store.hasHistoryVersion('1:4:8:time')).toBe(false)
+    expect(store.hasMoreHistory).toBe(true)
   })
   it('主窗口与聊天组件同时恢复同一角色时共用一次请求', async () => {
     const latest = deferred<ReturnType<typeof latestResponse>>()

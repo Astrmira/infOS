@@ -81,6 +81,63 @@ describe('transport runtime helpers', () => {
   })
 })
 
+describe('附件传输', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  function stubUpload() {
+    setWindow({ location: { origin: 'https://chat.example' } })
+    const request = {
+      upload: {
+        onprogress: (_event: Pick<ProgressEvent, 'lengthComputable' | 'loaded' | 'total'>) => {},
+        onload: () => {},
+      },
+      open: vi.fn(),
+      setRequestHeader: vi.fn(),
+      send: vi.fn(),
+      getResponseHeader: () => 'application/json',
+      status: 201,
+      statusText: 'Created',
+      responseText: JSON.stringify({ code: 'OK', data: { id: 'confirmed' } }),
+      onload: () => {},
+      onabort: () => {},
+      abort() { this.onabort() },
+    }
+    vi.stubGlobal('XMLHttpRequest', class { constructor() { return request } })
+    return request
+  }
+
+  it('上传进度只代表请求体传输，附件身份由服务端回执确认', async () => {
+    const xhr = stubUpload()
+    const { clientFetch } = await importTransport()
+    const body = new FormData()
+    body.append('threadId', 'current')
+    const progress: number[] = []
+    const response = clientFetch('https://chat.example/api/attachments', {
+      method: 'POST', body, onUploadProgress: fraction => progress.push(fraction),
+    })
+    expect(xhr.send.mock.calls[0]![0]).toBe(body)
+    xhr.upload.onprogress({ lengthComputable: true, loaded: 1, total: 4 })
+    xhr.upload.onload()
+    expect(progress).toEqual([0.25, 1])
+    xhr.onload()
+    const confirmed = await response
+    expect(confirmed.status).toBe(201)
+    expect(await confirmed.json()).toEqual({ code: 'OK', data: { id: 'confirmed' } })
+  })
+
+  it('传输期间取消请求，迟到的确认不能使已取消请求成功', async () => {
+    const xhr = stubUpload()
+    const { clientFetch } = await importTransport()
+    const controller = new AbortController()
+    const response = clientFetch('https://chat.example/api/attachments', {
+      method: 'POST', body: new FormData(), onUploadProgress: () => {}, signal: controller.signal,
+    })
+    controller.abort()
+    xhr.onload()
+    await expect(response).rejects.toBe(controller.signal.reason)
+  })
+})
+
 describe('本机鉴权恢复', () => {
   afterEach(() => vi.unstubAllGlobals())
 

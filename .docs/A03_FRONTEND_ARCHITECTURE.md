@@ -66,24 +66,26 @@
 
 ### 3.3 首帧同步富文本与流式帧合并 (60fps)
 
-针对历史与 SSE 流式 Markdown 消息，采用 **"稳定区同步首帧 + 尾部区帧合并"** 分段架构：
+对话的流式 Markdown 使用 `StreamMarkdownSegmenter` 按节点扫描新增的完整行，保留原有稳定分段和一个活跃尾部。
 
-1. **稳定区 (Stable)**：已闭合的消息与稳定分段在首帧同步执行 `renderChatRichTextResult` 并直接挂载净化后的 HTML，消除纯文本占位切换到富文本时的排版跳动。
-2. **尾部区 (Tail)**：正在追加的流式块沿同一富文本管线渲染，不额外经历纯文本降级态。
-3. **调度**：流式未闭合块通过 `requestAnimationFrame` 将同一显示帧内的多次 delta 合并为单次 DOM 更新（最高 60fps），收口转为 `stable` 时立即取消挂起帧并同步提交最终分段。
+1. 活跃尾部由 `StreamText` 追加文本节点。首段直接显示，间歇到达的小批量增量可分两帧显示，改写或提交时以最新源码为准。
+2. `useCompositorStore` 逐帧核对代次、序号和操作 ID，同批连续追加到同一节点的文字共用该批次创建的节点。已经发布的节点保持不变。
+3. 代码围栏完整闭合后即可高亮，块公式和 HTML 块保留边界。稳定分段由 `ChatRichText` 解析、清理 HTML 并缓存。提交时取消尾部调度，只处理余下源码。
 
 ### 3.4 对话历史分页、虚拟列表与会话投影缓存
 
 对话页不得一次加载并挂载整个 Thread，也不得依赖固定 200 条 Projection 上限掩盖 DOM 增长。采用以下组合策略：
 
-- 首次请求最新 60 条消息。`ChatContainer.vue → useChatVirtualList.ts` 使用 `@tanstack/vue-virtual` 挂载可见范围及前后各 5 条缓冲消息，接近顶部后按游标加载更早历史。稳定行键由角色、Thread 与 `renderKey(messageId)` 组成，客户端消息确认后沿用原有乐观身份。`anchorTo: end` 处理头部补页的阅读锚点，相邻的已挂载行按普通文档流排列，跳过的区间由虚拟列表预留高度。行尺寸由共享 `ResizeObserver` 跟踪，`useChatScroll` 继续负责流式吸底与用户上翻后的解除跟随。
+- 未命中缓存时先取最近 24 条正式消息，按游标向上每次补读 60 条。`ChatContainer.vue → useChatVirtualList.ts` 使用 `@tanstack/vue-virtual` 挂载可见范围及前后各 5 条缓冲消息，接近顶部后按游标加载更早历史。稳定行键由角色、Thread 与 `renderKey(messageId)` 组成，客户端消息确认后沿用原有乐观身份。`anchorTo: end` 处理头部补页的阅读锚点，相邻的已挂载行按普通文档流排列，跳过的区间由虚拟列表预留高度。行尺寸由共享 `ResizeObserver` 跟踪，`useChatScroll` 继续负责流式吸底与用户上翻后的解除跟随。
 - `useThreadStore.ts` 缓存最近 12 个会话的消息、消息 Surface 和翻页游标。重新进入时先恢复缓存，再读取最新 60 条。同一角色、会话和代次内，若首页最早一条消息仍在已读区间中，且锚点前的记录数量与服务端一致，就保留这段历史。区间失去交集或出现无法定位的跨端删除时，客户端从新首页的游标向前补读。补页只追加缺失的消息与对应 Surface，当前求助和审批以首页或实时投影为准。
 - Gateway 推送会话求助的创建和结束。主面板可见时每 4 秒查询当前角色与会话待回答的请求，将其 ID 与会话中显示的求助逐一比对，仅在两者有差异时重读首页。后台任务求助由任务中心单独维护。会话切换后丢弃旧查询结果，执行终态优先于先前发出的历史读取。
 - 流式消息、当前播放消息、交互 Surface、含展开详情的消息、当前焦点及文本选区覆盖的消息通过 `rangeExtractor` 保持挂载。原生音视频播放事件与详情展开属性更新挂载集合，关闭详情或收起选区后恢复范围回收。窗口宽度或字体加载变化会重测行高，保留当前阅读锚点或底部位置。KeepAlive 与主面板可见性控制测量观察器生命周期。
-- 虚拟列表读取 Thread 的消息顺序和稳定行键。每个已挂载的 `ThreadMessageBubble.vue` 通过自己的 `surfaceId` 读取浅响应式 Map 中的节点。每批正文增量只发布发生变化的 Surface。交互与运行状态变更时，Compositor 同步维护需要持续挂载的 Surface 集合。已提交 Markdown 以源码为键使用有界 LRU 缓存。
+- 虚拟列表读取 Thread 的消息顺序和稳定行键。每个已挂载的 `ThreadMessageBubble.vue` 通过自己的 `surfaceId` 读取浅响应式 Map 中的节点。每批正文增量只发布发生变化的 Surface。交互与运行状态变更时，Compositor 同步维护需要持续挂载的 Surface 集合。已提交 Markdown 以源码为键使用有界 LRU 缓存。 终态合并先核对消息和 Surface 身份、代次与修订，再比较原始投影字段。同修订的附件、工具状态或审批发生变化时仍替换对象。
 - 队列结算时，客户端先应用终态中的持久消息、审批与分页信息，再用队列响应的 `terminalOperationId` 核对本地已应用的终态。双方一致且本地历史仍有效时直接结束同步。断流、暂停、读取失败或旧服务端省略标识时，客户端通过历史接口恢复。
 - 对话、工作区和桌宠按当前 Thread 登记实时观察。同一 Gateway 连接中的观察者共用订阅，最后一个观察者离开时释放对应历史基线。Gateway 在分发给各个消费者之前还原增量投影。协议字段见 [流式与队列契约](./S02_API_SPEC.md#9-aios-thread-sse-与能力契约)。
-- 已确认订阅的空闲队列逐步延长兜底轮询间隔，前台最长 30 秒、后台最长 60 秒。服务端通知、发送和回到前台会唤醒同步。执行中或连接缺少实时订阅时采用前台 2 秒、后台 8 秒的轮询间隔。读取期间收到新的变更会在本次读取后再同步一次。
+- 订阅正常时优先使用[队列摘要](./B26_CONVERSATION_QUEUE.md)。近期仍在收帧的执行每 9 秒校准一次，空闲时逐步延长至前台 30 秒、后台 60 秒。没有订阅或实时画面时按前台 2 秒、后台 8 秒补偿，网络错误连续发生时退避至最长 16 秒，鉴权失效沿用独立的身份恢复流程。
+- 发送时空闲会话先加入本地用户消息和回复占位，再检查模型、收集环境事件并入队。检查失败撤销占位，入队确认不改变用户的滚动位置。输入区高度调整、滚动跟随和虚拟列表重测分别按绘制帧合并，用户上翻或选择文本时暂停跟随。
+- `api/chatReadCache.ts` 按服务器、语言和配置类型共享在途请求。模型设置短暂保留 2.5 秒，语音及中继能力保留 15 秒，工具列表只合并在途请求。身份、配置或连接改变时清理缓存。
 - `useMessageVisibility.ts` 将同一批 `IntersectionObserver` 回调合并后通过 `setSuspendedBatch` 一次性提交，不可见时以容器样式类暂停动画并暂停 Video、Audio，卸载 iframe、Mermaid 与 Programmable Surface 等重型运行时；恢复时使用缓存高度避免滚动跳变。
 - KaTeX、Mermaid 等重型渲染依赖按首次命中公式或图表语法时动态加载。
 - 已完成助手回复的普通段落通过 `StreamMarkdown.vue → ChatRichText.vue → compositor/chatTextLayout.ts` 按需加载 `@chenglou/pretext`。准备结果按文字、字体、字距及语言缓存，宽度变化复用字宽计算换行与高度。共享缓存最多 256 项、20 万字符，超大文本采用原生布局。
@@ -339,7 +341,7 @@ surface.upsert-node / surface.patch-node / surface.commit / surface.fail / surfa
 - **Surface 树与生命周期**：Compositor 管理 Surface Tree、Revision 与稳定 Node ID，路由键鼠与无障碍输入，按可见性冻结动画、Canvas、视频与重型组件；流式渲染分离稳定区（已完成复杂子树保持稳定身份，Mermaid/KaTeX/代码/工具卡各自持有独立生命周期）与活动尾部，非当前视图继续推进 Projection 但暂停无效 DOM 更新。
 - **富文本与公式缓存**（`chatRichRenderer`）：同步返回 HTML 使用 `renderChatRichText`，管理缓存使用返回 `{html, mathReady}` 的 `renderChatRichTextResult`，`prepareChatRichText` 按需加载公式依赖（`peromath` 围栏与渲染共用 Marked 词法与语言归一化规则）。窗口内存驻留含资源卡、隔离预览分段与已净化 HTML 的渲染快照（源码、预览模式与语言未变时复用分段对象及 DOM）；未就绪公式降级结果不入底层 HTML 缓存、组件驻留快照或共享缓存，待依赖就绪事件到达后对可见视图重渲染（离屏等恢复可见再渲染，预览销毁或替换时清理订阅）。缓存只存当前窗口内存。
 - **全局审批兜底**：`useApprovalStore` 前台每 `4` 秒拉取全局 pending 列表，窗口隐藏或被应用标签遮盖时降为每 `60` 秒补齐，恢复可见立即刷新（弥补 Gateway 仅向当前角色输入席位推送的局限）；等价结果复用原 Map 引用避免冗余更新，停止轮询时清理定时器。
-- **游标分页与预算**：Conversation Projection 按游标返回请求窗口与 `hasMoreBefore / beforeCursor`，追加历史时按 `messageId + revision` 复用对象，工具结果按 `callId` 建立索引（不在模板渲染阶段线性扫描 Surface Node）。输入栏 Token 计数在 ReAct 期间读取当前 Thread 与 Principal 的活动 Surface 逐轮更新（区分请求估算与上游实测，与累计 Token 消费分列）并暂停草稿预算请求，切换角色或 Thread 清空旧预览；草稿预算预览不触发远程记忆检索并标注「不含待检索记忆」。模型配置页重拉模型列表先清空旧候选，接口失败展示后端真实错误，返回空列表时提示手动输入模型名。
+- **游标分页与预算**：Conversation Projection 按游标返回请求窗口与 `hasMoreBefore / beforeCursor`，追加历史时按 `messageId + revision` 复用对象，工具结果按 `callId` 建立索引（不在模板渲染阶段线性扫描 Surface Node）。输入栏 Token 计数在 ReAct 期间读取当前 Thread 与 Principal 的活动 Surface 逐轮更新（区分请求估算与上游实测，与累计 Token 消费分列）并暂停草稿预算请求，切换角色或 Thread 清空旧预览；会话历史版本、模型、技能或工具变化时重新请求空草稿的上下文预算，取消过期请求。输入期间仅在本地估算草稿增量，尾部增删复用之前的统计。预算预览不触发记忆检索，实际模型调用仍由后端编译完整上下文。模型配置页重拉模型列表先清空旧候选，接口失败展示后端真实错误，返回空列表时提示手动输入模型名。
 - **附件上传与录音入口**：输入栏单个「文件」选择入口、拖拽文件与粘贴文件复用同一流式处理——立即生成本地 `0ms` 缩略占位，最多 `3` 路并发异步校验能力、建会话并上传原件（上传完成前锁定发送按钮直至获取 `attachmentId`）；单文件上限 `100 MiB`，适格图片与小文本分别走原生识图、转述或上下文装配，超大文本、非 UTF-8、未知格式或模型不支持的图像保留原件引用（Agent 仅获得服务端存储路径与引用，目录拖入提示先压缩，嵌套输入栏防重传，切换会话撤销未完成上传批次）。录音按钮按会话设置所选模式（转写／原音）并在开始前复核真实能力。
 - **会话设置面板与滑块**（`SessionSettingsPanel.vue`、`SessionModelControls.vue`、`SessionSlider.vue`、`SessionSegment.vue`）：
   - 输入栏页脚左侧入口复用 `InputBarFoldout`（`variant="text"`，自定义 `trigger` 与 `head-actions` 插槽，点击外部/Escape/切 Thread 关闭、`no-drag` 标记）展示模式图标、当前模式与模型名称。`@floating-ui/vue` 以固定定位及 `offset / flip / shift / size` 处理避让、翻转与可用尺寸，展开期间通过 `autoUpdate` 跟随滚动、缩放及尺寸变化，定位完成后再移动焦点。`v-show` 保留选项状态，关闭时回收定位观察器。`SessionModelControls.vue` 读写模型与思考设置，`InputBar.vue` 保存模式、执行权限与识图／语音，采用**乐观先行 + Last-Write-Wins**，后台持久化不阻塞连续切换与发送，失败回滚至最近权威值。

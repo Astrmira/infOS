@@ -55,6 +55,7 @@ const segments = shallowRef<readonly RichTextSegment[]>([])
 let residentSnapshot: RichTextSnapshot | undefined
 let tailFrame = 0
 let tailInitialized = false
+let tailArrival = 0
 let disposed = false
 let mathPending = false
 let stopMathReady: (() => void) | undefined
@@ -104,26 +105,33 @@ function ensureMathSubscription(): void {
   })
 }
 
-function renderStreamingTailNow(): void {
-  try {
-    const { segments: nextSegments, mathReady } = buildRichSegments(
-      props.content,
-      false,
-      false,
-      false,
-    )
-    mathPending = !mathReady
-    if (mathPending) ensureMathSubscription()
-    segments.value = nextSegments
-  } catch {
-    segments.value = [{ type: 'rich-text', source: props.content }]
-  }
+/** 流式尾部只追加文本节点。段落稳定后再统一解析、清理 HTML、渲染公式与高亮。 */
+function renderStreamingTailNow(source = props.content): void {
+  mathPending = false
+  segments.value = [{ type: 'rich-text', source }]
 }
 
-/**
- * 首帧同步渲染富文本 HTML，彻底消除 StreamText -> v-html 的版式与行高抽搐；
- * 流式尾部按动画帧（16ms）节流合并更新，且在段落稳定时不发生样式跳变。
- */
+function scheduleTail(): void {
+  const now = performance.now()
+  const gap = now - tailArrival
+  tailArrival = now
+  if (tailFrame) return
+  const previous = segments.value[0]?.source ?? ''
+  const added = props.content.length - previous.length
+  // 高频小增量直接追加。间歇到达的一小批文字分两帧呈现，积压、改写和终态立即追平。
+  if (gap < 45 || added < 8 || added > 256 || !props.content.startsWith(previous)) {
+    renderStreamingTailNow()
+    return
+  }
+  let end = previous.length + Math.ceil(added / 2)
+  if (/[\uD800-\uDBFF]/.test(props.content[end - 1]!)) end++
+  renderStreamingTailNow(props.content.slice(0, end))
+  tailFrame = requestAnimationFrame(() => {
+    tailFrame = 0
+    if (!disposed && !props.stable) renderStreamingTailNow()
+  })
+}
+
 function updateSegments(): void {
   if (disposed) return
   if (!props.stable) {
@@ -135,14 +143,11 @@ function updateSegments(): void {
     if (!tailInitialized || !segments.value.length) {
       tailInitialized = true
       cancelTailFrame()
+      tailArrival = performance.now()
       renderStreamingTailNow()
       return
     }
-    if (tailFrame) return
-    tailFrame = requestAnimationFrame(() => {
-      tailFrame = 0
-      if (!disposed && !props.stable) renderStreamingTailNow()
-    })
+    scheduleTail()
     return
   }
 

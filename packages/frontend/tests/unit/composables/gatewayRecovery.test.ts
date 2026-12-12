@@ -169,6 +169,21 @@ describe('客户端 Gateway 连接恢复', () => {
     expect(Socket.instances.length).toBeGreaterThan(1)
   })
 
+  it('浏览器报告断网时，心跳仍可达的会话保留在途 RPC', async () => {
+    await client.connect()
+    const socket = Socket.instances[0]!
+    socket.ready()
+    const reply = client.request('gateway.subscribe', { streamId: 'approval:pero' })
+    const id = socket.sent().at(-1)!.id
+    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    window.dispatchEvent(new Event('offline'))
+    expect(socket.sent().at(-1)?.type).toBe('heartbeat')
+    socket.receive('heartbeat_ack')
+    socket.receive('response', { latestSequence: 42 }, { id })
+    expect(await reply).toEqual({ latestSequence: 42 })
+    expect(client.sessionId.value).toBe('session-1')
+  })
+
   it('锁屏后共用一次心跳确认原会话，正在等待的请求仍可收到响应', async () => {
     await client.connect()
     const old = Socket.instances[0]!

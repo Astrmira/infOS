@@ -1,4 +1,8 @@
 {
+  "会话数据不完整，请重新加载": "Conversation data is incomplete. Reload the conversation.",
+  "会话版本发生变化，请重新加载": "The conversation changed. Reload it to continue.",
+  "{0}：{1}": "{0}: {1}",
+  "预计输入{0}，草稿为本地估算": "Estimated input{0}, including a local draft estimate",
   "单聊": "Solo",
   "单聊模式": "Solo mode",
   "补充本轮": "Add to this reply",

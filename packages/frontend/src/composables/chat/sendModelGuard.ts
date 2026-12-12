@@ -3,17 +3,17 @@ import { threadsApi } from '../../api/modules/threadsApi'
 import { useNotificationStore } from '../../stores'
 
 /** 会话模型可用性内存缓存：避免每次点击发送都串行阻塞一趟 HTTP 请求。 */
-const usableModelCache = new Map<string, boolean>()
+const usableModelCache = new Map<string, { usable: boolean; until: number }>()
 
 if (typeof window !== 'undefined') {
-  window.addEventListener('infos:model-capabilities-changed', () => {
-    usableModelCache.clear()
-  })
+  for (const event of ['infos:model-capabilities-changed', 'infos:authorized', 'infos:unauthorized',
+    'infos:integrations-changed', 'infos:thread-reset', 'infos:gateway-ready'])
+    window.addEventListener(event, () => usableModelCache.clear())
 }
 
 export function cacheThreadUsableModel(threadId: string, usable: boolean): void {
   if (!threadId) return
-  usableModelCache.set(threadId, usable)
+  usableModelCache.set(threadId, { usable, until: Date.now() + (usable ? 60_000 : 2_500) })
   if (usableModelCache.size > 64) {
     const oldest = usableModelCache.keys().next().value
     if (oldest !== undefined) usableModelCache.delete(oldest)
@@ -28,7 +28,7 @@ export function invalidateUsableModelCache(threadId?: string): void {
 /** 发送前确认本会话能解析到模型；已缓存结果直接同步返回，查询失败时不拦截，交给服务端判断。 */
 async function hasUsableModel(threadId: string): Promise<boolean> {
   const cached = usableModelCache.get(threadId)
-  if (cached !== undefined) return cached
+  if (cached && cached.until > Date.now()) return cached.usable
   try {
     const response = await threadsApi.getModelSettings(threadId)
     const usable = !response.data || Boolean(response.data.effective.modelId)

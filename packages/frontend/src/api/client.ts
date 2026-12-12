@@ -6,7 +6,7 @@
  *
  */
 
-import { transport } from './transport'
+import { transport, type ApiRequestInit } from './transport'
 import { ApiError } from './errors'
 import type { ApiResponse } from '@infos/shared'
 
@@ -19,7 +19,7 @@ function isSuccessCode(code: string): boolean {
 
 class ApiClient {
   /** 通用请求 */
-  async request<T>(endpoint: string, options?: RequestInit): Promise<ApiResponse<T>> {
+  async request<T>(endpoint: string, options?: ApiRequestInit): Promise<ApiResponse<T>> {
     const res = await transport.request<T>(endpoint, options)
 
     if (!isSuccessCode(res.code)) {

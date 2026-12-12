@@ -34,7 +34,11 @@ export const attachmentsApi = {
   upload: (
     file: File,
     threadId: string,
-    options: { referenceOnly?: boolean; signal?: AbortSignal } = {},
+    options: {
+      referenceOnly?: boolean
+      signal?: AbortSignal
+      onUploadProgress?: (fraction: number) => void
+    } = {},
   ) => {
     const form = new FormData()
     form.append('file', file)
@@ -44,6 +48,7 @@ export const attachmentsApi = {
       method: 'POST',
       body: form,
       signal: options.signal,
+      onUploadProgress: options.onUploadProgress,
     })
   },
 

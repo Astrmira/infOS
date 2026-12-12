@@ -640,8 +640,15 @@ export class GatewayHub {
     else await this.broadcast(envelope)
   }
 
-  async pushQueueChanged(threadId: string): Promise<void> {
-    await this.deliverThreadFrame(createEnvelope('push', { action: 'conversation_queue_changed', threadId }), threadId)
+  async pushQueueChanged(threadId: string, readSync?: () => import('@infos/shared').ConversationQueueSync | undefined): Promise<void> {
+    if (![...this.nodes.values()].some(node => node.authenticated && !node.notificationOnly && node.watchedThreads?.has(threadId))) return
+    let sync
+    try {
+      sync = readSync?.()
+    } catch {
+      // 摘要是可选优化，读取失败时仍发送普通的队列变更通知。
+    }
+    await this.deliverThreadFrame(createEnvelope('push', { action: 'conversation_queue_changed', threadId, sync }), threadId)
   }
 
   private async deliverThreadFrame(envelope: GatewayEnvelope, threadId: string, frame?: SurfaceFrame): Promise<void> {

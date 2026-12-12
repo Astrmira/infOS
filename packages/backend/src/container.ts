@@ -176,7 +176,7 @@ import { AchievementRepository } from './repositories/achievement.repo'
 import { AchievementService } from './services/system/achievementService'
 import { ConversationQueueService } from './services/conversation/conversationQueueService'
 import { ConversationQueueRepository } from './repositories/conversationQueue.repo'
-import { ConversationProjectionService } from './projections/conversationProjectionService'
+import { ConversationProjectionService, conversationHistoryVersion } from './projections/conversationProjectionService'
 import { MainConversationInbox } from './services/conversation/mainConversationInbox'
 import { BackgroundTaskProjectionService } from './projections/backgroundTaskProjectionService'
 import { StrongholdProjectionService } from './projections/strongholdProjectionService'
@@ -2413,7 +2413,20 @@ export async function createAppContext(config: AppConfig): Promise<AppContext> {
             !['completed', 'failed', 'cancelled', 'timed_out'].includes(item.state),
         ),
     (agentId, threadId) => companionSchedulerService.notifyActivity(agentId, threadId),
-    (threadId) => { void gatewayHub.pushQueueChanged(threadId) },
+    (threadId) => {
+      void gatewayHub.pushQueueChanged(threadId, () => {
+        const state = conversationQueueRepo.syncState(threadId)
+        if (!state || Boolean(state.running) !== Boolean(runtimeStateService.getTaskInfo(threadId))) return
+        const { running } = state
+        const thread = { ...state.thread, messageCount: state.thread.messageCount ?? 0 }
+        return {
+          generation: thread.generation,
+          historyVersion: conversationHistoryVersion(thread),
+          terminalOperationId: conversationProjection.currentQueueTerminal(thread, running?.id),
+          running,
+        }
+      })
+    },
   )
   kernelLifecycle.defer(() => conversationQueue.stop())
   kernelLifecycle.defer(deliverHomeCards(home, conversationQueue))

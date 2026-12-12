@@ -26,6 +26,7 @@ import {
   type Component,
 } from 'vue'
 import { getTabLoader, warmTabsWhenIdle } from '../composables/main/tabRegistry'
+import { uploadingAttachments } from '../composables/chat/attachmentDraft'
 import { startFrontendPerformanceObserver } from '../compositor/performanceBaseline'
 import { useWindowVisibility } from '../composables/main/useWindowVisibility'
 import { useSensoryPreferences } from '../composables/ui/useSensoryPreferences'
@@ -403,6 +404,11 @@ const connectionState = computed(() =>
     : gateway.state.value,
 )
 const connectionLabel = computed(() => {
+  if (gateway.verifyingConnection.value) return __t('ui.navigation', '正在确认实时连接')
+  if (uploadingAttachments.value) {
+    if (connectionState.value === 'disconnected') return __t('ui.navigation', '实时连接已断开')
+    if (connectionState.value === 'reconnecting') return __t('ui.navigation', '实时连接重连中')
+  }
   switch (connectionState.value) {
     case 'connected': return __t('ui.navigation', '在线')
     case 'degraded': return __t('ui.navigation', '服务响应异常')
@@ -907,7 +913,7 @@ onMounted(() => {
         <div class="main-statusbar-left">
           <span
             class="main-status-dot"
-            :class="`main-status-dot--${connectionState}`"
+            :class="`main-status-dot--${gateway.verifyingConnection.value ? 'connecting' : connectionState}`"
           />
           <span class="main-status-text">
             {{ connectionLabel }}

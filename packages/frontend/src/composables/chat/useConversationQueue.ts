@@ -4,6 +4,7 @@ import type { AttachmentInfo } from '../../api/modules/attachmentsApi'
 import type {
   ConversationQueueItem,
   ConversationQueueSnapshot,
+  ConversationQueueSync,
   QueuedConversationInput,
   SurfaceFrame,
 } from '@infos/shared'
@@ -19,7 +20,7 @@ import { publishWorkspaceChanges } from './workspaceChanges'
 import { queueErrorMessage } from './queueFeedback'
 import { useOptimisticTurn, type OptimisticTurn } from './useOptimisticTurn'
 
-/** 队列内容以服务端为准；轮询负责断线补偿，Gateway 只负责实时显示。 */
+/** 订阅期间按服务端推送更新，复杂队列、漏帧和断线通过 HTTP 快照校准。 */
 export function useConversationQueue() {
   const threads = useThreadStore()
   const compositor = useCompositorStore()
@@ -30,7 +31,7 @@ export function useConversationQueue() {
   const historyVersion = ref(0)
   const pendingIds = new Map<string, string>()
   const submittedIds = new Set<string>()
-  const liveSurfaces = new Set<string>()
+  const liveSurfaces = new Map<string, { generation: string; sequence: number }>()
   let disposed = false
   let timer: ReturnType<typeof setTimeout> | undefined
   let revision = 0
@@ -49,11 +50,17 @@ export function useConversationQueue() {
   let idleRounds = 0
   let pollVersion = 0
   let refreshAgain = false
+  let failures = 0
+  let pushed: ConversationQueueSync | undefined
+  let recovering = false
   const gateway = useGateway({
     onSurface: applyFrame,
-    onQueueChanged(threadId, restoreHistory) {
+    onQueueChanged(threadId, restoreHistory, sync) {
       if (threadId !== threads.threadId || disposed) return
-      if (restoreHistory) {
+      pushed = sync
+      if (restoreHistory || (liveSurfaces.size && !gateway.isWatchingThread(threadId))) {
+        cancelRefresh()
+        recovering = true
         queuedRunObserved = true
         needsHistorySync = true
         lastFrameAt = 0
@@ -67,12 +74,16 @@ export function useConversationQueue() {
   }, { immediate: true, flush: 'sync' })
 
   function applyFrame(frame: SurfaceFrame) {
+    if (frame.threadId && frame.threadId !== threads.threadId) return
+    if (frame.threadGeneration !== undefined && frame.threadGeneration < threads.threadGeneration) return
     const operation = frame.operation
+    const previous = liveSurfaces.get(frame.surfaceId)
+    if (previous?.generation === frame.generation && frame.sequence <= previous.sequence) return
     if (operation.type === 'surface.open') {
       if (operation.threadId !== threads.threadId || operation.principalId !== threads.agentId)
         return
       cancelRefresh()
-      liveSurfaces.add(frame.surfaceId)
+      if (!pushed?.running) pushed = undefined
       queuedRunObserved = true
       needsHistorySync = true
       const id = `queue-live:${frame.surfaceId}`
@@ -91,25 +102,39 @@ export function useConversationQueue() {
       }
       if (!adopted) threads.streamingMessageId = id
       threads.generationState = 'thinking'
-      pollNow()
-    }
-    if (!liveSurfaces.has(frame.surfaceId)) {
+    } else if (!previous || previous.generation !== frame.generation) {
       if (operation.type === 'surface.settled' && !threads.isGenerating &&
           operation.snapshot.threadId === threads.threadId && operation.snapshot.principalId === threads.agentId)
         threads.applySurfaceFrame(frame)
       return
     }
     lastFrameAt = Date.now()
+    liveSurfaces.set(frame.surfaceId, { generation: frame.generation, sequence: frame.sequence })
     const terminal = operation.type === 'surface.commit' || operation.type === 'surface.settled'
+    if (!terminal && previous?.generation === frame.generation && frame.sequence > previous.sequence + 1) {
+      // 有序通道出现缺口时立即校准，不等下一次低频兜底。
+      cancelRefresh()
+      recovering = true
+      needsHistorySync = true
+      wakePoll()
+    }
     // 终态自带持久化快照，先撤销此前的队列读取，防止迟到的历史首页覆盖终态。
-    if (terminal) cancelRefresh()
+    if (terminal || operation.type === 'surface.fail') {
+      cancelRefresh()
+      if (pushed?.running) pushed = undefined
+    }
     threads.applySurfaceFrame(frame)
+    if (operation.type === 'surface.open') {
+      if (gateway.isWatchingThread(threads.threadId)) wakePoll()
+      else pollNow()
+    }
     if (operation.type === 'surface.commit')
       publishWorkspaceChanges(operation.message, threads.agentId, threads.threadId)
     if (operation.type === 'surface.commit' || operation.type === 'surface.fail' || operation.type === 'surface.settled') {
       liveSurfaces.delete(frame.surfaceId)
       threads.finishStreaming()
-      pollNow()
+      if (gateway.isWatchingThread(threads.threadId)) wakePoll()
+      else pollNow()
     } else if (operation.type === 'surface.upsert-node' && operation.node.kind === 'status') {
       const state = (operation.node.props as { state?: string }).state
       threads.generationState =
@@ -123,10 +148,33 @@ export function useConversationQueue() {
     }
   }
 
+  function takeQueueSync(threadId: string): ConversationQueueSnapshot | undefined {
+    const sync = pushed
+    pushed = undefined
+    if (!sync || recovering || !gateway.isWatchingThread(threadId) ||
+        sync.generation !== threads.threadGeneration || !Number.isSafeInteger(sync.generation) ||
+        typeof sync.historyVersion !== 'string' || !sync.historyVersion ||
+        (sync.terminalOperationId !== undefined && typeof sync.terminalOperationId !== 'string')) return
+    const items: ConversationQueueItem[] = []
+    const running = sync.running
+    if (running !== null) {
+      // 只有领取这一项会把 queued 的修订恰好增加一次，其他改动须获取完整输入。
+      if (!running || snapshot.value.threadId !== threadId) return
+      const known = snapshot.value.items.find(item => item.id === running.id)
+      if (!known || known.input.threadId !== threadId || (known.state !== 'queued' && known.state !== 'running') ||
+          known.revision + Number(known.state === 'queued') !== running.revision) return
+      items.push({ ...known, state: 'running', revision: running.revision })
+    }
+    return {
+      threadId, items, paused: false, drafts: [], active: !!running,
+      terminalOperationId: sync.terminalOperationId, historyVersion: sync.historyVersion,
+    }
+  }
+
   async function refresh() {
     const threadId = threads.threadId
     const agentId = threads.agentId
-    if (!threadId || disposed || refreshController || threads.navigationTarget) return
+    if (!threadId || disposed || changing.value || refreshController || threads.navigationTarget) return
     const controller = new AbortController()
     refreshController = controller
     const epoch = revision
@@ -147,7 +195,8 @@ export function useConversationQueue() {
             threads.threadId !== threadId || threads.agentId !== agentId || threads.navigationTarget) return
         waitingForAuthentication = false
       }
-      const response = await chatApi.queue(threadId, controller.signal)
+      const sync = takeQueueSync(threadId)
+      const next = sync ?? (await chatApi.queue(threadId, controller.signal)).data
       if (
         disposed ||
         controller.signal.aborted ||
@@ -156,10 +205,10 @@ export function useConversationQueue() {
         threads.navigationTarget ||
         threads.threadId !== threadId ||
         threads.agentId !== agentId ||
-        !response.data
+        !next
       )
         return
-      const next = response.data
+      failures = 0
       snapshot.value = next
       unavailable.value = false
       for (const id of submittedIds) {
@@ -173,30 +222,43 @@ export function useConversationQueue() {
       const historyConfirmed = next.terminalOperationId !== undefined &&
         threads.hasAppliedTerminal(next.terminalOperationId) &&
         !threads.isLoadingHistory && !threads.historyError && !next.paused
-      if (historyConfirmed) recoveredHistoryVersion = next.historyVersion
+      if (historyConfirmed) {
+        recovering = false
+        recoveredHistoryVersion = next.historyVersion
+      }
       if (running) {
         queuedRunObserved = true
         if (historyConfirmed) return
-        if (lastRunId !== running.id || needsHistorySync) {
-          lastRunId = running.id
-          needsHistorySync = false
-          // 正式用户消息已经由服务端写入；快照读取保留本地正在流式展示的 Shell。
-          await threads.loadThreadMessages(threadId, agentId, controller.signal)
-          if (controller.signal.aborted || epoch !== revision || disposed) return
-        }
-        if (!liveSurfaces.size || Date.now() - lastFrameAt > 8_000) {
-          const live = (await chatApi.queueLive(threadId, controller.signal)).data
-          if (controller.signal.aborted || epoch !== revision || disposed || threads.threadId !== threadId) return
-          if (live && live.state === 'open') {
+        const local = !recovering && gateway.isWatchingThread(threadId) && optimistic.owns(running.id)
+        // 已确认自己的领取推送时，给首帧留出到达机会；下一次校准仍无画面就补读。
+        const repairingLive = recovering && liveSurfaces.size > 0
+        const needLive = recovering || (!liveSurfaces.size ? !(local && sync) : Date.now() - lastFrameAt > 8_000)
+        const needHistory = (lastRunId !== running.id || needsHistorySync) && !local
+        const [history, response] = await Promise.all([
+          needHistory ? threads.loadThreadMessages(threadId, agentId, controller.signal) : undefined,
+          needLive ? chatApi.queueLive(threadId, controller.signal) : undefined,
+        ])
+        if (controller.signal.aborted || epoch !== revision || disposed || threads.threadId !== threadId) return
+        lastRunId = running.id
+        needsHistorySync = !!history && history.status !== 'loaded'
+        recovering = needsHistorySync || repairingLive
+        if (response) {
+          const live = response.data
+          if (live && live.state === 'open' && live.threadId === threadId && live.principalId === agentId &&
+              (live.threadGeneration === undefined || live.threadGeneration === threads.threadGeneration)) {
             compositor.flush()
             const current = compositor.get(live.surfaceId)
             if (
               !current ||
               current.generation !== live.generation ||
               current.sequence <= live.sequence
-            )
+            ) {
               compositor.install(live)
-            liveSurfaces.add(live.surfaceId)
+              recovering = needsHistorySync
+              liveSurfaces.set(live.surfaceId, { generation: live.generation, sequence: live.sequence })
+            } else {
+              liveSurfaces.set(current.surfaceId, { generation: current.generation, sequence: current.sequence })
+            }
             if (
               !optimistic.adopt(live.surfaceId) &&
               !threads.messages.some(
@@ -222,12 +284,15 @@ export function useConversationQueue() {
       } else if (queuedRunObserved && !next.active && !optimistic.inFlight(threadId, next)) {
         if (!historyConfirmed) {
           threads.finishStreaming()
+          for (const id of liveSurfaces.keys()) compositor.dispose(id)
+          liveSurfaces.clear()
           const result = await threads.loadThreadMessages(threadId, agentId, controller.signal)
           if (controller.signal.aborted || epoch !== revision || disposed || result.status !== 'loaded') return
           recoveredTerminal = next.terminalOperationId
           recoveredHistoryVersion = next.historyVersion
         }
         queuedRunObserved = false
+        recovering = false
         lastRunId = ''
         optimistic.warnIfUnsent(optimistic.take(threadId), next)
         window.dispatchEvent(new CustomEvent('infos:conversation-completed', {
@@ -237,7 +302,8 @@ export function useConversationQueue() {
           gateway.isWatchingThread(threadId) && !threads.isLoadingHistory &&
           (next.terminalOperationId
             ? !threads.hasAppliedTerminal(next.terminalOperationId) && recoveredTerminal !== next.terminalOperationId
-            : next.historyVersion && next.historyVersion !== recoveredHistoryVersion)) {
+            : next.historyVersion && next.historyVersion !== recoveredHistoryVersion &&
+              !threads.hasHistoryVersion?.(next.historyVersion))) {
         // 两次读取之间可能错过其他设备的整轮执行；终态提示被淘汰时按持久历史版本补读。
         const result = await threads.loadThreadMessages(threadId, agentId, controller.signal)
         if (!controller.signal.aborted && epoch === revision && result.status === 'loaded') {
@@ -255,6 +321,8 @@ export function useConversationQueue() {
         return
       }
       unavailable.value = true
+      failures = error instanceof ApiError && error.code === 'UNAUTHORIZED' ? 0 : Math.min(3, failures + 1)
+      controller.abort()
       if (error instanceof ApiError && error.code === 'UNAUTHORIZED') {
         waitingForAuthentication = true
         nextAuthenticationCheck = Date.now() + 5000
@@ -285,22 +353,41 @@ export function useConversationQueue() {
     controller?.abort()
   }
 
+  function finishMutation() {
+    changing.value = false
+    if (gateway.isWatchingThread(threads.threadId)) wakePoll()
+    else pollNow()
+  }
+
   async function enqueue(
     input: QueuedConversationInput,
-    options: { attachments?: AttachmentInfo[] } = {},
+    options: {
+      attachments?: AttachmentInfo[]
+      prepare?: (input: QueuedConversationInput) => Promise<boolean>
+    } = {},
   ): Promise<boolean> {
     mutationVersion++
+    cancelRefresh()
+    pushed = undefined
     const key = JSON.stringify(input)
     const id = pendingIds.get(key) ?? createClientUuid()
-    pendingIds.set(key, id)
     const epoch = revision
     changing.value = true
     // 发送即显示：用户消息与「正在思考」占位立刻出现，不等服务端开始回复。
     let turn = optimistic.begin(input, options.attachments, id)
+    let submitted = false
     const accept = () => {
-      if (optimistic.accept(turn, id)) queuedRunObserved = true
+      if (epoch === revision && optimistic.accept(turn, id)) queuedRunObserved = true
     }
     try {
+      if (options.prepare && (!(await options.prepare(input)) || epoch !== revision || disposed)) {
+        optimistic.cancel(turn)
+        return false
+      }
+      // 模型检查期间的推送早于本次提交，不能用它覆盖即将返回的队列响应。
+      pushed = undefined
+      pendingIds.set(key, id)
+      submitted = true
       const response = await chatApi.enqueue(input, id)
       pendingIds.delete(key)
       if (epoch === revision && response.data) {
@@ -309,9 +396,13 @@ export function useConversationQueue() {
         turn = optimistic.demoteIfQueuedBehind(turn, id, response.data)
       }
       accept()
-      pollNow()
       return true
     } catch (error) {
+      if (!submitted) {
+        optimistic.cancel(turn)
+        notify.toast(queueErrorMessage(error), { type: 'error' })
+        return false
+      }
       // 请求可能已经提交成功，只是确认响应丢失；使用同一身份核对，绝不换 ID 重发。
       try {
         const response = await chatApi.queue(input.threadId)
@@ -335,7 +426,7 @@ export function useConversationQueue() {
       })
       return false
     } finally {
-      changing.value = false
+      finishMutation()
     }
   }
 
@@ -346,13 +437,15 @@ export function useConversationQueue() {
     existingTurn?: OptimisticTurn | null,
   ): Promise<boolean> {
     mutationVersion++
+    cancelRefresh()
+    pushed = undefined
     const id = createClientUuid()
     const epoch = revision
     changing.value = true
     const turn =
       existingTurn !== undefined ? existingTurn : optimistic.beginRegeneration(targetThreadId)
     const accept = () => {
-      if (optimistic.accept(turn, id)) queuedRunObserved = true
+      if (epoch === revision && optimistic.accept(turn, id)) queuedRunObserved = true
     }
     try {
       const response = await chatApi.regenerate(targetThreadId, messageId, messageRevision, id)
@@ -361,7 +454,6 @@ export function useConversationQueue() {
         submittedIds.add(id)
       }
       accept()
-      pollNow()
       return true
     } catch (error) {
       try {
@@ -382,7 +474,7 @@ export function useConversationQueue() {
       notify.toast(queueErrorMessage(error), { type: 'error' })
       return false
     } finally {
-      changing.value = false
+      finishMutation()
     }
   }
 
@@ -399,6 +491,8 @@ export function useConversationQueue() {
   async function mutate(operation: () => ReturnType<typeof chatApi.controlQueue>, quiet = false) {
     if (changing.value) return false
     mutationVersion++
+    cancelRefresh()
+    pushed = undefined
     changing.value = true
     const epoch = revision
     try {
@@ -410,10 +504,9 @@ export function useConversationQueue() {
         logger.warn('ConversationQueue', __t('logs.frontend.chat', '队列操作失败'), error)
         notify.toast(queueErrorMessage(error), { type: 'error' })
       }
-      void refresh()
       return false
     } finally {
-      changing.value = false
+      finishMutation()
     }
   }
   async function acknowledgeDraft(item: ConversationQueueItem) {
@@ -445,6 +538,9 @@ export function useConversationQueue() {
     () => {
       revision++
       cancelRefresh()
+      pushed = undefined
+      recovering = false
+      failures = 0
       historyVersion.value++
       liveSurfaces.clear()
       submittedIds.clear()
@@ -489,7 +585,11 @@ export function useConversationQueue() {
       !refreshController && !unavailable.value && !changing.value
     idleRounds = idle ? Math.min(idleRounds + 1, 5) : 0
     const base = document.hidden ? 8_000 : 2_000
-    timer = setTimeout(poll, Math.min(base * 2 ** idleRounds, document.hidden ? 60_000 : 30_000))
+    const streaming = !recovering && !unavailable.value && !needsHistorySync &&
+      gateway.isWatchingThread(threads.threadId) && liveSurfaces.size > 0 && Date.now() - lastFrameAt < 8_000
+    const delay = failures ? Math.min(base * 2 ** failures, 16_000)
+      : streaming ? 9_000 : Math.min(base * 2 ** idleRounds, document.hidden ? 60_000 : 30_000)
+    timer = setTimeout(poll, delay)
   }
   const wake = () => {
     if (!document.hidden) pollNow()
@@ -503,6 +603,8 @@ export function useConversationQueue() {
     if (detail.threadId !== threads.threadId) return
     revision++
     cancelRefresh()
+    pushed = undefined
+    recovering = false
     historyVersion.value++
     mutationVersion++
     submittedIds.clear()

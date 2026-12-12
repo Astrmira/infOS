@@ -184,11 +184,15 @@ throw new AppError('NOT_FOUND', { message: t('errors.backend', '目标会话不�
 
 队列和 SSE 共用 `runChatStream`。执行器交付类型化事件，SSE 路由编码事件数据，Gateway 直接把 Surface 对象编码进 WebSocket 信封。Surface 字节统计复用这两处生成的 JSON 字符串。
 
+浏览器上报 `offline` 时，已握手且仍处于 OPEN 的 Gateway 连接优先等待心跳回执。回执有效则保留会话和在途 RPC，连接关闭或探测超时才释放。网络恢复后沿用重连流程。附件上传使用独立 HTTP 请求，Gateway 的连接状态不能用作上传的成功或失败依据。
+
 WebSocket 客户端可在 `hello.features` 声明 `thread-surface-sync-v1`。服务端在 `hello_ack.features` 确认后，客户端通过 `gateway.watch_thread` 发送 `{ threadId, watching }`。订阅随连接释放，重连时重新登记。该连接只接收所观察 Thread 的实时会话帧；后台回复提醒仍按原有通知受众投递。旧客户端使用原有完整帧。
 
 同一连接首次收到某个 Thread 的历史投影时，`surface` 推送携带 `frame`。后续推送可携带 `delta`，其 `baseOperationId` 指向上次投影帧。消息与 Surface 列表按新页面顺序排列，未变化的记录使用 ID，新增和修改的记录使用完整对象。分页字段与撤回墓碑取自新页面。切换投影归属、会话代次或重新订阅时从完整帧开始。客户端遇到基线缺失时重新观察该 Thread，并通过 HTTP 恢复当前状态。编解码入口见 `packages/shared/src/threadSurfaceSync.ts`。
 
-入队、领取、暂停、调序和结算等变更触发 `conversation_queue_changed`，其中只含 `threadId`。观察端收到通知后读取队列接口，多个紧邻的通知可以合并。持久通知的重放仍通过 `gateway.subscribe` 和游标完成。
+入队、领取、暂停、调序和结算等变更触发 `conversation_queue_changed`。通知含 `threadId`，可选的 `sync` 含 `generation`、`historyVersion`、可选的 `terminalOperationId` 和 `running`。空闲时 `running` 为 `null`，单项运行时含 `id` 和 `revision`。未提供摘要或本地无法核对时读取队列接口，详见[对话队列](./B26_CONVERSATION_QUEUE.md)。持久通知的重放仍通过 `gateway.subscribe` 和游标完成。
+
+`GET /api/chat/threads/:id/projection?includeThread=1` 在投影内附带 `thread`。投影的 `historyVersion` 与队列采用同一持久历史版本。`POST /api/chat/threads/latest` 接受可选的 `includeProjection: true` 和 `projectionPageSize`，在 `data.thread` 旁返回 `data.projection`。两种联合读取仅在读取首页前后结算标识一致且历史版本相符时附加 `data.terminalOperationId`。服务端省略可选字段时，客户端按需分别读取会话和投影。
 
 `POST /api/chat`、`POST /api/chat/stream` 和入队请求可带正整数 `expectedGeneration`，代次过期返回 `CONFLICT`，省略时采用服务端当前代次。非流式主会话零发言仍返回 `OK`，此时 `data.messageId` 与 `data.surface` 同为 `null`。有发言时两者对应最后一条持久回复。
 
@@ -207,6 +211,8 @@ WebSocket 客户端可在 `hello.features` 声明 `thread-surface-sync-v1`。服
 - Provider 节点的能力协议与 SSE 业务流分离，能力调用消息的类型统一由 `@infos/shared` 定义。
 
 主线交流按独立消息、逻辑执行和待回应事项持久化，完整来源及恢复合同见[主侧会话参考](./B26_MAIN_SIDE_THREADS.md)。Projection 消息提供可选 `publicationId`、`executionId`、`sourceMessages`，独立过程记录标记 `executionRecord`。`surface.publish` 同步执行中的正式发言。`executionPending: true` 标记运行中的主线发言，时间线在恢复连接时也按此字段暂存。`surface.commit` 或 `surface.settled` 携带结算快照，客户端按快照一次呈现本次回复。
+
+`PATCH /api/chat/threads/:id/messages/:msgId` 接收非空 `content` 和可选正整数 `expectedRevision`。修改用户消息附件时必须提供 `expectedRevision` 和有序的 `attachmentIds` 完整列表。省略列表保留原绑定，空数组移除全部。最多 5 个互异 ID，只接受本消息已有的绑定或同一会话中已上传、未绑定且未被队列使用的用户附件。修订或绑定冲突返回 `CONFLICT`。成功返回包含已编辑消息的投影，重新生成使用返回的新修订。详见[消息资源与文件引用](B12_MESSAGE_RESOURCES.md#输入附件与历史编辑)。
 
 `DELETE /api/chat/threads/:id/execution-records/:executionId` 撤下主线独立过程记录，返回最新投影及形如 `execution:<executionId>` 的 `deletedMessageIds`。执行审计、等待事项和正式消息继续保留。
 

@@ -181,7 +181,15 @@ export function useChatVirtualList(options: {
   useEventListener(options.container, 'pause', syncMedia, { capture: true })
   useEventListener(options.container, 'ended', syncMedia, { capture: true })
 
-  async function remeasure(): Promise<void> {
+  let measureFrame = 0
+  function remeasure(): void {
+    if (disposed || measureFrame || !active.value || !mainVisible.value) return
+    measureFrame = requestAnimationFrame(() => {
+      measureFrame = 0
+      void measureVisibleRows()
+    })
+  }
+  async function measureVisibleRows(): Promise<void> {
     if (disposed || !active.value || !mainVisible.value) return
     const owner = options.scope()
     const top = options.container.value?.scrollTop ?? 0
@@ -196,6 +204,7 @@ export function useChatVirtualList(options: {
     }
     await nextTick()
     if (disposed || options.scope() !== owner || !active.value || !mainVisible.value) return
+    if (selectionKeys.value.length || following !== options.following.value) return
     if (following) options.scrollToBottom(false)
     else if (anchor) {
       const index = keys.value.indexOf(String(anchor.key))
@@ -235,6 +244,7 @@ export function useChatVirtualList(options: {
   })
   onUnmounted(() => {
     disposed = true
+    if (measureFrame) cancelAnimationFrame(measureFrame)
     expansionObserver?.disconnect()
     document.fonts?.removeEventListener('loadingdone', remeasure)
   })

@@ -529,7 +529,7 @@ describe('ChatRouter', () => {
     })
 
     expect(await readJson(patched)).toMatchObject({ code: 'OK' })
-    expect(ctx.threadService.editMessage).toHaveBeenCalledWith(1, '新内容', 't1', undefined)
+    expect(ctx.threadService.editMessage).toHaveBeenCalledWith(1, '新内容', 't1', undefined, undefined)
     expect(await readJson(deleted)).toMatchObject({ code: 'OK' })
     expect(ctx.threadService.deleteMessage).toHaveBeenCalledWith(1)
     expect(await readJson(pairDeleted)).toMatchObject({

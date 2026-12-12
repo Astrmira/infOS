@@ -16,6 +16,7 @@ import type {
   ReasoningEffort,
 } from '@infos/shared'
 import { apiClient } from '../client'
+import { sharedChatRead, forgetChatReads } from '../chatReadCache'
 import type { AgentToolDisplay } from './agentApi'
 
 /** Thread 频道类型 */
@@ -169,6 +170,8 @@ export interface CreateThreadRequest {
 
 /** 获取最新 Thread 请求体 */
 export interface GetLatestThreadRequest {
+  includeProjection?: boolean
+  projectionPageSize?: number
   agentId?: string
   channel?: string
 }
@@ -181,17 +184,19 @@ export const threadsApi = {
       messageId,
     }),
   getModelSettings: (threadId: string) =>
-    apiClient.get<ThreadModelSettings>(
+    sharedChatRead('model:' + threadId, () => apiClient.get<ThreadModelSettings>(
       `/chat/threads/${encodeURIComponent(threadId)}/model-settings`,
-    ),
+    ), 2500),
   updateModelSettings: (
     threadId: string,
     settings: { modelConfigId: number | null; reasoningEffort: ReasoningEffort | null },
-  ) =>
-    apiClient.put<ThreadModelSettings>(
+  ) => {
+    forgetChatReads()
+    return apiClient.put<ThreadModelSettings>(
       `/chat/threads/${encodeURIComponent(threadId)}/model-settings`,
       settings,
-    ),
+    ).finally(forgetChatReads)
+  },
   /** 分页获取 Thread 列表 */
   list: (params?: {
     agentId?: string
@@ -222,12 +227,15 @@ export const threadsApi = {
   },
 
   /** 获取 Conversation 权威 Projection 与 committed Surfaces。 */
-  getProjection: (threadId: string, params: { beforeCursor?: string; pageSize?: number; signal?: AbortSignal } = {}) => {
+  getProjection: (threadId: string, params: {
+    beforeCursor?: string; pageSize?: number; signal?: AbortSignal; includeThread?: boolean
+  } = {}) => {
     const query = new URLSearchParams()
+    if (params.includeThread) query.set('includeThread', '1')
     if (params.beforeCursor) query.set('beforeCursor', params.beforeCursor)
     if (params.pageSize) query.set('pageSize', String(params.pageSize))
     const suffix = query.toString()
-    return apiClient.request<ConversationProjectionSnapshot>(
+    return apiClient.request<ConversationProjectionSnapshot & { thread?: ThreadInfo; terminalOperationId?: string }>(
       `/chat/threads/${encodeURIComponent(threadId)}/projection${suffix ? `?${suffix}` : ''}`,
       { signal: params.signal },
     )
@@ -261,15 +269,16 @@ export const threadsApi = {
     )
   },
 
-  previewTokenBudget: (threadId: string, input: { agentId?: string; content?: string }) =>
-    apiClient.post<TokenBudgetPreview>(
+  previewTokenBudget: (threadId: string, input: { agentId?: string; content?: string }, signal?: AbortSignal) =>
+    apiClient.request<TokenBudgetPreview>(
       `/chat/threads/${encodeURIComponent(threadId)}/token-budget-preview`,
-      input,
+      { method: 'POST', body: JSON.stringify(input), signal },
     ),
 
   /** 获取当前 Channel 可配置工具及本会话启用状态。 */
   getTools: (threadId: string) =>
-    apiClient.get<ThreadToolsData>(`/chat/threads/${encodeURIComponent(threadId)}/tools`),
+    sharedChatRead('tools:' + threadId, () =>
+      apiClient.get<ThreadToolsData>(`/chat/threads/${encodeURIComponent(threadId)}/tools`)),
 
   getSkills: (threadId: string) =>
     apiClient.get<ThreadSkillsData>(`/chat/threads/${encodeURIComponent(threadId)}/skills`),
@@ -298,8 +307,9 @@ export const threadsApi = {
     ),
 
   /** 获取指定 Agent/Channel 的最新 Thread */
-  getLatest: (data: GetLatestThreadRequest) =>
-    apiClient.post<{ thread: ThreadInfo }>('/chat/threads/latest', data),
+  getLatest: (data: GetLatestThreadRequest, signal?: AbortSignal) =>
+    apiClient.request<{ thread: ThreadInfo; projection?: ConversationProjectionSnapshot; terminalOperationId?: string }>(
+      '/chat/threads/latest', { method: 'POST', body: JSON.stringify(data), signal }),
 }
 
 export interface AgentExperience {

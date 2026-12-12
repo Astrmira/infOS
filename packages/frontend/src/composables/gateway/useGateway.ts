@@ -25,6 +25,7 @@ import {
   type GatewayEnvelope as SharedGatewayEnvelope,
   type KernelInputSeat,
   type SurfaceFrame,
+  type ConversationQueueSync,
 } from '@infos/shared'
 import { getGatewayWsUrl } from '../../api/transport'
 import { logger } from '../../lib/logger'
@@ -76,7 +77,7 @@ export interface GatewayEvents {
   onNotification?: (data: GatewayNotification) => void
   onTaskProgress?: (data: TaskProgress) => void
   onSurface?: (frame: SurfaceFrame) => void
-  onQueueChanged?: (threadId: string, restoreHistory?: boolean) => void
+  onQueueChanged?: (threadId: string, restoreHistory?: boolean, sync?: ConversationQueueSync) => void
   onStateUpdate?: (data: Record<string, unknown>) => void
   onAudioChunk?: (data: ArrayBuffer) => void
   onVoiceState?: (data: { sessionId: string; state: string }) => void
@@ -146,13 +147,14 @@ export function createGatewayClient() {
     onNotification: (data) => eventSubscribers.forEach((item) => item.onNotification?.(data)),
     onTaskProgress: (data) => eventSubscribers.forEach((item) => item.onTaskProgress?.(data)),
     onSurface: (frame) => eventSubscribers.forEach((item) => item.onSurface?.(frame)),
-    onQueueChanged: (threadId, restoreHistory) => eventSubscribers.forEach((item) => item.onQueueChanged?.(threadId, restoreHistory)),
+    onQueueChanged: (...args) => eventSubscribers.forEach((item) => item.onQueueChanged?.(...args)),
     onStateUpdate: (data) => eventSubscribers.forEach((item) => item.onStateUpdate?.(data)),
     onAudioChunk: (data) => eventSubscribers.forEach((item) => item.onAudioChunk?.(data)),
     onVoiceState: (data) => eventSubscribers.forEach((item) => item.onVoiceState?.(data)),
     onHeartbeat: () => eventSubscribers.forEach((item) => item.onHeartbeat?.()),
   }
   const state = ref<GatewayState>('disconnected')
+  const verifyingConnection = ref(false)
   const retryCount = ref(0)
   const lastError = ref<string | null>(null)
   const isConnected = computed(() => state.value === 'connected')
@@ -267,10 +269,6 @@ export function createGatewayClient() {
     if (disposed || authorizationBlocked) return
     hasStarted = true
     isManualClose = false
-    if (navigator.onLine === false) {
-      state.value = 'disconnected'
-      return
-    }
     if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
       if (
         sessionId.value &&
@@ -278,6 +276,10 @@ export function createGatewayClient() {
       ) {
         probeConnection()
       }
+      return
+    }
+    if (navigator.onLine === false) {
+      state.value = 'disconnected'
       return
     }
     if (connectionAttempt) return connectionAttempt
@@ -409,6 +411,7 @@ export function createGatewayClient() {
     const socket = ws
     ws = null
     if (socket) socket.close()
+    verifyingConnection.value = false
     state.value = 'disconnected'
   }
 
@@ -673,6 +676,12 @@ export function createGatewayClient() {
 
   function handleOffline(): void {
     if (!hasStarted) return
+    // 浏览器的网络提示可能短暂抖动。已握手的连接先用现有心跳确认，避免中断在途请求。
+    if (ws?.readyState === WebSocket.OPEN && sessionId.value) {
+      verifyingConnection.value = true
+      probeConnection()
+      return
+    }
     clearReconnectTimer()
     closeCurrentConnection()
     lastError.value = '网络已断开，恢复网络后将自动连接'
@@ -992,7 +1001,7 @@ export function createGatewayClient() {
         }
         case 'conversation_queue_changed':
           if (typeof msg.payload.threadId === 'string' && watchedThreads.get(msg.payload.threadId)?.ready)
-            events.onQueueChanged?.(msg.payload.threadId)
+            events.onQueueChanged?.(msg.payload.threadId, false, msg.payload.sync as ConversationQueueSync | undefined)
           break
         case 'thread_reset':
           window.dispatchEvent(new CustomEvent('infos:thread-reset', { detail: msg.payload }))
@@ -1019,6 +1028,7 @@ export function createGatewayClient() {
         case 'heartbeat':
         case 'heartbeat_ack':
         case 'pong':
+          verifyingConnection.value = false
           if (heartbeatDeadline) clearTimeout(heartbeatDeadline)
           heartbeatDeadline = null
           events.onHeartbeat?.()
@@ -1088,7 +1098,8 @@ export function createGatewayClient() {
       heartbeatDeadline = null
       if (ws !== socket) return
       // 网络抖动和浏览器休眠都可能推迟回执，原连接再探测一次。
-      if (allowRetry) {
+      if (allowRetry && navigator.onLine !== false) {
+        verifyingConnection.value = true
         probeConnection(false)
         return
       }
@@ -1129,6 +1140,7 @@ export function createGatewayClient() {
     },
     /** 连接状态 */
     state,
+    verifyingConnection,
     /** WS 是否已连接 */
     isConnected,
     /** 最后一次错误 */

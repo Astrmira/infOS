@@ -389,6 +389,7 @@ export class ConversationTurnService {
     threadId: string
     agentId?: string
     content?: string
+    signal?: AbortSignal
   }): Promise<TokenBudgetPreview> {
     const thread = await this.deps.threadService.getThread(input.threadId)
     if (!thread) throw new AppError('NOT_FOUND', { message: '会话不存在' })
@@ -408,7 +409,9 @@ export class ConversationTurnService {
       1,
       modelConfig.contextWindowTokens - modelOutputReservation(modelConfig),
     )
+    input.signal?.throwIfAborted()
     const compiled = await this.deps.contextCompiler.compile(input.threadId, agentId, {
+      signal: input.signal,
       workContextModelKey: workContextModelKey(modelConfig),
       retrievalQuery: input.content ?? '',
       currentInput: { role: 'user', content: input.content ?? '' },
@@ -424,6 +427,7 @@ export class ConversationTurnService {
         content: input.content.trim(),
         cacheControl: { kind: 'current' },
       })
+    input.signal?.throwIfAborted()
     const usedTokens = this.deps.estimateInitialInputTokens
       ? await this.deps.estimateInitialInputTokens({
           modelConfig,

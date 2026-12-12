@@ -9,7 +9,7 @@ import type { GatewayEvents } from '@infos/frontend/composables/gateway/useGatew
 const api = vi.hoisted(() => ({ queue: vi.fn(), session: vi.fn(), enqueue: vi.fn() }))
 const live = vi.hoisted(() => ({ subscribed: false, events: {} as GatewayEvents }))
 const history = vi.hoisted(() => ({
-  threadId: 'thread', agentId: 'pero', messages: [],
+  threadId: 'thread', agentId: 'pero', threadGeneration: 1, messages: [],
   navigationTarget: null as { agentId: string; threadId?: string } | null,
   isGenerating: false, isLoadingHistory: false,
   hasAppliedTerminal: () => false,
@@ -63,6 +63,44 @@ afterEach(() => {
 })
 
 describe('消息队列反馈与鉴权恢复', () => {
+  it('领取摘要先于提交回执到达时按身份合并，修订跳变时改读服务端快照', async () => {
+    vi.useFakeTimers()
+    live.subscribed = true
+    const idle = { threadId: 'thread', active: false, paused: false, items: [] }
+    const input = { threadId: 'thread', content: '待处理的原文', attachmentIds: ['file'] }
+    api.queue.mockResolvedValue({ data: idle })
+    api.enqueue.mockImplementationOnce(async (_input, id) => {
+      live.events.onQueueChanged!('thread', false, {
+        generation: 1, historyVersion: '1:0:0:', running: { id, revision: 2 },
+      })
+      return { data: { ...idle, items: [{ id, state: 'queued', revision: 1, input }] } }
+    })
+    let queue!: ReturnType<typeof useConversationQueue>
+    const wrapper = mount(defineComponent({ setup() { queue = useConversationQueue(); return () => null } }))
+    try {
+      await flushPromises()
+      await expect(queue.enqueue(input)).resolves.toBe(true)
+      const id = api.enqueue.mock.calls[0]![1]
+      await vi.advanceTimersByTimeAsync(100)
+      expect(queue.snapshot.value).toMatchObject({
+        active: true, items: [{ id, revision: 2, state: 'running', input }],
+      })
+      api.queue.mockResolvedValueOnce({ data: {
+        ...idle, paused: true, items: [{ id, revision: 5, state: 'queued',
+          input: { threadId: 'thread', content: '另一台设备修改后的内容' } }],
+      } })
+      live.events.onQueueChanged!('thread', false, {
+        generation: 1, historyVersion: '1:1:1:', running: { id, revision: 4 },
+      })
+      await vi.advanceTimersByTimeAsync(100)
+      expect(queue.snapshot.value).toMatchObject({
+        paused: true, items: [{ id, revision: 5, state: 'queued', input: { content: '另一台设备修改后的内容' } }],
+      })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('其他设备完成整轮后补回错过的历史，同一终态只恢复一次', async () => {
     vi.useFakeTimers()
     live.subscribed = true

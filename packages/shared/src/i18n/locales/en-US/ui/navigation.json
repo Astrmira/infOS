@@ -1,4 +1,7 @@
 {
+  "正在确认实时连接": "Checking live connection",
+  "实时连接已断开": "Live connection lost",
+  "实时连接重连中": "Restoring live connection",
   "正在准备安装": "Preparing installation",
   "更新操作失败：{0}": "Update failed: {0}",
   "打开更新日志目录": "Open update logs folder",

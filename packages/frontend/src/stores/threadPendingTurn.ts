@@ -21,6 +21,7 @@ export interface PendingTurnDeps {
   generationState: Ref<GenerationState>
   ragFailureTrace: Ref<RagFailureTrace | null>
   ragProgressMessage: Ref<string | null>
+  disposeLocalMessage?: (surfaceId: string) => void
   installLocalMessageSurface: (
     localId: string,
     content: string,
@@ -96,7 +97,11 @@ export function createPendingTurnTracker(deps: PendingTurnDeps) {
       if (match) {
         claimed.add(match.id)
         renderKeys.set(match.id, renderKey(local.id))
-      } else if (keepUnmatched) unmatched.push(local)
+      } else if (keepUnmatched) {
+        unmatched.push(local)
+        continue
+      }
+      if (local.surfaceId) deps.disposeLocalMessage?.(local.surfaceId)
     }
     return unmatched
   }
@@ -173,6 +178,8 @@ export function createPendingTurnTracker(deps: PendingTurnDeps) {
 
   /** 提交失败时撤回乐观插入的两条消息。 */
   function cancelPendingTurn(turn: { userId: string; assistantId: string }): void {
+    const local = messages.value.find(message => message.localPending && message.id === turn.userId)
+    if (local?.surfaceId) deps.disposeLocalMessage?.(local.surfaceId)
     messages.value = messages.value.filter(
       (message) => (!turn.userId || message.id !== turn.userId) && message.id !== turn.assistantId,
     )

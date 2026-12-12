@@ -161,7 +161,7 @@ export type GatewayPayload =
   | NotificationAvailablePayload
   | { action: 'surface'; frame: import('./surface.types').SurfaceFrame; delta?: never }
   | { action: 'surface'; delta: import('../threadSurfaceSync').DeltaFrame; frame?: never }
-  | { action: 'conversation_queue_changed'; threadId: string }
+  | { action: 'conversation_queue_changed'; threadId: string; sync?: import('../conversationQueue').ConversationQueueSync }
   | StateUpdatePayload
   | TaskProgressPayload
   | NotificationPayload
