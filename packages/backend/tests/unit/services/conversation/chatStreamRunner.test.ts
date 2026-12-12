@@ -3,8 +3,8 @@ import type { SurfaceFrame } from '@infos/shared'
 import { AppError } from '@infos/backend/lib/appError'
 import { runChatStream } from '@infos/backend/services/conversation/chatStreamRunner'
 
-describe('队列准备失败的实时反馈', () => {
-  it.each(['模型准备', '会话读取'] as const)('%s 失败时也发出失败帧并释放队列占用', async (failure) => {
+describe('流式对话准备失败的实时反馈', () => {
+  it.each(['模型准备', '会话读取'] as const)('%s 失败时直接流发出失败帧并释放运行占用', async (failure) => {
     const afterTurn = vi.fn()
     const unregisterTask = vi.fn()
     const frames: SurfaceFrame[] = []
@@ -31,7 +31,6 @@ describe('队列准备失败的实时反馈', () => {
         threadId: 'thread',
         agentId: 'pero',
         content: '你好',
-        queueMessageId: 'submission',
       },
       async (event) => {
         // 与持久队列的 Gateway 转发一致：普通 SSE error 不会传给 Surface 订阅者。

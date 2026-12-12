@@ -441,7 +441,7 @@ export function useConversationQueue() {
     )
   }
   watch(
-    () => [threads.threadId, threads.agentId],
+    () => [threads.threadId, threads.agentId, threads.threadGeneration],
     () => {
       revision++
       cancelRefresh()

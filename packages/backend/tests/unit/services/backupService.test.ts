@@ -127,6 +127,108 @@ async function withImportFixture(
 }
 
 describe('数据备份与恢复的关键路径', () => {
+  it('只恢复配置时工作区资料在安装树和自动恢复点中都逐字节保留', async () => {
+    const root = directory()
+    const workspace = 'principals/pero/workspace'
+    mkdirSync(path.join(root, workspace), { recursive: true })
+    const files = { 'Cargo.lock': '锁定项目依赖', 'sample.db': '用户文件', 'sample.db-wal': '普通附件' }
+    for (const [file, text] of Object.entries(files))
+      writeFileSync(path.join(root, workspace, file), text)
+    const db = createDrizzleConnection(path.join(root, 'infos.db'))
+    const service = new BackupService({
+      dataDir: root, db, stores: {}, agents: { listAgents: () => [] },
+      sourceServerId: 'local', assertIdle() {},
+    } as never)
+    try {
+      await service.initialize()
+      db.$client.exec("INSERT INTO configs(key,value) VALUES ('example','原始配置')")
+      const record = await service.create({
+        level: 'settings', modules: ['settings'], includeSecrets: false,
+        agentIds: [], threadIds: [], documentIds: [], factIds: [], taskIds: [],
+      })
+      db.$client.exec("UPDATE configs SET value='本机修改' WHERE key='example'")
+      const preview = await service.previewSaved(record.id)
+      await service.stage(preview.ticket, { conflict: 'replace', agentTargets: {} })
+    } finally {
+      closeDrizzleConnection(db)
+    }
+    await BackupService.applyPending(root)
+    const restored = new Database(path.join(root, 'infos.db'), { readonly: true })
+    try {
+      expect(restored.prepare("SELECT value FROM configs WHERE key='example'").pluck().get()).toBe('原始配置')
+    } finally {
+      restored.close()
+    }
+    const recovery = (await service.list()).find((record) => record.reason === 'before-import')!
+    const output = directory()
+    await readBackupArchive(service.archivePath(recovery.id), output, readFileSync(path.join(service.root, 'local.key'), 'utf8'))
+    for (const [file, text] of Object.entries(files)) {
+      expect(readFileSync(path.join(root, workspace, file))).toEqual(Buffer.from(text))
+      expect(readFileSync(path.join(output, 'files', workspace, file))).toEqual(Buffer.from(text))
+    }
+  })
+
+  it('单任务备份保留父任务、交付目标和关联资料，不夹带其他角色的会话与工作区', async () => {
+    const root = directory()
+    const db = createDrizzleConnection(path.join(root, 'infos.db'))
+    const service = new BackupService({
+      dataDir: root, db, stores: {}, agents: { getAgent: () => undefined },
+      sourceServerId: 'local', assertIdle() {},
+    } as never)
+    try {
+      await service.initialize()
+      db.$client.exec(`
+        INSERT INTO threads(id,agent_id,platform,platform_identifier) VALUES
+          ('child','pero',NULL,NULL),('parent','pero',NULL,NULL),
+          ('target','pero','qq','123'),('other','nana','qq','456');
+        INSERT INTO background_tasks(id,agent_id,thread_id,parent_task_id,target_thread_id,title,instruction) VALUES
+          ('a','pero','child','b','target','子任务','读取资料'),
+          ('b','pero','parent',NULL,NULL,'父任务','整理资料'),
+          ('c','nana','other',NULL,NULL,'其他任务','整理其他资料');
+        INSERT INTO task_plans(id,thread_id,agent_id,title,steps_json,created_at,updated_at) VALUES
+          ('plan','parent','pero','关联计划','[]','2026-12-01','2026-12-01'),
+          ('other-plan','other','nana','其他计划','[]','2026-12-01','2026-12-01');
+        INSERT INTO group_chat_rooms(id,name,creator_id) VALUES ('room','客厅','system'),('elsewhere','别处','system');
+        INSERT INTO group_chat_messages(id,room_id,sender_id,role,content) VALUES
+          (1,'room','pero','assistant','来源正文'),(2,'elsewhere','nana','assistant','无关正文');
+        INSERT INTO agent_experiences(agent_id,thread_id,generation,source_message_id,room_id,occurred_at) VALUES
+          ('pero','target',1,1,'room','2026-12-01'),('nana','other',1,2,'elsewhere','2026-12-01');
+        INSERT INTO stronghold_life_records(id,kind,room_id,agent_id,data_json,created_at,updated_at) VALUES
+          ('scene','activity','room','pero','{}',1,1),('extra','activity','elsewhere','nana','{}',1,1);
+        INSERT INTO social_messages(msg_id,agent_id,channel_id,channel_type,sender_id,content) VALUES
+          ('first','pero','123','group','user','关联频道'),('second','nana','456','group','user','无关频道');
+      `)
+      for (const agent of ['pero', 'nana']) {
+        const workspace = path.join(root, 'principals', agent, 'workspace')
+        mkdirSync(workspace, { recursive: true })
+        writeFileSync(path.join(workspace, 'sample.db'), agent)
+      }
+      const record = await service.create({
+        level: 'content', modules: ['tasks'], includeSecrets: false,
+        agentIds: [], threadIds: [], documentIds: [], factIds: [], taskIds: ['a'],
+      })
+      const output = directory()
+      const manifest = await readBackupArchive(service.archivePath(record.id), output)
+      const values = async (table: string, field = 'id') => {
+        const result = []
+        for await (const row of readBackupRows(output, table)) result.push(row[field])
+        return result
+      }
+      expect(await values('background_tasks')).toEqual(['a', 'b'])
+      expect((await values('threads')).sort()).toEqual(['child', 'parent', 'target'])
+      expect(await values('task_plans')).toEqual(['plan'])
+      expect(await values('group_chat_rooms')).toEqual(['room'])
+      expect(await values('group_chat_messages', 'content')).toEqual(['来源正文'])
+      expect(await values('stronghold_life_records')).toEqual(['scene'])
+      expect(await values('social_messages', 'content')).toEqual(['关联频道'])
+      expect(manifest.selection.agentIds).toEqual(['pero'])
+      expect(manifest.files.map((file) => file.path)).toEqual(['principals/pero/workspace/sample.db'])
+      expect(readFileSync(path.join(output, 'files/principals/pero/workspace/sample.db'), 'utf8')).toBe('pero')
+    } finally {
+      closeDrizzleConnection(db)
+    }
+  })
+
   it('心流按会话与角色定位导入冲突，并支持跳过及替换', () => {
     const db = createDrizzleConnection(':memory:')
     const sqlite = db.$client

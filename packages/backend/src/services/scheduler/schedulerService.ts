@@ -189,9 +189,12 @@ export class SchedulerService {
             continue
           }
         }
+        // 线程校验、前次任务检查均可异步等待，派发前才确认当前领取仍然有效。
+        if (!this.repo.ownsClaim(row)) continue
         let taskId: string | undefined
         if (row.type === 'agent_task' || row.type === 'follow_up') {
           const task = await this.dispatchTask({
+            isClaimCurrent: () => this.repo.ownsClaim(row),
             agentId: row.agentId,
             instruction:
               row.type === 'follow_up'
@@ -248,6 +251,7 @@ export class SchedulerService {
             await this.cancelLinkedTask(taskId)
         }
       } catch (error) {
+        if (!this.repo.ownsClaim(row)) continue
         this.repo.settle(row, undefined, error instanceof Error ? error.message : String(error))
         logger.warn(
           __t('logs.scheduler', '计划派发失败，已保存重试状态: #{0}, {1}', [row.id, error]),

@@ -29,6 +29,7 @@ import { validate as zValidator } from '../lib/validation'
 import { z } from 'zod'
 import { streamSSE } from 'hono/streaming'
 import { runChatStream } from '../services/conversation/chatStreamRunner'
+import { conversationHistoryVersion } from '../projections/conversationProjectionService'
 import { environmentEventsSchema } from '../services/conversation/environmentContext'
 import type { AppContext } from '../container'
 import { AppError } from '../lib/appError'
@@ -49,6 +50,7 @@ import { INTERACTION_MODES, REASONING_EFFORT_VALUES } from '@infos/shared'
 /** 新版对话请求：只接受 threadId + content */
 const chatRequestSchema = z.object({
   threadId: z.string().min(1),
+  expectedGeneration: z.number().int().positive().optional(),
   content: z.string().min(1),
   /** 仅选择提示词条目的生成触发类型，不改变消息持久化或工具权限。 */
   generationType: z
@@ -188,7 +190,7 @@ export function createChatRouter(ctx: AppContext) {
     const queue = ctx.conversationQueue.snapshot(thread.id)
     const running = queue.items.find(item => item.state === 'running')
     const terminalOperationId = ctx.conversationProjection.currentQueueTerminal(thread, running?.id)
-    const historyVersion = `${thread.generation}:${thread.messageCount}:${thread.lastMessageAt ?? ''}`
+    const historyVersion = conversationHistoryVersion(thread)
     return c.json({ code: 'OK', data: { ...queue, terminalOperationId, historyVersion } })
   })
   router.get('/queue/:threadId/live', async (c) => {
@@ -293,6 +295,8 @@ export function createChatRouter(ctx: AppContext) {
     const { threadId, content } = body
 
     const thread = await queueIdentity(threadId)
+    if (body.expectedGeneration !== undefined && body.expectedGeneration !== thread.generation)
+      throw new AppError('CONFLICT', { message: __t('server.conversation', '会话已重置，本次执行已过期') })
     if (body.agentId && body.agentId !== thread.agentId)
       throw new AppError('CONFLICT', { message: '角色与目标会话不匹配' })
     ctx.runtimeStateService.registerTask(threadId, thread.agentId)
@@ -314,11 +318,12 @@ export function createChatRouter(ctx: AppContext) {
       })
 
       const messageId = result.assistantMessage?.id
-      if (!messageId) throw new Error('非流式对话完成后缺少持久消息身份')
+      if (!messageId && !result.continuous) throw new Error('非流式对话完成后缺少持久消息身份')
       ctx.conversationProjection.invalidate(threadId)
-      const projection = await ctx.conversationProjection.getSnapshot(threadId)
-      const surface = projection.surfaces.find((item) => item.messageId === String(messageId))
-      if (!surface) throw new Error(`Conversation Surface 不存在: message=${messageId}`)
+      const surface = messageId
+        ? (await ctx.conversationProjection.getSnapshot(threadId)).surfaces.find((item) => item.messageId === String(messageId))
+        : null
+      if (messageId && !surface) throw new Error(`Conversation Surface 不存在: message=${messageId}`)
 
       succeeded = !result.executionPause
       return c.json({
@@ -330,7 +335,7 @@ export function createChatRouter(ctx: AppContext) {
           executionId: result.execution?.executionId,
           executionPause: result.executionPause,
           threadId: result.threadId,
-          messageId: String(messageId),
+          messageId: messageId ? String(messageId) : null,
           surface,
         },
       })
@@ -355,6 +360,8 @@ export function createChatRouter(ctx: AppContext) {
     ctx.conversationQueue.assertHistoryStable(body.threadId)
     const thread = await ctx.threadService.getThread(body.threadId)
     if (!thread) throw new AppError('NOT_FOUND', { message: '目标会话不存在' })
+    if (body.expectedGeneration !== undefined && body.expectedGeneration !== thread.generation)
+      throw new AppError('CONFLICT', { message: __t('server.conversation', '会话已重置，本次执行已过期') })
     if (body.agentId && body.agentId !== thread.agentId)
       throw new AppError('CONFLICT', { message: '角色与目标会话不匹配' })
     if (ctx.runtimeStateService.getTaskInfo(body.threadId))

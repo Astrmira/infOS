@@ -63,6 +63,7 @@ export interface RewindResult {
 export interface ChatRequest {
   generationType?: import('@infos/shared').PromptGenerationType
   threadId: string
+  expectedGeneration?: number
   content: string
   attachmentIds?: string[]
   imageMode?: 'auto' | 'native' | 'relay'
@@ -74,13 +75,14 @@ export interface StopRequest {
   threadId: string
 }
 
-export interface ChatSendResponse {
+export type ChatSendResponse = {
   executionPause?: import('@infos/shared').ConversationExecutionPause
   executionId?: string
   threadId: string
-  messageId: string
-  surface: ConversationSurfaceDescriptor
-}
+} & (
+  | { messageId: string; surface: ConversationSurfaceDescriptor }
+  | { messageId: null; surface: null }
+)
 
 async function historyRequest<T>(
   threadId: string,

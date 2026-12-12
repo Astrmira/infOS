@@ -63,7 +63,13 @@ export function parseInlineAst(source: string, baseOffset = 0, fullSource = sour
     } else if (raw.startsWith('[@')) {
       const body = raw.slice(2, -1)
       const [sourceId, locator] = body.split(',', 2).map((value) => value.trim())
-      nodes.push({ type: 'citation', sourceId: sourceId!, locator, label: raw, sourceRange: range })
+      nodes.push({
+        type: 'citation',
+        sourceId: sourceId!,
+        ...(locator === undefined ? {} : { locator }),
+        label: raw,
+        sourceRange: range,
+      })
     } else if (raw.endsWith('\n')) nodes.push({ type: 'line-break', sourceRange: range })
     else {
       const link = raw.match(/^\[([^\]]+)\]\(([^\s)]+)(?:\s+"([^"]*)")?\)$/)!

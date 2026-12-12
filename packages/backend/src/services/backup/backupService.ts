@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3'
-import { isObsoleteRetrievalStatePath, isSnapshotClientCachePath } from '@infos/shared'
+import { isObsoleteRetrievalStatePath, isSnapshotClientCachePath, snapshotStorageRole } from '@infos/shared'
 import { copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync } from 'node:fs'
 import { Readable } from 'node:stream'
 import { cp, lstat, mkdir, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
@@ -30,6 +30,7 @@ import {
   syncRestoreDirectories,
   BACKUP_STATE,
   snapshotOfflineTree,
+  snapshotSqlite,
   excludedBackupPath,
   installBackupTree,
   recoverBackupRestore,
@@ -330,10 +331,21 @@ export class BackupService {
       if (selection.level === 'full')
         Object.assign(manifest, { triviumFormat: TRIVIUM_FORMAT, triviumVersion: TRIVIUM_VERSION })
       if (selection.level === 'full') manifest.summary = summary
-      const needsAgents = selection.modules.some((module) =>
-        ['agents', 'conversations', 'memory', 'tasks', 'workspace'].includes(module),
+      const explicitAgents = selection.modules.some((module) =>
+        ['agents', 'conversations', 'memory', 'workspace'].includes(module),
       )
-      const agentIds = new Set(needsAgents ? selection.agentIds : [])
+      const needsAgents = explicitAgents || selection.modules.includes('tasks')
+      // 任务隐含的工作区只跟随任务及其关联会话的归属角色，空匹配不能放宽为所有目录。
+      const taskAgents = new Set<string>()
+      const taskThreads = new Set<string>()
+      for (const task of records.get('background_tasks') ?? []) {
+        taskAgents.add(String(task.agent_id))
+        taskThreads.add(String(task.thread_id))
+        if (task.target_thread_id) taskThreads.add(String(task.target_thread_id))
+      }
+      for (const thread of records.get('threads') ?? [])
+        if (taskThreads.has(String(thread.id))) taskAgents.add(String(thread.agent_id))
+      const agentIds = new Set(explicitAgents ? selection.agentIds : [])
       for (const rows of records.values())
         for (const row of rows) if (row.agent_id) agentIds.add(String(row.agent_id))
       if (
@@ -381,11 +393,9 @@ export class BackupService {
         if (selection.level === 'full') return true
         const parts = relative.split('/')
         if (parts[0] === 'agents') return agentIds.has(parts[1]!)
-        if (
-          selection.modules.some((module) => module === 'workspace' || module === 'tasks') &&
-          parts[0] === 'principals'
-        )
-          return !agentIds.size || agentIds.has(parts[1]!)
+        if (parts[0] === 'principals')
+          return taskAgents.has(parts[1]!) ||
+            (selection.modules.includes('workspace') && (!agentIds.size || agentIds.has(parts[1]!)))
         if (
           selection.modules.includes('settings') &&
           (parts[0] === 'prompts' || relative.startsWith('custom/prompts/'))
@@ -410,7 +420,7 @@ export class BackupService {
             const value = JSON.parse(await readFile(file, 'utf8'))
             await writeFile(file, JSON.stringify(redactBackupValue(value)))
           }
-          if (/\.(?:sqlite|db)$/.test(relative) && relative !== 'infos.db') {
+          if (snapshotStorageRole(relative) === 'sqlite' && relative !== 'infos.db') {
             const child = new Database(file)
             try {
               if (hasTable(child, 'secrets')) child.exec('DELETE FROM secrets')
@@ -935,14 +945,8 @@ export class BackupService {
             mkdirSync(target, { recursive: true })
             walk(source, relative)
           } else if (entry.isFile()) {
-            if (/\.(?:db|sqlite)$/.test(relative)) {
-              const child = new Database(source, { fileMustExist: true })
-              try {
-                child.prepare('VACUUM INTO ?').run(target)
-              } finally {
-                child.close()
-              }
-            } else copyFileSync(source, target)
+            if (snapshotStorageRole(relative) === 'sqlite') snapshotSqlite(source, target)
+            else copyFileSync(source, target)
           }
         }
       }

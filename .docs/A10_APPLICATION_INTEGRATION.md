@@ -319,6 +319,14 @@ Arca Host + Arca Client
 5. 所有 Arca 长任务改为 `submitTask → taskId → event/result`；
 6. 主 Agent 只通过 Arca Tool Projection、Session 或 Task API 通信。
 
+#### 当前 Arca 文稿保存与恢复
+
+`packages/apps/arca/src/documentProvider.ts` 每次处理 `document.apply_edit`、`document.restore_revision` 和 `document.edit_text` 都重新核验当前编辑会话。前两者由 `officeService.ts` 按原有基础修订编译，文稿引擎核对事务指纹，重复保存时返回首次提交的回执和该修订的快照。客户端未收到回执时，保留原事务编号、时间和正文，重连后用当前会话提交。同一文稿内，同键不同操作仍会冲突。Node Host 不为每次正文保存常驻一份完整快照，其他操作继续遵循各自的回执策略。没有实际变更时，办公服务只检查基础版本并返回当前快照。
+
+`packages/document-engine/src/inMemoryEngine.ts` 的 `editText` 生成纯文本替换操作，清除旧的行内语法树、富文本片段和来源范围。重试时，操作时间与旧版格式标记按首次提交的日志还原，正文、操作者、基础修订和预期代次仍参与指纹核对。历史修订沿用日志中原有的格式语义。富文本编辑由 `office.ts` 的 `compileOfficeEdit` 在同一事务写回对应的新格式。Markdown 导入支持 `[@a]` 和 `[@a, p.1]`，前者省略可选定位字段。
+
+协作任务在提交和执行时分别读取对应修订。`officeTasks.ts` 与 `collaborationAuthority.ts` 使用 `indexOfficeTree` 按父节点分组并按 `orderKey` 排序。每次遍历只使用当前快照的索引，选区版本、偏移和章节范围仍由各自的入口验证。
+
 ### 8.4 资源授权约束
 
 1. Arca 通过 `infos.persona.read` 获取版本化 Persona Projection；

@@ -59,6 +59,25 @@ describe('Document内容模型与导出链', () => {
     expect(html).not.toContain('<script>')
   })
 
+  it('同一段落导入带定位和不带定位的引用，保留来源与可选页码', () => {
+    const engine = new InMemoryDocumentEngine()
+    const snapshot = importMarkdown(engine, {
+      authorityNodeId: asKernelNodeId('node-local'),
+      ownerPrincipalId: 'owner',
+      title: '参考文献',
+      actorPrincipalId: 'owner',
+      idempotencyKey: 'import-citations',
+      markdown: '[@a] 和 [@b, p.1]',
+    })
+    const ast = snapshot.nodes.find((node) => node.type === 'paragraph')!.attributes.inlineAst
+    expect(ast).toMatchObject([
+      { type: 'citation', sourceId: 'a', label: '[@a]' },
+      { type: 'text', value: ' 和 ' },
+      { type: 'citation', sourceId: 'b', label: '[@b, p.1]', locator: 'p.1' },
+    ])
+    expect(ast).not.toHaveProperty('0.locator')
+  })
+
   it('可编程岛应只保存内容寻址声明并强制禁止网络', () => {
     const engine = new InMemoryDocumentEngine()
     const snapshot = engine.createDocument({

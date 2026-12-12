@@ -105,6 +105,14 @@ export class ProactiveWorkRepository {
     })
   }
 
+  /** 批次内前一项运行期间，用户可能已取消、暂停或重新领取后一项。 */
+  ownsClaim(row: ScheduledWorkRow): boolean {
+    if (!row.claimToken || !row.leaseUntil || row.leaseUntil <= new Date().toISOString()) return false
+    return !!this.db.select({ id: scheduledTasks.id }).from(scheduledTasks)
+      .where(and(eq(scheduledTasks.id, row.id), eq(scheduledTasks.status, 'dispatching'),
+        eq(scheduledTasks.claimToken, row.claimToken))).get()
+  }
+
   settle(row: ScheduledWorkRow, taskId?: string, error?: string) {
     const now = new Date().toISOString()
     const interval = (row.repeatIntervalMinutes ?? 0) * 60_000

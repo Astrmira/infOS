@@ -3,6 +3,7 @@ import type { ConversationSource, ConversationWait, KernelExecutionDescriptor } 
 import type { DrizzleDb } from '../database'
 import {
   backgroundTasks,
+  conversationConsumedInputs,
   conversationExecutions,
   conversationExpectations,
   kernelOutboxEvents,
@@ -50,10 +51,15 @@ export class ConversationRepository {
     if (!thread || thread.status !== 'active' || thread.generation !== record.generation || record.status !== 'running')
       throw new AppError('CONFLICT', { message: t('server.conversation', '交流执行已结束或来源已变化') })
     const sources = JSON.parse(record.inputSourcesJson) as ConversationSource[]
-    for (const source of sources) {
-      const message = this.db.select().from(threadMessages).where(eq(threadMessages.id, source.messageId)).get()
-      if (!message || message.threadId !== record.threadId || message.status !== 'active' ||
-          (message.revision ?? 1) !== source.revision)
+    if (sources.length) {
+      const ids = JSON.stringify(sources.map((source) => source.messageId))
+      const rows = this.db.select({ id: threadMessages.id, revision: threadMessages.revision })
+        .from(threadMessages).where(and(
+          sql`${threadMessages.id} IN (SELECT value FROM json_each(${ids}))`,
+          eq(threadMessages.threadId, record.threadId), eq(threadMessages.status, 'active'),
+        )).all()
+      const revisions = new Map(rows.map((row) => [row.id, row.revision ?? 1]))
+      if (sources.some((source) => !revisions.has(source.messageId) || revisions.get(source.messageId) !== source.revision))
         throw new AppError('CONFLICT', { message: t('server.conversation', '交流执行已结束或来源已变化') })
     }
     return { ...record, sources }
@@ -179,22 +185,35 @@ export class ConversationRepository {
       .orderBy(desc(backgroundTasks.updatedAt), desc(backgroundTasks.id)).limit(8).all()
   }
 
-  consumeInputs(id: string, sources: ConversationSource[]): void {
-    this.db.transaction((tx) => {
+  consumeInputs(id: string, sources: ConversationSource[]): ConversationSource[] {
+    return this.db.transaction((tx) => {
       const current = this.assertCurrent(id)
-      const previous = tx.select({ inputSourcesJson: conversationExecutions.inputSourcesJson }).from(conversationExecutions)
-        .where(and(eq(conversationExecutions.threadId, current.threadId), eq(conversationExecutions.generation, current.generation),
-          inArray(conversationExecutions.status, ['completed', 'waiting']))).all()
-      const consumed = new Set(previous.flatMap((run) => JSON.parse(run.inputSourcesJson) as ConversationSource[])
-        .map((source) => `${source.messageId}@${source.revision}`))
-      const additional = sources.filter((source) => {
-        const message = tx.select().from(threadMessages).where(eq(threadMessages.id, source.messageId)).get()
-        return message?.threadId === current.threadId && message.role === 'user' &&
-          !consumed.has(`${source.messageId}@${source.revision}`)
-      })
+      if (!sources.length) return current.sources
+      // 只查当前窗口内的来源。已成功消费的修订由执行表触发器维护，失败和撤销仍可接续。
+      const ids = JSON.stringify(sources.map((source) => source.messageId))
+      const users = new Set(tx.select({ id: threadMessages.id }).from(threadMessages).where(and(
+        sql`${threadMessages.id} IN (SELECT value FROM json_each(${ids}))`,
+        eq(threadMessages.threadId, current.threadId), eq(threadMessages.role, 'user'),
+      )).all().map((row) => row.id))
+      const consumed = tx.selectDistinct({
+        messageId: conversationConsumedInputs.messageId, revision: conversationConsumedInputs.revision,
+      }).from(conversationConsumedInputs).where(and(
+        sql`(${conversationConsumedInputs.messageId}, ${conversationConsumedInputs.revision}) IN (
+          SELECT json_extract(value, '$.messageId'), json_extract(value, '$.revision')
+          FROM json_each(${JSON.stringify(sources)})
+        )`,
+        sql`EXISTS (SELECT 1 FROM ${conversationExecutions}
+          WHERE ${conversationExecutions.id} = ${conversationConsumedInputs.executionId}
+            AND ${conversationExecutions.threadId} = ${current.threadId}
+            AND ${conversationExecutions.generation} = ${current.generation})`,
+      )).all()
+      const seen = new Set([...current.sources, ...consumed].map((source) => `${source.messageId}@${source.revision}`))
+      const additional = sources.filter((source) => users.has(source.messageId) &&
+        !seen.has(`${source.messageId}@${source.revision}`))
+      if (!additional.length) return current.sources
       const inputs = [...new Map([...current.sources, ...additional].map((source) => [source.messageId, source])).values()]
       tx.update(conversationExecutions).set({ inputSourcesJson: JSON.stringify(inputs) }).where(eq(conversationExecutions.id, id)).run()
-      this.assertCurrent(id)
+      return this.assertCurrent(id).sources
     })
   }
 

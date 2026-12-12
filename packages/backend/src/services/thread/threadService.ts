@@ -53,6 +53,8 @@ export interface ThreadInfo {
   channel: ThreadChannel
   threadKind: 'main' | 'side'
   generation: number
+  /** 持久消息及执行记录的修订，旧版快照可能缺少此字段。 */
+  historyRevision?: number
   canDelete: boolean
   canFork: boolean
   canReset: boolean
@@ -114,9 +116,8 @@ export class ThreadService {
     return this.threadRepo.conversations
   }
 
-  getLastConversationMessage(executionId: string): ThreadMessageInfo | undefined {
-    const message = this.conversations.publications(executionId).at(-1)
-    return message ? this.toMessageInfo(message) : undefined
+  getConversationPublications(executionId: string): ThreadMessageInfo[] {
+    return this.conversations.publications(executionId).map((message) => this.toMessageInfo(message))
   }
 
   getDeletedMessageIds(threadId: string): number[] {
@@ -949,6 +950,7 @@ export class ThreadService {
       agentId: r.agentId as string,
       threadKind: r.threadKind === 'main' ? 'main' : 'side',
       generation: (r.generation as number) ?? 1,
+      historyRevision: (r.historyRevision as number) ?? 0,
       canDelete: r.threadKind !== 'main',
       canFork: r.threadKind !== 'main' && r.channel === 'desktop' && r.purpose === 'conversation',
       canReset: r.threadKind === 'main',

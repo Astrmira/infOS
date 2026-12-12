@@ -17,11 +17,11 @@ import { parseAutomaticApproval } from '@infos/shared'
 interface CachedProjection {
   snapshot: ConversationProjectionSnapshot
   terminal?: { queueId: string; operationId: string }
-  /** 构建时 Thread 的消息计数与最后消息时间；用户消息落盘不发提交事件，靠它发现缓存过期。 */
+  /** 与队列观察共用的持久历史版本。 */
   stamp: string
 }
 
-type ProjectionThread = Pick<ThreadInfo, 'id' | 'generation' | 'messageCount' | 'lastMessageAt'>
+type ProjectionThread = Pick<ThreadInfo, 'id' | 'generation' | 'historyRevision' | 'messageCount' | 'lastMessageAt'>
 
 const MAX_CACHED_THREADS = 32
 
@@ -34,8 +34,8 @@ function parseMetadata(json: string): Record<string, unknown> {
   }
 }
 
-function historyStamp(thread: ProjectionThread): string {
-  return `${thread.messageCount}:${thread.lastMessageAt ?? ''}`
+export function conversationHistoryVersion(thread: ProjectionThread): string {
+  return `${thread.generation}:${thread.historyRevision ?? 0}:${thread.messageCount}:${thread.lastMessageAt ?? ''}`
 }
 
 /**
@@ -76,10 +76,9 @@ export class ConversationProjectionService {
     const useCache = beforeMessageId === undefined && pageSize === 60
     const thread = await this.threadService.getThread(threadId)
     if (!thread) throw new Error(`Conversation Projection 找不到 Thread: ${threadId}`)
-    // 用户消息在回合开始时就已落盘，但只有回复提交才会发失效事件；
-    // 计数或最后消息时间变化说明缓存已落后，否则第二轮起快照会缺少刚发出的消息。
+    // 在提交事件抵达前，落盘的输入、原地编辑和过程记录撤下也应使旧缓存失效。
     const cached = useCache ? this.cache.get(threadId) : undefined
-    const stamp = historyStamp(thread)
+    const stamp = conversationHistoryVersion(thread)
     if (cached && cached.stamp === stamp && cached.snapshot.threadGeneration === thread.generation) {
       this.cache.delete(threadId)
       this.cache.set(threadId, cached)
@@ -304,6 +303,7 @@ export class ConversationProjectionService {
     }
     const snapshot: ConversationProjectionSnapshot = {
       threadGeneration: thread.generation,
+      historyRevision: thread.historyRevision,
       protocolVersion: 1,
       threadId,
       principalId: thread.agentId,
@@ -340,7 +340,7 @@ export class ConversationProjectionService {
   ): string | undefined {
     const cached = this.cache.get(thread.id)
     if (cached?.terminal && cached.snapshot.threadGeneration === thread.generation &&
-        cached.stamp === historyStamp(thread) &&
+        cached.stamp === conversationHistoryVersion(thread) &&
         (!runningId || cached.terminal.queueId === runningId))
       return cached.terminal.operationId
   }

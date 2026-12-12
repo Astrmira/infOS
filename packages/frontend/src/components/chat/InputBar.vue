@@ -1479,8 +1479,6 @@ function send(nextTurn = false) {
   )
   mentionOpen.value = false
   nextTick(autoResize)
-  const resolvedImageMode =
-    imageMode.value === 'auto' ? (enableVision.value ? 'native' : 'relay') : imageMode.value
   emit(
     'send',
     text || '请查看本轮附件。',
@@ -1496,7 +1494,7 @@ function send(nextTurn = false) {
         ...item
       }) => item,
     ),
-    resolvedImageMode,
+    imageMode.value,
     (success) => {
       if (completed) return
       completed = true

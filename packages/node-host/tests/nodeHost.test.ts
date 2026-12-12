@@ -1,15 +1,17 @@
 import { createServer } from 'node:net'
 import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { mkdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it } from 'vitest'
-import WebSocket from 'ws'
+import WebSocket, { WebSocketServer } from 'ws'
 import type { KernelEnvelope, KernelNodeId } from '@infos/shared'
 import {
   createNodeAssetPayload,
   verifyNodeAssetPayload,
   type NodeInvokeRequest,
+  type NodeTransportMessage,
 } from '@infos/node-sdk'
 import {
   FileNodeIdentityStore,
@@ -18,6 +20,7 @@ import {
   PairingAuthority,
   PersistentNodeTrustStore,
   ChunkedNodeTransferRegistry,
+  SecureWebSocketNodeTransport,
 } from '../src/index'
 
 const roots: string[] = []
@@ -224,6 +227,66 @@ describe('Node Host 本地完整闭环', () => {
     ).toThrow('TRANSFER_CHUNK_CHECKSUM_MISMATCH')
     for (const chunk of chunks.slice(2)) receiver.accept(chunk)
     expect(receiver.complete(manifest.transferId)).toEqual(bytes)
+  })
+
+  it('传输错误结束当前等待，复用标识后按接收端缺块续传', async () => {
+    const host = new NodeHost({ identityPath: path.join(root(), 'node.json') })
+    const peer = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+    await once(peer, 'listening')
+    const address = peer.address()
+    if (!address || typeof address === 'string') throw new Error('无法读取本地端口')
+    const client = new SecureWebSocketNodeTransport({
+      url: `ws://127.0.0.1:${address.port}`,
+      hello: host.hello(), ca: '', cert: '', key: '',
+    })
+    const receiver = new ChunkedNodeTransferRegistry()
+    const transferId = randomUUID()
+    const indices: number[] = []
+    let received: Buffer | undefined
+    let failure: string | undefined
+    peer.on('connection', (socket) => {
+      socket.on('message', (data) => {
+        const request = JSON.parse(String(data)) as NodeTransportMessage
+        if (request.type === 'hello') {
+          socket.send(JSON.stringify({ ...host.hello(), agreedVersion: 1 }))
+          return
+        }
+        const correlation = { protocolVersion: 1, messageId: randomUUID(), requestId: request.messageId, transferId }
+        if (request.type === 'transfer.begin') {
+          receiver.begin(request.manifest)
+          // 旧回执迟到时，不能拒绝同一传输的新请求。
+          if (failure) socket.send(failure)
+        } else if (request.type === 'transfer.chunk') {
+          indices.push(request.chunk.index)
+          if (!failure && request.chunk.index === 1) {
+            failure = JSON.stringify({ ...correlation, type: 'error', code: 'NODE_REQUEST_FAILED', message: '分块未写入' })
+            socket.send(failure)
+            return
+          }
+          receiver.accept(request.chunk)
+        } else if (request.type === 'transfer.complete') {
+          received = receiver.complete(request.transferId)
+        }
+        socket.send(JSON.stringify({
+          ...correlation,
+          type: 'transfer.receipt',
+          nextMissingIndex: received ? 3 : receiver.nextMissingIndex(transferId),
+          completed: Boolean(received),
+        }))
+      })
+    })
+    try {
+      const bytes = Buffer.from([1, 2, 3, 4, 5, 6])
+      const options = { transferId, chunkSize: 2 }
+      await expect(client.transfer(serverId, bytes, options)).rejects.toThrow('分块未写入')
+      await expect(client.transfer(serverId, bytes, { ...options, resumeFrom: 2 })).resolves.toBe(transferId)
+      expect(indices).toEqual([0, 1, 1, 2])
+      expect(received).toEqual(bytes)
+    } finally {
+      await client.close()
+      await new Promise<void>((resolve) => peer.close(() => resolve()))
+      await host.stop()
+    }
   })
 
   it('InMemory Transport 应完成 Echo、Asset、幂等、Deadline 与取消', async () => {

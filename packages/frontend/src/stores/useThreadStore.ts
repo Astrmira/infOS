@@ -539,7 +539,8 @@ export const useThreadStore = defineStore('thread', () => {
         ? [...compositor.surfaces.values()].filter(surface => isConversationExecution(surface, thread.id, currentAgentId))
         : []
       const previous = sameConversation ? threadSnapshotCache.get(thread.id)?.projection : undefined
-      const cachedHead = previous && previous.generatedAt === projection.generatedAt && previous.revision === projection.revision
+      const cachedHead = previous && previous.generatedAt === projection.generatedAt &&
+        previous.revision === projection.revision && previous.historyRevision === projection.historyRevision
         ? new Map(messages.value.map(message => [message.id, message]))
         : undefined
       const projected = projection.messages.map(item => {
@@ -632,6 +633,9 @@ export const useThreadStore = defineStore('thread', () => {
       if (requestGeneration !== loadGeneration || cursor !== historyCursor.value || !projection ||
           projection.threadId !== threadId.value || projection.principalId !== agentId.value) return 0
       if (projection.threadGeneration !== undefined && projection.threadGeneration !== threadGeneration.value) return 0
+      const head = threadSnapshotCache.get(projection.threadId)?.projection
+      if (head?.historyRevision !== undefined && projection.historyRevision !== undefined &&
+          projection.historyRevision !== head.historyRevision) return 0
       const existing = new Set(messages.value.map(message => message.id))
       const additions = projection.messages.filter(message => !existing.has(message.messageId))
       const addedIds = new Set(additions.map(message => message.messageId))
@@ -644,7 +648,6 @@ export const useThreadStore = defineStore('thread', () => {
       if (terminalId) terminalOperations.set(messages.value, terminalId)
       historyCursor.value = projection.beforeCursor
       hasMoreHistory.value = projection.hasMoreBefore ?? false
-      const head = threadSnapshotCache.get(projection.threadId)?.projection
       cacheActiveProjection(head ? {
         ...head,
         messages: [...older.messages, ...head.messages],
@@ -829,7 +832,10 @@ export const useThreadStore = defineStore('thread', () => {
     if (first <= 0) return []
     const prefix = messages.value.slice(0, first)
     const deleted = new Set(snapshot.deletedMessageIds ?? [])
-    const previousTotal = threadSnapshotCache.get(snapshot.threadId)?.projection.totalMessages
+    const previous = threadSnapshotCache.get(snapshot.threadId)?.projection
+    // 原地编辑可能位于首页之前，旧页需要按新的分页游标重新取得。
+    if (snapshot.historyRevision !== undefined && previous?.historyRevision !== snapshot.historyRevision) return []
+    const previousTotal = previous?.totalMessages
     if (previousTotal !== undefined && snapshot.totalMessages !== undefined) {
       const previousTail = messages.value.slice(first).filter(message =>
         !message.executionRecord && !message.isStreaming && !message.localPending).length

@@ -2,8 +2,8 @@
  * infOS 自己的凭据与访问控制文件：她的文件工具（home_files、旧 read_file / write_file / delete_file、
  * 搜索与列目录）一律读不到、写不到、删不到。
  *
- * - 后端数据目录里的机器私有文件按完整路径保护（与 backupStorage.LOCAL_FILES、
- *   distributedSyncService.MACHINE_PATHS 同一份清单：管理凭据、网关令牌、JWT 密钥、节点身份与信任、
+ * - 后端数据目录里的机器私有文件按完整路径保护（与备份和分布式同步共用的
+ *   backupStorage.LOCAL_FILES 清单对应，包括管理凭据、网关令牌、JWT 密钥、节点身份与信任、
  *   设备令牌、分布式凭据）。容器启动时用 registerProtectedDataDir 登记数据目录。
  * - 名字足够独特的凭据文件不论在哪个目录都保护：Electron 用户数据目录里的设备凭据、
  *   设置签名密钥、连接凭据、桌面安全与总开关设置（后端不知道 Electron 用户数据目录在哪）。

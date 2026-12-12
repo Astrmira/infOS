@@ -6,6 +6,8 @@ import {
 } from '@infos/backend/database'
 import { ConversationQueueRepository } from '@infos/backend/repositories/conversationQueue.repo'
 import { ConversationQueueService } from '@infos/backend/services/conversation/conversationQueueService'
+import { runChatStream } from '@infos/backend/services/conversation/chatStreamRunner'
+import { threads } from '@infos/backend/database/schema'
 import { RuntimeStateService } from '@infos/backend/services/runtime/runtimeStateService'
 
 let db: DrizzleDb
@@ -16,12 +18,13 @@ beforeEach(() => {
   observeQueue.mockReset()
   vi.useFakeTimers()
   db = createDrizzleConnection(':memory:')
+  db.insert(threads).values({ id: 't', agentId: 'pero' }).run()
   runtime = new RuntimeStateService()
   queue = new ConversationQueueService(
     new ConversationQueueRepository(db),
     runtime,
     {
-      getThread: async () => ({ id: 't', channel: 'desktop', status: 'active', agentId: 'pero' }),
+      getThread: async () => ({ id: 't', channel: 'desktop', status: 'active', agentId: 'pero', generation: 1 }),
     } as never,
     { findByIds: async () => [] } as never,
     () => false,
@@ -38,6 +41,31 @@ afterEach(() => {
 })
 
 describe('后台消息队列调度', () => {
+  it('流式准备失败后订阅者只收到已经完成持久结算的暂停状态', async () => {
+    const failures: unknown[] = []
+    const pausedStates: string[][] = []
+    observeQueue.mockImplementation(id => {
+      const state = queue.snapshot(id)
+      if (state.paused) pausedStates.push(state.items.map(item => item.id))
+    })
+    queue.setRunner((input) => runChatStream({
+      runtimeStateService: runtime, conversationQueue: queue,
+      threadService: { getThread: async () => ({ threadKind: 'side', generation: 1 }) },
+      conversationTurnService: { streamTurn() { throw new Error('当前模型不可用') } },
+    } as never, input, async (event) => {
+      if (event.event === 'surface' && event.data.operation.type === 'surface.fail') failures.push(event.data.operation)
+    }))
+    runtime.registerTask('t', 'pero')
+    await queue.enqueue('a', { threadId: 't', content: '第一项' })
+    await queue.enqueue('b', { threadId: 't', content: '第二项' })
+    runtime.unregisterTask('t')
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(failures).toMatchObject([{ code: 'INTERNAL_ERROR', message: '当前模型不可用' }])
+    expect(pausedStates).toEqual([['b']])
+    expect(queue.snapshot('t')).toMatchObject({ active: false, paused: true, items: [{ id: 'b', state: 'queued' }] })
+    expect(new ConversationQueueRepository(db).get('a')).toMatchObject({ state: 'interrupted', error: '当前模型不可用' })
+  })
+
   it('订阅者可在变更通知后读到同一 Thread 已落盘的入队、领取和结算结果', async () => {
     const reads: string[] = []
     observeQueue.mockImplementation(id => {

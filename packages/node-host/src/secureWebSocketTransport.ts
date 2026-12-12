@@ -21,6 +21,13 @@ import type { NodeProviderRuntime } from './providerRuntime'
 import type { PersistentNodeTrustStore } from './trustStore'
 import { ChunkedNodeTransferRegistry } from './chunkedTransfer'
 
+function transferIdOf(message: NodeTransportMessage): string | undefined {
+  if (message.type === 'transfer.begin') return message.manifest?.transferId
+  if (message.type === 'transfer.chunk') return message.chunk?.transferId
+  if (message.type === 'transfer.complete') return message.transferId
+  return undefined
+}
+
 export interface NodeTlsServerOptions {
   host?: string
   port?: number
@@ -109,7 +116,7 @@ export class SecureWebSocketNodeServer {
   }
 
   private async handle(socket: WebSocket, raw: string): Promise<void> {
-    let message: NodeTransportMessage
+    let message: NodeTransportMessage | undefined
     try {
       message = JSON.parse(raw) as NodeTransportMessage
       validateVersionedMessage(message)
@@ -120,6 +127,7 @@ export class SecureWebSocketNodeServer {
           this.error(
             'NODE_MESSAGE_INVALID',
             error instanceof Error ? error.message : '消息不是合法JSON',
+            message,
           ),
         ),
       )
@@ -162,7 +170,7 @@ export class SecureWebSocketNodeServer {
           this.error(
             'NODE_REQUEST_FAILED',
             error instanceof Error ? error.message : String(error),
-            'invocationId' in message ? message.invocationId : undefined,
+            message,
           ),
         ),
       )
@@ -171,13 +179,7 @@ export class SecureWebSocketNodeServer {
 
   private sendTransferReceipt(
     socket: WebSocket,
-    message: {
-      sourceNodeId: KernelNodeId
-      targetNodeId: KernelNodeId
-      manifest?: { transferId: string }
-      chunk?: { transferId: string }
-      transferId?: string
-    },
+    message: Extract<NodeTransportMessage, { type: 'transfer.begin' | 'transfer.chunk' | 'transfer.complete' }>,
     nextMissingIndex: number,
     completed: boolean,
   ): void {
@@ -186,16 +188,17 @@ export class SecureWebSocketNodeServer {
         protocolVersion: 1,
         type: 'transfer.receipt',
         messageId: randomUUID(),
+        requestId: message.messageId,
         sourceNodeId: message.targetNodeId,
         targetNodeId: message.sourceNodeId,
-        transferId: message.transferId ?? message.manifest?.transferId ?? message.chunk?.transferId,
+        transferId: transferIdOf(message),
         nextMissingIndex,
         completed,
       }),
     )
   }
 
-  private error(code: string, message: string, invocationId?: string): NodeErrorMessage {
+  private error(code: string, message: string, request?: NodeTransportMessage): NodeErrorMessage {
     return {
       protocolVersion: 1,
       type: 'error',
@@ -203,7 +206,9 @@ export class SecureWebSocketNodeServer {
       sourceNodeId: this.runtime.node.nodeId,
       code,
       message,
-      invocationId,
+      invocationId: request?.type === 'invoke' || request?.type === 'cancel' ? request.invocationId : undefined,
+      requestId: request?.messageId,
+      transferId: request && transferIdOf(request),
     }
   }
 
@@ -226,6 +231,8 @@ export interface SecureNodeTransportOptions {
   cert: string | Buffer
   key: string | Buffer
   rejectUnauthorized?: boolean
+  /** 每条分块传输消息的回执等待上限，默认 30 秒。 */
+  transferTimeoutMs?: number
 }
 
 /** 远程WSS Node Transport；断线后拒绝所有在飞调用，禁止静默重放副作用。 */
@@ -240,6 +247,7 @@ export class SecureWebSocketNodeTransport implements NodeTransport {
   private readonly transferReceipts = new Map<
     string,
     {
+      requestId: string
       resolve(value: { nextMissingIndex: number; completed: boolean }): void
       reject(error: Error): void
     }
@@ -251,7 +259,8 @@ export class SecureWebSocketNodeTransport implements NodeTransport {
   }
 
   async connect(): Promise<void> {
-    if (this.socket?.readyState === WebSocket.OPEN) return
+    if (this.socket && this.socket.readyState <= WebSocket.OPEN && this.ready) return this.ready
+    if (this.socket) this.rejectPending(new Error('NODE_TRANSPORT_CLOSED_UNCERTAIN_OUTCOME'))
     const socket = new WebSocket(this.options.url, {
       ca: this.options.ca,
       cert: this.options.cert,
@@ -267,14 +276,21 @@ export class SecureWebSocketNodeTransport implements NodeTransport {
         if (message.type !== 'hello') return
         if (message.agreedVersion !== 1) throw new Error('KERNEL_PROTOCOL_AGREEMENT_REQUIRED')
         socket.off('message', onMessage)
-        socket.on('message', (next) => this.handle(String(next)))
+        socket.on('message', (next) => {
+          if (socket === this.socket) this.handle(String(next))
+        })
         resolve()
       }
       socket.on('message', onMessage)
-      socket.once('error', reject)
+      socket.once('error', (error) => {
+        reject(error)
+        if (socket === this.socket) this.rejectPending(error)
+      })
       socket.once('close', (code, reason) => {
         reject(new Error(`NODE_TRANSPORT_CLOSED: ${code} ${String(reason)}`))
-        this.rejectPending(new Error('NODE_TRANSPORT_CLOSED_UNCERTAIN_OUTCOME'))
+        if (socket === this.socket) {
+          this.rejectPending(new Error('NODE_TRANSPORT_CLOSED_UNCERTAIN_OUTCOME'))
+        }
       })
     })
     return this.ready
@@ -313,10 +329,20 @@ export class SecureWebSocketNodeTransport implements NodeTransport {
   async transfer(
     targetNodeId: KernelNodeId,
     bytes: Uint8Array,
-    options: { chunkSize?: number; resumeFrom?: number } = {},
+    options: {
+      chunkSize?: number
+      /** 重试时沿用调用方预先分配的传输标识、原始字节和分块大小。 */
+      transferId?: string
+      /** @deprecated 缺块位置以接收端回执为准。 */
+      resumeFrom?: number
+    } = {},
   ): Promise<string> {
     await this.connect()
     const manifest = this.transfers.createManifest(bytes, options.chunkSize)
+    if (options.transferId !== undefined) {
+      if (!options.transferId) throw new Error('TRANSFER_ID_INVALID')
+      manifest.transferId = options.transferId
+    }
     const chunks = this.transfers.chunks(manifest, bytes)
     let receipt = await this.sendTransferMessage(manifest.transferId, {
       protocolVersion: 1,
@@ -326,7 +352,10 @@ export class SecureWebSocketNodeTransport implements NodeTransport {
       targetNodeId,
       manifest,
     })
-    let next = Math.max(receipt.nextMissingIndex, options.resumeFrom ?? 0)
+    let next = receipt.nextMissingIndex
+    if (!Number.isInteger(next) || next < 0 || next > chunks.length) {
+      throw new Error('TRANSFER_RECEIPT_INVALID')
+    }
     while (next < chunks.length) {
       receipt = await this.sendTransferMessage(manifest.transferId, {
         protocolVersion: 1,
@@ -336,6 +365,11 @@ export class SecureWebSocketNodeTransport implements NodeTransport {
         targetNodeId,
         chunk: chunks[next]!,
       })
+      if (
+        !Number.isInteger(receipt.nextMissingIndex) ||
+        receipt.nextMissingIndex <= next ||
+        receipt.nextMissingIndex > chunks.length
+      ) throw new Error('TRANSFER_RECEIPT_INVALID')
       next = receipt.nextMissingIndex
     }
     receipt = await this.sendTransferMessage(manifest.transferId, {
@@ -356,13 +390,35 @@ export class SecureWebSocketNodeTransport implements NodeTransport {
   ): Promise<{ nextMissingIndex: number; completed: boolean }> {
     const existing = this.transferReceipts.get(transferId)
     if (existing) throw new Error('TRANSFER_RECEIPT_PENDING')
+    const timeout = this.options.transferTimeoutMs ?? 30_000
+    if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 2_147_483_647) {
+      throw new Error('TRANSFER_TIMEOUT_INVALID')
+    }
+    const requestId = message.messageId
     return new Promise((resolve, reject) => {
-      this.transferReceipts.set(transferId, { resolve, reject })
-      this.socket!.send(JSON.stringify(message), (error) => {
-        if (!error) return
+      const fail = (error: Error) => {
+        if (this.transferReceipts.get(transferId)?.requestId !== requestId) return
         this.transferReceipts.delete(transferId)
+        clearTimeout(timer)
         reject(error)
+      }
+      const timer = setTimeout(() => fail(new Error('TRANSFER_RECEIPT_TIMEOUT')), timeout)
+      this.transferReceipts.set(transferId, {
+        requestId,
+        resolve: (value) => {
+          this.transferReceipts.delete(transferId)
+          clearTimeout(timer)
+          resolve(value)
+        },
+        reject: fail,
       })
+      try {
+        this.socket!.send(JSON.stringify(message), (error) => {
+          if (error) fail(error)
+        })
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error(String(error)))
+      }
     })
   }
 
@@ -378,10 +434,14 @@ export class SecureWebSocketNodeTransport implements NodeTransport {
       if (!pending) return
       this.pending.delete(message.invocationId)
       pending.resolve(message.receipt)
-    } else if (message.type === 'transfer.receipt') {
+    } else if (message.type === 'transfer.receipt' || (message.type === 'error' && message.transferId)) {
+      if (!message.transferId) return
       const pending = this.transferReceipts.get(message.transferId)
-      if (!pending) return
-      this.transferReceipts.delete(message.transferId)
+      if (!pending || (message.requestId && message.requestId !== pending.requestId)) return
+      if (message.type === 'error') {
+        pending.reject(new Error(`${message.code}: ${message.message}`))
+        return
+      }
       pending.resolve({ nextMissingIndex: message.nextMissingIndex, completed: message.completed })
     } else if (message.type === 'error' && message.invocationId) {
       const pending = this.pending.get(message.invocationId)
@@ -405,7 +465,9 @@ export class SecureWebSocketNodeTransport implements NodeTransport {
       socket.once('close', resolve)
       socket.close()
     })
-    this.socket = undefined
-    this.ready = undefined
+    if (socket === this.socket) {
+      this.socket = undefined
+      this.ready = undefined
+    }
   }
 }

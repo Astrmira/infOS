@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { KernelEnvelope, KernelNodeId } from '@infos/shared'
 import type { NodeInvokeRequest } from '@infos/node-sdk'
 import type { DocumentId, DocumentNodeId, OperationId } from '@infos/document-engine'
+import { officeContent, setNodeRuns } from '@infos/document-engine/office'
 import { ArcaApplicationHost } from '@infos/arca'
 import { arcaHostKey } from '../src/hostCredentials'
 
@@ -157,7 +158,44 @@ describe('Arca 文档协作生命周期', () => {
         .inspect(snapshot.documentId)
         .nodes.find((node) => node.nodeId === paragraph.nodeId)?.text,
     ).toBe('新正文')
+    const markdown = await invoke(host, 'document.project_markdown', { documentId: snapshot.documentId })
+    const preview = await invoke(host, 'document.preview', { documentId: snapshot.documentId })
+    expect(markdown.output).toMatchObject({ content: '# 标题\n\n新正文' })
+    const html = (preview.output as { html: string }).html
+    expect(html).toContain('新正文')
+    expect(html).not.toContain('旧正文')
     await host.stop()
+  })
+
+  it('保存回执丢失后同一客户端重连，重复事务取回原修订并拒绝同键异参', async () => {
+    const host = new ArcaApplicationHost({ dataPath: dataPath() })
+    await host.start()
+    try {
+      const { snapshot, paragraph } = await setupDocument(host)
+      const content = officeContent(snapshot)
+      setNodeRuns(content.nodes.find((node) => node.nodeId === paragraph.nodeId)!, [{ text: '已保存' }])
+      const save = (token: string, title: string) => invoke(host, 'document.apply_edit', {
+        documentId: snapshot.documentId,
+        baseRevisionId: snapshot.revisionId,
+        intent: '替换正文',
+        timestamp: '2026-12-01T00:00:00.000Z',
+        content: { ...content, title },
+        surfaceSessionToken: token,
+      }, 'office:reconnect')
+      const first = await save((await session(host)).token, content.title)
+      expect(first).toMatchObject({ state: 'completed', output: { receipt: { status: 'committed' } } })
+      const next = await session(host)
+      const replay = await save(next.token, content.title)
+      expect(replay).toMatchObject({ state: 'completed', output: { receipt: (first.output as { receipt: unknown }).receipt } })
+      expect((await save(next.token, '另一份标题')).state).toBe('failed')
+      const current = host.documents.inspect(snapshot.documentId)
+      expect(current.nodes.find((node) => node.nodeId === paragraph.nodeId)?.text).toBe('已保存')
+      expect(current.document.title).toBe('协作生命周期')
+      // 导入和正文保存各一笔。
+      expect(host.documents.listJournal(snapshot.documentId)).toHaveLength(2)
+    } finally {
+      await host.stop()
+    }
   })
 
   it('受限Surface结构操作必须绑定Session并产生可审计Revision', async () => {

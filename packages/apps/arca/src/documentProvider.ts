@@ -215,7 +215,11 @@ export function createDocumentCapabilityProvider(input: {
     receiptScope(envelope) {
       const operation = envelope.payload.operation
       const value = objectInput(envelope.payload.input)
+      // 正文保存每次重新核验当前会话，由文稿事务返回原修订，不在进程中常驻历史快照。
       if (
+        operation === 'document.apply_edit' ||
+        operation === 'document.edit_text' ||
+        operation === 'document.restore_revision' ||
         operation === 'office.task.submit' ||
         operation === 'office.task.list' ||
         value.__arcaCollaborationId !== undefined

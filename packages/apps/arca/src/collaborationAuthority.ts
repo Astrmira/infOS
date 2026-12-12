@@ -11,6 +11,7 @@ import type {
 } from '@infos/document-engine'
 import {
   compileOfficeEdit,
+  indexOfficeTree,
   officeContent,
   runsOf,
   setNodeRuns,
@@ -70,10 +71,7 @@ export class ArcaCollaborationAuthority {
     const snapshot = this.engine.inspect(input.documentId as DocumentId)
     if (snapshot.revisionId !== input.baseRevisionId || snapshot.document.status !== 'active')
       throw new Error('文稿状态或基础版本已改变')
-    const children = (id: string) =>
-      snapshot.nodes
-        .filter((node) => node.parentId === id)
-        .sort((a, b) => a.orderKey.localeCompare(b.orderKey))
+    const { children, descendants } = indexOfficeTree(snapshot.nodes)
     const allowed = new Set<string>()
     const visit = (id: string) => {
       allowed.add(id)
@@ -108,14 +106,8 @@ export class ArcaCollaborationAuthority {
       const selection = input.selection
       if (!selection || selection.revisionId !== input.baseRevisionId)
         throw new Error('协作选区版本无效')
-      const ordered: typeof snapshot.nodes = []
-      const order = (id: string) => {
-        for (const node of children(id)) {
-          if (typeof node.text === 'string') ordered.push(node)
-          order(node.nodeId)
-        }
-      }
-      order(snapshot.document.rootNodeId)
+      const ordered = descendants(snapshot.document.rootNodeId)
+        .filter((node) => typeof node.text === 'string')
       let start = selection.anchor,
         end = selection.focus
       let a = ordered.findIndex((node) => node.nodeId === start.nodeId),

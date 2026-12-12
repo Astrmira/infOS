@@ -130,7 +130,7 @@ export interface PrepareTurnParams {
   agentId?: string
   content: string
   attachmentIds?: string[]
-  /** 图片进入主模型的方式；auto/native 发送原图，relay 只发送转述文字。 */
+  /** 自动模式依据本轮模型决定是否发送原图，转述模式仅发送文字。 */
   imageMode?: ImageUnderstandingMode
   /** 工作区隐式上下文：仅注入当前轮模型消息，不持久化到用户正文。 */
   workspaceContext?: {
@@ -624,7 +624,9 @@ export class ConversationTurnService {
     if (!params.userActivityNotified && (inputPersistence === 'persistent' || regeneration) && !params.taskId && !params.realmId)
       await this.deps.onUserActivity?.(agentId, params.threadId)
     const { modelConfig, maxInputTokens } = await resolveModel()
-    const { audioEnabled, imageRows, transcription } = await this.prepareMedia(attachments, modelConfig, agentId, params.signal)
+    const media = attachments.length
+      ? await this.prepareMedia(params, attachments, modelConfig, agentId, params.signal)
+      : undefined
 
     const compiled = await this.deps.contextCompiler.compile(params.threadId, agentId, {
       internalScene: Boolean(params.internalScene),
@@ -675,23 +677,14 @@ export class ConversationTurnService {
       compiled.currentMessageIndex = compiled.messages.length
       compiled.messages.push({ role: 'user', content: params.content })
     }
-    if (attachments.length) {
+    if (media) {
       const currentIndex =
         compiled.currentMessageIndex ?? this.findCurrentUserMessage(compiled.messages)
       compiled.messages[currentIndex] = {
         ...compiled.messages[currentIndex],
         role: 'user',
         // 附件需重建多模态正文，保留编译器为当前输入加的历史时间标记。
-        content: prependConversationTime(
-          await this.buildCurrentContent(
-            params.content,
-            attachments,
-            params.imageMode ?? 'auto',
-            transcription?.summary,
-            audioEnabled,
-          ),
-          compiled.currentTimeAnchor,
-        ),
+        content: prependConversationTime(media.content, compiled.currentTimeAnchor),
       }
     }
     // 工作区上下文仅注入本轮送给模型的消息，不落入 Thread 用户正文，避免 UI/历史泄漏。
@@ -718,28 +711,21 @@ export class ConversationTurnService {
         formatEnvironmentContext(lines),
       )
     }
-    if (transcription) {
+    if (media?.transcription) {
       await this.deps.threadService.appendSystemMessage({
         expectedGeneration: thread.generation,
         threadId: params.threadId,
-        content: `【图片内容转述】\n${transcription.summary}`,
-        metadataJson: JSON.stringify({
-          kind: 'image_transcription',
-          source: 'attachment',
-          mode: params.imageMode ?? 'auto',
-          attachmentIds: imageRows.map((row) => row.id),
-          modelId: transcription.modelId,
-        }),
+        ...media.transcription,
       })
     }
 
     if (continuous) {
-      this.deps.threadService.conversations.consumeInputs(pairId, compiled.messages.flatMap((message) => {
+      const consumed = this.deps.threadService.conversations.consumeInputs(pairId, compiled.messages.flatMap((message) => {
         const cache = message.cacheControl
         return message.role === 'user' && cache?.kind === 'history' && cache.historyMessageId
           ? [{ messageId: cache.historyMessageId, revision: cache.historyRevision ?? 1 }] : []
       }))
-      inputSources.splice(0, inputSources.length, ...this.deps.threadService.conversations.assertCurrent(pairId).sources)
+      inputSources.splice(0, inputSources.length, ...consumed)
     }
     if (params.perception)
       await attachPerceptionToTurn(params, params.perception, compiled, modelConfig)
@@ -939,8 +925,10 @@ export class ConversationTurnService {
         else await this.deps.executionRuntime?.complete(execution)
       }
       if (prepared.continuous) {
-        assistantMessage = await this.settleConversation(prepared, completed,
+        const settled = await this.settleConversation(prepared, completed,
           completed.handoff ? 'interrupted' : completed.executionPause ? 'paused' : 'completed')
+        assistantMessage = settled.assistantMessage
+        completed.reply = settled.reply
         await this.commitEventNoteDrafts(prepared, completed, assistantMessage)
       }
       if (assistantMessage)
@@ -1136,8 +1124,10 @@ export class ConversationTurnService {
         else await this.deps.executionRuntime?.complete(execution)
       }
       if (prepared.continuous) {
-        assistantMessage = await this.settleConversation(prepared, completed,
+        const settled = await this.settleConversation(prepared, completed,
           completed.handoff ? 'interrupted' : completed.executionPause ? 'paused' : 'completed')
+        assistantMessage = settled.assistantMessage
+        completed.reply = settled.reply
         await this.commitEventNoteDrafts(prepared, completed, assistantMessage)
       }
       if (assistantMessage)
@@ -1173,17 +1163,10 @@ export class ConversationTurnService {
     if (input.attachmentIds?.length) {
       const rows = await this.deps.attachmentService.validateForBinding(input.attachmentIds, threadId)
       const model = this.preparedModels.get(prepared)
-      const { audioEnabled, imageRows, transcription } = await this.prepareMedia(rows, model, agentId, signal)
-      const mode = input.imageMode ?? 'auto'
-      if (imageRows.length && mode !== 'relay' && !model?.enableVision)
-        throw new AppError('BAD_REQUEST', { message: __t('errors.backend', '当前主模型未启用视觉能力，无法发送图片附件；请启用 enableVision 或移除图片') })
-      result.message.content = await this.buildCurrentContent(input.content, rows, mode, transcription?.summary, audioEnabled)
+      const media = await this.prepareMedia(input, rows, model, agentId, signal)
+      result.message.content = media.content
       result.attachments = rows.map((row) => this.deps.attachmentService.toDto(row))
-      if (transcription) result.transcription = {
-        content: `【图片内容转述】\n${transcription.summary}`,
-        metadataJson: JSON.stringify({ kind: 'image_transcription', source: 'attachment', mode,
-          attachmentIds: imageRows.map((row) => row.id), modelId: transcription.modelId }),
-      }
+      if (media.transcription) result.transcription = media.transcription
     }
     if (input.workspaceContext) result.message = await this.appendWorkspaceContext(result.message, input.workspaceContext, agentId, threadId)
     if (input.environmentEvents?.length) result.message = appendContextText(result.message,
@@ -1238,13 +1221,16 @@ export class ConversationTurnService {
 
   private async settleConversation(
     prepared: PreparedTurn, completed: CompletedTurn, status: string,
-  ): Promise<ThreadMessageInfo | undefined> {
+  ): Promise<Pick<CompletedTurn, 'reply' | 'assistantMessage'>> {
     const repo = this.deps.threadService.conversations
     // 已发表消息拥有独立身份，失败和等待都只结算执行记录。
     const execution = repo.get(prepared.pairId)
-    const publications = repo.publications(prepared.pairId)
+    const publications = this.deps.threadService.getConversationPublications(prepared.pairId)
+    // 工具发表不会产生正文增量，正式交付按持久发言顺序汇总，过程和转写单独保存。
+    const reply = publications.map((message) => message.content).join('\n\n')
     completed = {
       ...completed,
+      reply,
       rawContent: redactPerceptionText(completed.rawContent),
       toolCalls: redactPerception(completed.toolCalls),
       contentBlocks: redactPerception(completed.contentBlocks),
@@ -1268,11 +1254,11 @@ export class ConversationTurnService {
       modelKey: prepared.workContext?.modelKey,
       fileWorkingState: retainedFileState(prepared.workContext?.messages ?? prepared.initialPromptMessages, completed.toolCalls),
     }, prepared.execution)
-    const message = this.deps.threadService.getLastConversationMessage(prepared.pairId)
+    const message = publications.at(-1)
     if (message) await this.deps.attachmentService.bindOutgoing(
       prepared.threadId, prepared.agentId, prepared.pairId, message.id, completed.toolCalls,
     )
-    return message
+    return { reply, assistantMessage: message }
   }
 
   private async publishReplyReady(
@@ -1439,8 +1425,14 @@ export class ConversationTurnService {
     return { ...message, content: contextText.trimStart() }
   }
 
-  private async prepareMedia(attachments: AttachmentRow[], modelConfig: import('../llm/llmService').ModelConfig | null | undefined,
-    agentId: string, signal?: AbortSignal) {
+  private async prepareMedia(
+    input: Pick<PrepareTurnParams, 'content' | 'imageMode'>,
+    attachments: AttachmentRow[],
+    modelConfig: import('../llm/llmService').ModelConfig | null | undefined,
+    agentId: string,
+    signal?: AbortSignal,
+  ) {
+    signal?.throwIfAborted()
     const audioEnabled = nativeAudioEnabled(modelConfig)
     const nativeAudios = attachments.filter(
       (row) =>
@@ -1455,26 +1447,45 @@ export class ConversationTurnService {
       })
 
     const imageRows = attachments.filter((row) => row.kind === 'image')
-    const transcription = imageRows.length
-      ? await this.deps.imageUnderstandingService.transcribe(
-          await Promise.all(
-            imageRows.map(async (row) => ({
-              mimeType: row.mimeType,
-              name: row.originalName,
-              bytes: (await this.deps.attachmentService.readContent(row.id)).bytes,
-            })),
-          ),
-          signal,
-          agentId,
-        )
+    const mode = !input.imageMode || input.imageMode === 'auto'
+      ? (modelConfig?.enableVision ? 'native' : 'relay')
+      : input.imageMode
+    if (imageRows.length && mode === 'native' && !modelConfig?.enableVision)
+      throw new AppError('BAD_REQUEST', { message: __t('errors.backend', '当前主模型未启用视觉能力，无法发送图片附件；请启用 enableVision 或移除图片') })
+
+    // 转述留作历史，原生输入复用同批字节。原图只在本轮装配期间持有。
+    const images = await Promise.all(imageRows.map(async (row) => ({
+      id: row.id,
+      mimeType: row.mimeType,
+      name: row.originalName,
+      bytes: (await this.deps.attachmentService.readContent(row.id)).bytes,
+    })))
+    signal?.throwIfAborted()
+    const transcription = images.length
+      ? await this.deps.imageUnderstandingService.transcribe(images, signal, agentId)
       : null
-    return { audioEnabled, imageRows, transcription }
+    signal?.throwIfAborted()
+    const content = await this.buildCurrentContent(
+      input.content, attachments, mode, new Map(images.map((image) => [image.id, image.bytes])),
+      transcription?.summary, audioEnabled,
+    )
+    return {
+      content,
+      transcription: transcription ? {
+        content: `【图片内容转述】\n${transcription.summary}`,
+        metadataJson: JSON.stringify({
+          kind: 'image_transcription', source: 'attachment', mode,
+          attachmentIds: images.map((image) => image.id), modelId: transcription.modelId,
+        }),
+      } : undefined,
+    }
   }
 
   private async buildCurrentContent(
     content: string,
     attachments: AttachmentRow[],
-    imageMode: ImageUnderstandingMode,
+    imageMode: Exclude<ImageUnderstandingMode, 'auto'>,
+    imageBytes: ReadonlyMap<string, Buffer>,
     transcription?: string,
     audioEnabled = false,
   ): Promise<ContentPart[]> {
@@ -1536,7 +1547,7 @@ export class ConversationTurnService {
           ),
         })
       } else if (row.kind === 'image' && imageMode !== 'relay') {
-        const { bytes } = await this.deps.attachmentService.readContent(row.id)
+        const bytes = imageBytes.get(row.id)!
         parts.push({
           type: 'text',
           text: __t('server.conversation', '\n【图片附件】{0} — attachment:{1}', [
@@ -1573,7 +1584,7 @@ export class ConversationTurnService {
         ),
       })
     } else if (imageMode === 'relay' && attachments.some((row) => row.kind === 'image')) {
-      throw new AppError('CONFIG_ERROR', { message: '多模态转述不可用，请检查转述模型配置' })
+      throw new AppError('CONFIG_ERROR', { message: __t('errors.backend', '多模态转述不可用，请检查转述模型配置') })
     }
     return parts
   }
@@ -1741,8 +1752,8 @@ export class ConversationTurnService {
           id: 'final', content: finalReply, spokenReply: completed.spokenReply,
         }, `${prepared.pairId}:final`, signal)
       }
-      completed.reply = repo.publications(prepared.pairId).map((message) => message.content).join('\n\n')
-      return this.deps.threadService.getLastConversationMessage(prepared.pairId)
+      // 主线由结算入口一次读取全部正式发言，包含此前单独发表的消息。
+      return undefined
     }
     const finalBlocks = completed.contentBlocks.filter((block) => block.kind === 'narration' && block.phase === 'final')
     const useFinal = prepared.threadKind === 'main' || (prepared.channel === 'desktop' &&

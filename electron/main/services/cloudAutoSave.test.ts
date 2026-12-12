@@ -70,6 +70,10 @@ const storage = () => new CloudSnapshotStore(fixture.root, ACCOUNT, () => fixtur
 describe('Steam 自动云存档生命周期', () => {
   it('数据库 WAL 属于待保存修改，日志、缓存和设备身份不触发业务存档', () => {
     expect(isCloudSaveChange('infos.db-wal')).toBe(true)
+    expect(isCloudSaveChange('infos.db-shm')).toBe(false)
+    expect(isCloudSaveChange('applications/arca/host.lock')).toBe(false)
+    expect(isCloudSaveChange('principals/pero/workspace/Cargo.lock')).toBe(true)
+    expect(isCloudSaveChange('principals/pero/workspace/sample.db-shm')).toBe(true)
     expect(isCloudSaveChange('agent_pero/memory.tdb')).toBe(true)
     expect(isCloudSaveChange('logs/infos.log')).toBe(false)
     expect(isCloudSaveChange('cloud-cache/steam-1/state.json')).toBe(false)
@@ -260,6 +264,21 @@ describe('Steam 自动云存档生命周期', () => {
     expect(result.restoring?.snapshotId).toBe('restored-snapshot-id')
     expect(result.baseRevision).toBe(null)
     expect(files.get('infos/auto-v1/head.json')).toBe(cloudHead)
+
+    // 其他同步成功后，服务端全局回执已被替换，旧云恢复必须继续暂停而不能反复要求重启。
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ data: {
+      pending: null, failedRestore: null, lastSync: { snapshotId: 'manual-sync' },
+    } })))
+    manager = new SteamCloudAutoSave(fixture.root)
+    await manager.prepareStartup()
+    expect(await manager.restoreAtStartup(true, retry, new AbortController().signal)).toBe(true)
+    expect(retry).not.toHaveBeenCalled()
+    fixture.capture.mockResolvedValue(Buffer.from('另一台设备同步的资料'))
+    manager.start()
+    await manager.stopAndSave()
+    expect((await store.readState()).baseRevision).toBeNull()
+    expect(files.get('infos/auto-v1/head.json')).toBe(cloudHead)
+    expect(manager.getStatus().phase).toBe('conflict')
   })
 
   it('复用外部后端时不暂存覆盖或强制重启，保留云端原存档', async () => {

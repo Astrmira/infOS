@@ -55,3 +55,25 @@ export function isSnapshotTransientPath(relative: string): boolean {
     path === 'beacon_report.log' || path === '.infos-installing'
   )
 }
+
+/** 只有宿主管理的库和运行锁使用特殊捕获规则。用户项目中的同名文件按原始字节保存。 */
+export function snapshotStorageRole(relative: string): 'sqlite' | 'wal' | 'runtime' | 'file' {
+  const normalized = relative.replaceAll('\\', '/').toLowerCase()
+  if (
+    normalized === 'migrations/migration.lock' ||
+    normalized === 'resource-versions/state.lock' ||
+    /^applications\/(?:.*\/)?(?:host\.lock|host-bridge\.key|discovery\.json)$/.test(normalized) ||
+    /^(?:agent_[\w-]+\/(?:memory|social|main|diary)|knowledge\/(?:facts|knowledge))\.tdb\.lock$/.test(normalized)
+  ) return 'runtime'
+  const base = normalized.replace(/-(?:wal|shm|journal)$/, '')
+  if (
+    base === 'infos.db' ||
+    base === 'migrations/migration-lock.sqlite' ||
+    /^applications\/(?:[^/]+\/)?[^/]+\.(?:sqlite|db)$/.test(base) ||
+    (napCatPath(base) !== undefined && /\.(?:sqlite|db)$/.test(base))
+  ) {
+    if (base === normalized) return 'sqlite'
+    return normalized.endsWith('-wal') ? 'wal' : 'runtime'
+  }
+  return 'file'
+}

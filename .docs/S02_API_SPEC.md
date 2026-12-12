@@ -190,7 +190,9 @@ WebSocket 客户端可在 `hello.features` 声明 `thread-surface-sync-v1`。服
 
 入队、领取、暂停、调序和结算等变更触发 `conversation_queue_changed`，其中只含 `threadId`。观察端收到通知后读取队列接口，多个紧邻的通知可以合并。持久通知的重放仍通过 `gateway.subscribe` 和游标完成。
 
-`GET /api/chat/queue/:threadId` 可返回 `data.terminalOperationId`，对应当前历史首页最近一次队列终态帧的 `operationId`。服务端核对投影缓存、会话代次、消息计数和最后消息时间。客户端已应用同一终态时可省去结算后的历史请求，缺少标识时沿用历史恢复流程。
+`POST /api/chat`、`POST /api/chat/stream` 和入队请求可带正整数 `expectedGeneration`，代次过期返回 `CONFLICT`，省略时采用服务端当前代次。非流式主会话零发言仍返回 `OK`，此时 `data.messageId` 与 `data.surface` 同为 `null`。有发言时两者对应最后一条持久回复。
+
+`GET /api/chat/queue/:threadId` 返回由会话代次、历史修订、消息计数和最后消息时间组成的 `data.historyVersion`。可选的 `data.terminalOperationId` 对应当前历史首页最近一次队列终态帧的 `operationId`。服务端核对投影缓存和同一历史版本。客户端已应用同一终态时可省去结算后的历史请求，缺少标识时沿用历史恢复流程。
 
 `POST /api/chat/queue/:threadId` 继续使用客户端生成的 UUID `clientMessageId`。主会话执行期间默认补充本轮，可传 `delivery: "next_turn"` 单独排队。返回的队列项可带服务端填写的 `input.supplementTo`，指向目标主会话执行。客户端可用该字段在同一发言者下预览用户正文，按正式消息的 `publicationId` 接替预览。任务事件沿宿主投递路径录入。
 

@@ -10,6 +10,7 @@ import {
   conversationQueueItems as items,
   conversationQueueThreads as threads,
   threadMessages,
+  threads as conversationThreads,
   conversationExecutions,
 } from '../database/schema'
 import { AppError } from '../lib/appError'
@@ -83,8 +84,18 @@ export class ConversationQueueRepository {
     }
   }
 
+  /** 以写事务内的代次为准，避免异步准备期间主会话已重置。 */
+  private assertGeneration(input: QueuedConversationInput): void {
+    if (input.expectedGeneration === undefined) return
+    const thread = this.db.select({ generation: conversationThreads.generation }).from(conversationThreads)
+      .where(and(eq(conversationThreads.id, input.threadId), eq(conversationThreads.status, 'active'))).get()
+    if (thread?.generation !== input.expectedGeneration)
+      throw new AppError('CONFLICT', { message: __t('server.conversation', '会话已重置，本次执行已过期') })
+  }
+
   enqueue(id: string, input: QueuedConversationInput, main = false): ConversationQueueItem {
     return durableQueueWrite(this.db, () => {
+      this.assertGeneration(input)
       const existing = this.get(id)
       if (existing) {
         if (existing.input.threadId !== input.threadId)
@@ -142,6 +153,7 @@ export class ConversationQueueRepository {
   /** 单事务原子写入重新生成任务：清除旧交接优先权、解除暂停并排入队首，避免多次同步刷盘。 */
   enqueueRegeneration(id: string, input: QueuedConversationInput): ConversationQueueItem {
     return durableQueueWrite(this.db, () => {
+      this.assertGeneration(input)
       const existing = this.get(id)
       if (existing) {
         if (existing.input.threadId !== input.threadId)

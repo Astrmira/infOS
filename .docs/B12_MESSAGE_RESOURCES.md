@@ -54,6 +54,8 @@
 
 ## 后端
 
+单聊发送、回合补充和重新生成共用 `ConversationTurnService.prepareMedia`。图片模式为 `auto` 或省略时，由执行时的模型视觉能力决定是否原生传图。显式 `native` 要求当前模型支持视觉，`relay` 仅把转述放进本轮模型输入。需要转述而未得到内容时以配置错误结束，保留重新生成的原消息。当前输入构造与转述共用同一次读取的图片字节。
+
 - 复用 `message_attachments`，资源来源、说明、调用标识保存在已有 `metadata_json` 中，不增加表或运行时迁移。
 - `ResourceService` 负责校验当前角色、会话和工作区，下载与类型识别，随后交给 `AttachmentService` 保存。
 - 完成或中断回合时，将成功交付的附件绑定到 Assistant 消息；消息撤回沿用已有附件软删除。

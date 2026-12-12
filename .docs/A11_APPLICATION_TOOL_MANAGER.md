@@ -31,6 +31,8 @@
 
 管理层不直连子应用数据库、内部服务或内部 Agent，也不决定任务所有权与取消规则。应用数据和任务仍由子应用负责，跨边界协议与授权由既有 Foundation 负责。
 
+工具重新上线后，业务重试按各自的持久记录处理。文稿保存按原事务重取回执，见 [Arca 文稿保存与恢复](./A10_APPLICATION_INTEGRATION.md#当前-arca-文稿保存与恢复)。创作结果按运行修订交付，见 [Pictoria 宿主接入](./B30_PICTORIA_STUDIO.md)。
+
 社交应用（`apps/social`）仍走原有的 `interact_with_social` 内置入口，不在本层范围内。
 
 ## 2. 生命周期

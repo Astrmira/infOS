@@ -5,7 +5,7 @@ import {
   type DrizzleDb,
 } from '@infos/backend/database'
 import { ConversationQueueRepository } from '@infos/backend/repositories/conversationQueue.repo'
-import { conversationQueueItems, threadMessages } from '@infos/backend/database/schema'
+import { conversationQueueItems, threadMessages, threads } from '@infos/backend/database/schema'
 import { eq } from 'drizzle-orm'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -18,6 +18,7 @@ const temporaryDirectories: string[] = []
 const input = (content: string) => ({ threadId: 't', agentId: 'pero', content })
 beforeEach(() => {
   db = createDrizzleConnection(':memory:')
+  db.insert(threads).values({ id: 't', agentId: 'pero' }).run()
   repo = new ConversationQueueRepository(db)
 })
 afterEach(() => {

@@ -19,6 +19,7 @@ export interface NodeTransferChunk {
 interface IncomingTransfer {
   manifest: NodeTransferManifest
   chunks: Map<number, Buffer>
+  nextMissing: number
 }
 
 /** 可断点恢复的跨Node分块Transfer接收权威。 */
@@ -60,22 +61,37 @@ export class ChunkedNodeTransferRegistry {
 
   begin(manifest: NodeTransferManifest): void {
     if (
+      !manifest.transferId ||
+      !Number.isSafeInteger(manifest.chunkSize) ||
+      manifest.chunkSize <= 0 ||
+      !Number.isSafeInteger(manifest.byteLength) ||
       manifest.byteLength < 0 ||
       manifest.totalChunks !== Math.ceil(manifest.byteLength / manifest.chunkSize)
     ) {
       throw new Error('TRANSFER_MANIFEST_INVALID')
     }
     const existing = this.incoming.get(manifest.transferId)
-    if (existing && JSON.stringify(existing.manifest) !== JSON.stringify(manifest)) {
+    if (
+      existing &&
+      (existing.manifest.byteLength !== manifest.byteLength ||
+        existing.manifest.chunkSize !== manifest.chunkSize ||
+        existing.manifest.sha256 !== manifest.sha256)
+    ) {
       throw new Error('TRANSFER_MANIFEST_CONFLICT')
     }
-    if (!existing) this.incoming.set(manifest.transferId, { manifest, chunks: new Map() })
+    if (!existing) {
+      this.incoming.set(manifest.transferId, {
+        manifest: { ...manifest },
+        chunks: new Map(),
+        nextMissing: 0,
+      })
+    }
   }
 
   accept(chunk: NodeTransferChunk): number {
     const transfer = this.incoming.get(chunk.transferId)
     if (!transfer) throw new Error('TRANSFER_NOT_STARTED')
-    if (chunk.index < 0 || chunk.index >= transfer.manifest.totalChunks) {
+    if (!Number.isInteger(chunk.index) || chunk.index < 0 || chunk.index >= transfer.manifest.totalChunks) {
       throw new Error('TRANSFER_CHUNK_INDEX_INVALID')
     }
     const expectedOffset = chunk.index * transfer.manifest.chunkSize
@@ -85,16 +101,14 @@ export class ChunkedNodeTransferRegistry {
     const existing = transfer.chunks.get(chunk.index)
     if (existing && !existing.equals(bytes)) throw new Error('TRANSFER_CHUNK_CONFLICT')
     transfer.chunks.set(chunk.index, bytes)
-    return this.nextMissingIndex(chunk.transferId)
+    while (transfer.chunks.has(transfer.nextMissing)) transfer.nextMissing++
+    return transfer.nextMissing
   }
 
   nextMissingIndex(transferId: string): number {
     const transfer = this.incoming.get(transferId)
     if (!transfer) throw new Error('TRANSFER_NOT_STARTED')
-    for (let index = 0; index < transfer.manifest.totalChunks; index++) {
-      if (!transfer.chunks.has(index)) return index
-    }
-    return transfer.manifest.totalChunks
+    return transfer.nextMissing
   }
 
   complete(transferId: string): Buffer {

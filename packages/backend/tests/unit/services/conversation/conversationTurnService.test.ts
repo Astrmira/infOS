@@ -595,6 +595,7 @@ describe('ConversationTurnService 初始提示词快照', () => {
         readContent: vi.fn().mockResolvedValue({ bytes: Buffer.from('image') }),
       },
       imageUnderstandingService: { transcribe: vi.fn().mockResolvedValue(null) },
+      getThreadModelConfig: async () => ({ provider: 'openai', modelId: 'vision', apiKey: '', enableVision: true }),
     }
     const service = new ConversationTurnService(deps as never)
     const prepared = await service.prepareTurn({
@@ -604,9 +605,12 @@ describe('ConversationTurnService 初始提示词快照', () => {
       imageMode: 'native',
     })
     expect(prepared.messages[2]).toEqual(post)
-    expect(prepared.messages[1]?.content).toEqual(
-      expect.arrayContaining([expect.objectContaining({ type: 'image_url' })]),
-    )
+    expect(prepared.messages[1]?.content).toContainEqual({
+      type: 'image_url', image_url: { url: 'data:image/png;base64,aW1hZ2U=', detail: 'auto' },
+    })
+    expect(deps.imageUnderstandingService.transcribe.mock.calls[0]?.[0]).toMatchObject([
+      { id: 'image-1', bytes: Buffer.from('image') },
+    ])
     deps.attachmentService.validateForBinding.mockResolvedValue([])
     compile.mockResolvedValue({
       messages: [{ role: 'system', content: '自有框架' }, input, post],

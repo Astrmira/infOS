@@ -2,6 +2,8 @@
 
 主 Agent 使用统一工具 `document`，以 `action` 选择操作。工具只在 Thread 工作模式开放，普通调用与 NIT 子调用执行同一权限检查；不属于系统协议工具或高级工具包。极简、聊天及据点群聊不开放。
 
+本文说明工作区文件与附件的读写和格式转换。Arca 文稿的语义修订、Markdown 引用、纯文本替换和保存重试由文稿引擎处理，见 [Arca 文稿保存与恢复](./A10_APPLICATION_INTEGRATION.md#当前-arca-文稿保存与恢复)。
+
 ## 操作
 
 | action | 行为 |

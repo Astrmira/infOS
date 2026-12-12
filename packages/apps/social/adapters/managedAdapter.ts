@@ -153,6 +153,9 @@ export abstract class ManagedSocialAdapter extends AbstractSocialAdapter {
   getConnectedAccountIds() {
     return [...this.online]
   }
+  override hasBoundAccount(accountId: string): boolean {
+    return Object.prototype.hasOwnProperty.call(this.state.accounts, accountId)
+  }
   async getStatus(): Promise<AdapterStatus> {
     return {
       platform: this.platform,

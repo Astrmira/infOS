@@ -43,6 +43,7 @@ type Dependencies = Pick<
   | 'db'
   | 'configRepo'
   | 'threadService'
+  | 'attachmentRepo'
   | 'resourceService'
   | 'attachmentService'
   | 'llmService'
@@ -443,7 +444,7 @@ export class PictoriaIntegration {
       idempotencyKey: key,
     })
     if (operation === 'task.resume' && typeof input.id === 'string')
-      this.rearmDelivery(input.id, agentId)
+      this.rearmDelivery(input.id, agentId, result)
     return result
   }
 
@@ -523,14 +524,18 @@ export class PictoriaIntegration {
       throw new Error(__t('apps.pictoria.video', '此素材超过画布预览上限 {0} MiB', [maximumMiB]))
     return { info, base64: bytes.toString('base64') }
   }
-  private rearmDelivery(runId: string, agentId: string): void {
+  private rearmDelivery(runId: string, agentId: string, result: unknown): void {
+    const resumed = result as Pick<Run, 'id' | 'revision' | 'state'> | null
+    if (!resumed || resumed.id !== runId || !Number.isSafeInteger(resumed.revision)) return
     const call = this.calls.byRun(pictoriaManifest.id, runId)
-    if (!call || call.agentId !== agentId) return
+    if (!call || call.agentId !== agentId || resumed.revision <= call.revision) return
     if (call.deliveryStatus === 'uncertain' || call.deliveryStatus === 'sending') return
     this.calls.patch(call.id, {
       deliveryStatus: 'pending',
       messageId: null,
-      state: 'queued',
+      state: resumed.state,
+      revision: resumed.revision,
+      resultJson: JSON.stringify(resumed),
       error: null,
     })
   }
@@ -550,7 +555,7 @@ export class PictoriaIntegration {
         idempotencyKey: context.toolCallId,
       })
       if (args.action === 'resume' && typeof args.id === 'string')
-        this.rearmDelivery(args.id, context.agentId)
+        this.rearmDelivery(args.id, context.agentId, result)
       return result
     }
     const key = createHash('sha256')
@@ -836,17 +841,22 @@ export class PictoriaIntegration {
       { principalId: call.agentId, correlationId: randomUUID() },
     )
     if (!run) return
-    this.calls.patch(call.id, {
+    const recorded = this.calls.recordPendingRun(call.id, run.id, {
       state: run.state,
       revision: run.revision,
       resultJson: JSON.stringify(run),
       error: run.error ?? null,
     })
+    if (!recorded) return
     if (['completed', 'partial', 'failed', 'cancelled'].includes(run.state)) {
       try {
         await this.resultDelivery.deliver(current, run)
       } catch (error) {
-        this.calls.patch(call.id, { error: `结果交付待恢复：${String(error)}` })
+        const latest = this.calls.get(call.id)
+        if (latest?.deliveryStatus === 'pending' && latest.revision === run.revision)
+          this.calls.patch(call.id, {
+            error: __t('server.applications', '结果交付待恢复：{0}', [String(error)]),
+          })
       }
     }
   }

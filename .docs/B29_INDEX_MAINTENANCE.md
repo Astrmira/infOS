@@ -14,6 +14,8 @@ TriviumDB 在打开时校验请求维度。描述现有索引和冻结快照共�
 
 ## 存储职责与边界
 
+主记忆重建保留所有当前事件的编号，实体另行分配编号。生成向量后，`EventMemoryService.rebuildAgentStore` 在维护区间内同步复核事件快照，变化时中止替换。随后按角色一次读取 SQLite 的最新关系表，利用事件 ID 映射连接当前版本，再同步切换存储。向量生成期间单独增删的关系因此也会进入最终结果。
+
 Store 使用原有标准路径：`agent_<id>/memory.tdb`、`agent_<id>/social.tdb`、`knowledge/facts.tdb`、`knowledge/knowledge.tdb`，以及各自的原生旁路文件。索引重建沿用现有临时文件组与回滚流程，不引入应用层的活动指针或持久化目录版本管理。
 
 主记忆以 SQLite 中的完整备份和事务日志重建；事实与文档资料以各自领域记录重建。社交摘要、特征和关系由 `social.tdb` 保存，重建前须先读取并保留，不属于可丢弃的派生缓存。参见 [A05](./A05_MEMORY_ENGINE.md)、[B03](./B03_DOCUMENT_KNOWLEDGE.md) 和 [B21](./B21_SOCIAL_CAPABILITIES.md)。

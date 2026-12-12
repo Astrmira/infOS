@@ -512,20 +512,24 @@ async function handleSend(
     return
   }
   const requestThreadId = threadStore.threadId
+  const expectedGeneration = threadStore.threadGeneration
+  const ownsInput = () => threadStore.threadId === requestThreadId &&
+    threadStore.threadGeneration === expectedGeneration && props.agentId === requestAgentId
   // 没有可用模型时直接提示并把文字留在输入框；检查期间切走会话也不再发送。
-  if (
-    !(await ensureUsableModel(requestThreadId)) ||
-    threadStore.threadId !== requestThreadId ||
-    props.agentId !== requestAgentId
-  ) {
+  if (!(await ensureUsableModel(requestThreadId)) || !ownsInput()) {
     complete(false)
     return
   }
   // 环境事件（默认关闭）：取走自上次以来记下的变化，随这条消息附带给她。
   const environmentEvents = await takeEnvironmentEvents(requestAgentId)
+  if (!ownsInput()) {
+    complete(false)
+    return
+  }
   const success = await queue.enqueue(
     {
       threadId: requestThreadId,
+      expectedGeneration,
       agentId: requestAgentId,
       content: text,
       ...(nextTurn ? { delivery: 'next_turn' as const } : {}),
@@ -536,7 +540,7 @@ async function handleSend(
     },
     { attachments },
   )
-  if (success && threadStore.threadId === requestThreadId && props.agentId === requestAgentId) {
+  if (success && ownsInput()) {
     returnedWorkspaceContext.value = undefined
     excludedContext.value = { file: false, terminal: false, selection: false }
     emit('contextConsumed')
@@ -695,6 +699,7 @@ async function saveEdit(regenerate = false) {
             chatApi.stream(
               {
                 threadId: context.threadId,
+                expectedGeneration: result.projection?.threadGeneration ?? response.projection.threadGeneration,
                 agentId: context.agentId,
                 content: input.content,
                 attachmentIds: attachments.map((attachment) => attachment.id),

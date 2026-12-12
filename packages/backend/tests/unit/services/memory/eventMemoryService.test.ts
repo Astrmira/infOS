@@ -143,7 +143,59 @@ describe('已删除角色的后台记忆边界', () => {
   })
 })
 
+describe('事件与实体共用图编号', () => {
+  it('重新打开图后，新事件不能复用已存在的实体编号', async () => {
+    const { repo, service, stores, embeddings } = createFixture()
+    await service.create(draft)
+    const original = stores.getAgentStore('pero')
+    const entityId = original.allNodeIds().find(
+      (id) => original.get<{ kind: string }>(id)?.payload.kind === 'event_entity',
+    )!
+    const entity = original.get(entityId)!.payload
+    stores.closeAll()
+    const restarted = new EventMemoryService(repo, stores, embeddings as never)
+    const next = await restarted.create({
+      ...draft, narrative: '重启后继续整理时间轴。', eventAt: '2026-08-27T11:00:00.000Z',
+    })
+    const graph = stores.getAgentStore('pero')
+    const stored = (await repo.findById(next.id))!
+    expect(graph.get(entityId)?.payload).toEqual(entity)
+    expect(graph.get(stored.tdbId)?.payload).toMatchObject({
+      kind: 'event_note', id: next.id, narrative: '重启后继续整理时间轴。',
+    })
+    expect(graph.getEdges(stored.tdbId).some((edge) => edge.targetId === entityId)).toBe(true)
+  })
+})
+
 describe('归档记忆还原', () => {
+  it('在 SQLite 提交后中断，重启补齐归档与关系，旧请求不能覆盖恢复和撤销', async () => {
+    const { repo, service, stores, embeddings } = createFixture()
+    const a = await service.create(draft)
+    const b = await service.create({ ...draft, narrative: '继续讨论。' })
+    const [first, second] = a.id < b.id ? [a, b] : [b, a]
+    const source = (await repo.findById(first.id))!
+    const target = (await repo.findById(second.id))!
+    repo.prepareGraphChange('关联', 'pero', {
+      operation: 'link',
+      payload: { sourceId: first.id, targetId: second.id, relation: 'same_topic', weight: 1 },
+    })
+    repo.prepareGraphChange('归档', 'pero', {
+      operation: 'archive', payload: { id: first.id, tdbId: source.tdbId },
+    })
+    const restarted = new EventMemoryService(repo, stores, embeddings as never)
+    await restarted.replayPending()
+    const graph = stores.getAgentStore('pero')
+    expect(graph.get(source.tdbId)?.payload).toMatchObject({ status: 'archived' })
+    expect(graph.getEdge(source.tdbId, target.tdbId, 'same_topic')).not.toBeNull()
+    await restarted.restore(first.id)
+    await restarted.removeRelation(first.id, second.id, 'same_topic')
+    await restarted.archive(first.id, '归档')
+    await restarted.addRelation(first.id, second.id, 'same_topic', 1, '关联')
+    expect(graph.get(source.tdbId)?.payload).toMatchObject({ status: 'active' })
+    expect(graph.getEdge(source.tdbId, target.tdbId, 'same_topic')).toBeNull()
+    expect(await repo.pendingOperations()).toEqual([])
+  })
+
   it('恢复同一条目并保留向量、时间和来源，重新参与索引', async () => {
     const { repo, service, stores, embeddings } = createFixture()
     const original = await service.create(draft)
@@ -993,6 +1045,26 @@ describe('EventMemoryService真实双库存储', () => {
 
     stores.closeAll()
     closeDrizzleConnection(db)
+  })
+
+  it('重建后仍能读到向量生成期间新增的出边', async () => {
+    const { repo, service, stores, embeddings } = createFixture()
+    const first = await service.create(draft)
+    const second = await service.create({
+      ...draft,
+      narrative: '后来补充的因果关系。',
+      participants: ['第二位参与者'],
+      eventAt: '2026-08-27T11:00:00.000Z',
+    })
+    const embed = embeddings.embedOne
+    vi.spyOn(embeddings, 'embedOne').mockImplementation(async (text) => {
+      if (text === '第二位参与者') await service.addRelation(first.id, second.id, 'caused_by')
+      return embed(text)
+    })
+    await service.rebuildAgentStore('pero')
+    const source = (await repo.findById(first.id))!
+    const target = (await repo.findById(second.id))!
+    expect(stores.getAgentStore('pero').getEdge(source.tdbId, target.tdbId, 'caused_by')).not.toBeNull()
   })
 
   it('切换维度后的离线重建保留正文，不复用旧维度向量', async () => {

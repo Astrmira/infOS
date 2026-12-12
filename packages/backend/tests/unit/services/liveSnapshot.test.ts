@@ -142,6 +142,8 @@ describe('在线一致性快照', () => {
       'shared/rnn_proj.bin': '旧投影权重',
       'shared/rnn_output.bin': '旧输出权重',
       'shared/rnn_mingru.bin': '旧循环权重',
+      'applications/arca/host.lock': '运行中的宿主',
+      'migrations/migration.lock': '旧迁移锁',
     }
     const retained = {
       'tools/NapCat/napcat/config/webui.json': '账号配置',
@@ -149,6 +151,10 @@ describe('在线一致性快照', () => {
       'tools/NapCat/.infos-quick-login-account': '快速登录',
       'principals/pero/workspace/tools/NapCat/node.exe': '用户文件',
       'principals/pero/workspace/rnn_mingru.bin': '用户同名文件',
+      'principals/pero/workspace/Cargo.lock': '固定依赖版本',
+      'principals/pero/workspace/sample.db': '非数据库的样例文件',
+      'principals/pero/workspace/sample.db-wal': '用户文件',
+      'principals/pero/workspace/sample.db-shm': '用户文件',
     }
     try {
       for (const [relative, content] of Object.entries({ ...excluded, ...retained })) {

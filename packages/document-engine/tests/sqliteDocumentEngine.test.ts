@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   DocumentEngineError,
   SqliteDocumentEngine,
@@ -106,6 +106,36 @@ describe('SQLite Document Authority A2', () => {
     expect(restored.projectPlainText(initial.documentId).content).toBe('持久化正文')
     expect(restored.listJournal(initial.documentId)).toHaveLength(1)
     restored.close()
+  })
+
+  it('跨时间和重启重试文本编辑复用首次回执，同键不同正文仍冲突', () => {
+    const { path, engine } = createEngine()
+    let restored: SqliteDocumentEngine | undefined
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      vi.setSystemTime(new Date('2026-12-01T00:00:00Z'))
+      const initial = createDocument(engine)
+      const base = transact(engine, initial, [insertParagraph(initial)], 'insert')
+      const edit = {
+        documentId: initial.documentId, nodeId: 'paragraph' as DocumentNodeId,
+        baseRevisionId: base.revisionId, expectedGeneration: 1, actorPrincipalId: 'owner',
+        value: '定稿', transactionId: 'human-edit', idempotencyKey: 'human-edit',
+      }
+      const first = engine.editText(edit)
+      engine.close()
+      vi.setSystemTime(new Date('2026-12-02T00:00:00Z'))
+      restored = new SqliteDocumentEngine(path)
+      const reopened = restored
+      expect(reopened.editText(edit)).toEqual(first)
+      expect(code(() => reopened.editText({ ...edit, value: '改变正文' }))).toBe('DOCUMENT_IDEMPOTENCY_CONFLICT')
+      expect(reopened.projectPlainText(initial.documentId).content).toBe('定稿')
+      expect(reopened.listJournal(initial.documentId).map((entry) => entry.receipt.transactionId))
+        .toEqual(['transaction:insert', 'human-edit'])
+    } finally {
+      vi.useRealTimers()
+      restored?.close()
+      engine.close()
+    }
   })
 
   it('重启后相同幂等请求应返回原 Receipt 且不重复 Outbox', () => {

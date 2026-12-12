@@ -4,7 +4,9 @@ import {
   type DrizzleDb,
 } from '@infos/backend/database/connection'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { eq } from 'drizzle-orm'
 import type { TaskDeliveryPort, TaskOrigin } from '@infos/shared'
+import { ManagedSocialAdapter } from '@infos/social/adapters/managedAdapter'
 import * as schema from '@infos/backend/database/schema'
 import { BackgroundTaskRepository } from '@infos/backend/repositories/backgroundTask.repo'
 import { TaskDeliveryService } from '@infos/backend/services/task/taskDeliveryService'
@@ -59,8 +61,7 @@ describe('平台无关的任务投递', () => {
     expect(await service.applicationReady(origin, 'pero')).toBe(false)
   })
 
-  it('应用停止时保留待投递记录，重新注册平台提供者后向原始会话投递一次', async () => {
-    const { db, service, port, authorizeOrigin } = setup()
+  async function pendingSocialDelivery(db: DrizzleDb) {
     const repo = new BackgroundTaskRepository(db)
     const task = await repo.create({
       id: 'platform-task',
@@ -82,6 +83,12 @@ describe('平台无关的任务投递', () => {
         updatedAt: now,
       })
       .run()
+    return task
+  }
+
+  it('应用停止时保留待投递记录，重新注册平台提供者后向原始会话投递一次', async () => {
+    const { db, service, port, authorizeOrigin } = setup()
+    const task = await pendingSocialDelivery(db)
     await service.flush()
     expect(service.list(task.id)[0]).toMatchObject({ status: 'pending', attempts: 0 })
     expect(authorizeOrigin).not.toHaveBeenCalled()
@@ -97,6 +104,74 @@ describe('平台无关的任务投递', () => {
       revision: 1,
       status: 'completed',
     })
+  })
+
+  it('主线回填失败后可手动恢复，补写历史后只接续同一事件一次', async () => {
+    const { db, service } = setup()
+    db.insert(schema.threads).values({ id: 'main', agentId: 'pero', channel: 'desktop', threadKind: 'main' }).run()
+    const task = await new BackgroundTaskRepository(db).create({
+      id: 'report', agentId: 'pero', threadId: 'work', targetThreadId: 'main',
+      title: '报告', instruction: '整理', status: 'completed', completionAction: 'send_to_chat',
+    })
+    service.enqueue({ type: 'task.notification', eventId: 'finished', payload: task } as never)
+    db.update(schema.taskDeliveries).set({ status: 'failed', attempts: 8 })
+      .where(eq(schema.taskDeliveries.id, 'finished:chat')).run()
+    const resumed: string[] = []
+    service.setConversationDelivery(async (_, key) => {
+      resumed.push(key)
+    })
+    await service.flush()
+    expect(resumed).toEqual([])
+    expect(service.list(task.id).find(entry => entry.channel === 'resume')?.status).toBe('pending')
+    // 模拟旧版本失败后已写入的状态，升级后的手动重试仍须补齐该次唤醒。
+    db.update(schema.taskDeliveries).set({ status: 'superseded' })
+      .where(eq(schema.taskDeliveries.id, 'finished:resume')).run()
+    service.resolve(task.id, 'finished:chat', 'retry')
+    await service.flush()
+    await service.flush()
+    expect(db.select().from(schema.threadMessages).all()).toMatchObject([
+      { threadId: 'main', publicationId: 'task-result:finished:chat' },
+    ])
+    expect(resumed).toEqual(['task-result:finished:resume'])
+  })
+
+  it.each(['重连', '解绑'])('托管账号掉线后先保留结果，再按实际绑定处理%s', async (action) => {
+    class Adapter extends ManagedSocialAdapter {
+      readonly platform = origin.platform
+      protected async runAccount() {}
+      async sendMessage() {}
+      configureAccount() {
+        this.state.accounts[origin.accountId] = { id: origin.accountId, token: '', name: '测试', options: {} }
+      }
+      reconnect() { this.markOnline(origin.accountId) }
+      removeAccount() { delete this.state.accounts[origin.accountId] }
+    }
+    const adapter = new Adapter({ ownerId: origin.senderId }, 'pero')
+    adapter.configureAccount()
+    const { db, service, port } = setup()
+    const task = await pendingSocialDelivery(db)
+    service.register({
+      ...port,
+      authorizeOrigin: async (value) => adapter.ownsTaskOrigin(value) ? 'pero' : undefined,
+      ready: async (value) => (await adapter.getSendReadiness({ ...value, content: '' })).ready,
+    })
+    await service.flush()
+    expect(service.list(task.id)[0]).toMatchObject({ status: 'pending', attempts: 0 })
+    expect(port.send).not.toHaveBeenCalled()
+    if (action === '重连') adapter.reconnect()
+    else adapter.removeAccount()
+    db.update(schema.taskDeliveries).set({ nextAttemptAt: null }).run()
+    await service.flush()
+    await service.flush()
+    if (action === '重连') {
+      expect(service.list(task.id)[0]).toMatchObject({ status: 'sent', attempts: 1 })
+      expect(port.send).toHaveBeenCalledExactlyOnceWith(origin, expect.any(String), expect.objectContaining({
+        taskId: task.id, deliveryId: 'platform-delivery',
+      }))
+    } else {
+      expect(service.list(task.id)[0]).toMatchObject({ status: 'failed', attempts: 0 })
+      expect(port.send).not.toHaveBeenCalled()
+    }
   })
 
   it.each(['main', 'side'] as const)('%s 桌面结果回填与持久唤醒各投递一次，不截断权威结果', async (threadKind) => {

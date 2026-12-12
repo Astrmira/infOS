@@ -228,6 +228,13 @@ export class InMemoryDocumentEngine implements DocumentEngine {
   }
 
   editText(input: HumanTextEditInput): DocumentCommitReceipt {
+    // 重试只复用首笔事务生成的元数据，其余字段仍由本次输入参与完整指纹校验。
+    const state = this.requireDocument(input.documentId)
+    const previous = state.idempotency.get(input.idempotencyKey)
+    const original = previous
+      ? state.journal.find((entry) => entry.receipt.receiptId === previous.receipt.receiptId)
+          ?.operations[0]
+      : undefined
     return this.transact({
       transactionId: input.transactionId,
       documentId: input.documentId,
@@ -241,11 +248,15 @@ export class InMemoryDocumentEngine implements DocumentEngine {
           documentId: input.documentId,
           actorPrincipalId: input.actorPrincipalId,
           baseRevisionId: input.baseRevisionId,
-          timestamp: new Date().toISOString(),
+          timestamp: original?.timestamp ?? new Date().toISOString(),
           type: 'text.replace',
           nodeId: input.nodeId,
           expectedGeneration: input.expectedGeneration,
           value: input.value,
+          // 纯文本替换不保留旧格式。旧事务没有此字段，重试时保持其原始操作形状。
+          ...(original?.type === 'text.replace' && original.resetFormatting === undefined
+            ? {}
+            : { resetFormatting: true }),
         },
       ],
     })

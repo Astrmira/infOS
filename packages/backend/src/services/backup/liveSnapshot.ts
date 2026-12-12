@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3'
+import { snapshotStorageRole } from '@infos/shared'
 import { constants, lstatSync, mkdirSync, readdirSync, type Stats } from 'node:fs'
 import { copyFile, lstat, mkdir } from 'node:fs/promises'
 import path from 'node:path'
@@ -66,7 +67,7 @@ export async function captureLiveSnapshot(
             collect(relative)
           } else if (entry.isFile()) {
             const source = path.join(dataDir, relative)
-            if (/\.(?:db|sqlite)$/.test(relative))
+            if (snapshotStorageRole(relative) === 'sqlite')
               databases.push({ relative, reader: pinDatabase(source) })
             else files.push({ relative, version: lstatSync(source) })
           }

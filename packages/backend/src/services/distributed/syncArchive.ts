@@ -1,4 +1,5 @@
 import { createCipheriv, createHash, randomBytes } from 'node:crypto'
+import { snapshotStorageRole } from '@infos/shared'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, open, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -14,6 +15,14 @@ const CHUNK_BYTES = 256 * 1024
 
 export function isSyncArchive(bytes: Buffer): boolean {
   return bytes.subarray(0, MAGIC.length).equals(MAGIC)
+}
+
+/** 旧包仍须验证所有正文，安装时丢弃旧锁和不能与快照数据库混用的日志。 */
+export function skipSyncInstallation(relative: string): boolean {
+  const root = relative.split('/')[0]
+  const role = snapshotStorageRole(relative)
+  return root === 'resource-versions' || relative.startsWith('.resource-') ||
+    role === 'runtime' || role === 'wal'
 }
 
 /** 只有清单转成 JSON，文件正文按清单顺序以原始字节分块压缩。 */
@@ -136,11 +145,7 @@ export async function readSyncArchive(
     validate(manifest)
     for (const descriptor of manifest.files) {
       const normalized = safeBackupPath(descriptor.path.replaceAll('\\', '/'))
-      // 资源恢复状态只属于本机；仍校验其正文，随后跳过安装。
-      const excluded =
-        normalized.split('/')[0] === 'resource-versions' ||
-        normalized.split('/')[0]?.startsWith('.resource-')
-      const target = output && !excluded ? path.join(output, normalized) : undefined
+      const target = output && !skipSyncInstallation(normalized) ? path.join(output, normalized) : undefined
       if (target) await mkdir(path.dirname(target), { recursive: true, mode: 0o700 })
       const file = target ? await open(target, 'wx', 0o600) : undefined
       const hash = createHash('sha256')

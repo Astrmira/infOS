@@ -109,9 +109,9 @@ export class ConversationQueueService {
         throw new AppError('CONFLICT', { message: '附件尚未就绪、已经发送或属于其他会话' })
     }
     this.assertQueueMutable(input.threadId)
-    if (input.expectedGeneration !== undefined && input.expectedGeneration !== thread.generation)
-      throw new AppError('CONFLICT', { message: '会话已重置，本次执行已过期' })
-    this.repo.enqueue(id, { ...input, agentId: thread.agentId, expectedGeneration: thread.generation }, thread.threadKind === 'main')
+    this.repo.enqueue(id, {
+      ...input, agentId: thread.agentId, expectedGeneration: input.expectedGeneration ?? thread.generation,
+    }, thread.threadKind === 'main')
     if (!existing) this.onQueueChange?.(thread.id)
     if (!existing && !input.taskResultEvent && this.onUserInput) {
       void this.onUserInput(thread.agentId, thread.id).catch((error) =>
@@ -191,6 +191,11 @@ export class ConversationQueueService {
   }
 
   afterTurn(threadId: string, outcome: QueuedTurnOutcome): void {
+    this.pauseIfNeeded(threadId, outcome)
+    this.onQueueChange?.(threadId)
+  }
+
+  private pauseIfNeeded(threadId: string, outcome: QueuedTurnOutcome): void {
     if (!outcome.success || outcome.paused || this.runtime.isCancelled(threadId)) {
       if (outcome.error)
         logger.warn(__t('logs.conversation', '当前回合结束，队列已暂停'), {
@@ -203,7 +208,6 @@ export class ConversationQueueService {
         outcome.error ? '执行失败，队列已暂停' : '任务已停止，队列已暂停',
       )
     }
-    this.onQueueChange?.(threadId)
   }
 
   private kick(threadId: string): void {
@@ -268,15 +272,14 @@ export class ConversationQueueService {
     try {
       const outcome = await this.runner!({ ...entry.input, queueMessageId: entry.id })
       if (this.running.get(threadId) !== owner) return
-      if (!outcome.success || outcome.paused) this.afterTurn(threadId, outcome)
+      this.pauseIfNeeded(threadId, outcome)
       this.repo.settle(entry.id, outcome.success ? 'completed' : 'interrupted', outcome.error)
     } catch (error) {
       if (this.running.get(threadId) !== owner) return
       this.repo.settle(entry.id, 'failed', String(error))
-      this.repo.pause(threadId, true, '执行失败，后续消息已暂停')
       throw error
     } finally {
-      // Runner 正常负责注销；启动前失败也必须释放本次占用。
+      // 领取者在持久结算完成后释放自己的运行占用。
       if (this.runtime.getAbortSignal(threadId) === ownedSignal)
         this.runtime.unregisterTask(threadId, ownedSignal)
       this.onQueueChange?.(threadId)

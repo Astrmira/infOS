@@ -221,8 +221,11 @@ export class TaskDeliveryService {
           const chat = this.db.select({ status: taskDeliveries.status }).from(taskDeliveries)
             .where(eq(taskDeliveries.id, chatId)).get()
           if (chat?.status !== 'sent') {
-            if (!chat || ['failed', 'superseded'].includes(chat.status)) this.set(row.id, { status: 'superseded' })
-            else this.set(row.id, { nextAttemptAt: new Date(Date.now() + 1000).toISOString() })
+            if (!chat || ['cancelled', 'superseded'].includes(chat.status))
+              this.set(row.id, { status: 'superseded' })
+            else this.set(row.id, {
+              nextAttemptAt: new Date(Date.now() + (chat.status === 'failed' ? 60_000 : 1000)).toISOString(),
+            })
             continue
           }
         }
@@ -364,6 +367,20 @@ export class TaskDeliveryService {
                 })
                 .where(eq(taskDeliveries.id, row.id))
                 .run()
+              // 只有同一事件的主线历史真正写入后才放行唤醒，兼容旧版本提前标记的失效行。
+              if (target.threadKind === 'main' && row.id.endsWith(':chat')) {
+                tx.update(taskDeliveries)
+                  .set({ status: 'pending', nextAttemptAt: null, updatedAt: new Date().toISOString() })
+                  .where(and(
+                    eq(taskDeliveries.id, row.id.slice(0, -':chat'.length) + ':resume'),
+                    eq(taskDeliveries.taskId, task.id),
+                    eq(taskDeliveries.channel, 'resume'),
+                    eq(taskDeliveries.payloadJson, row.payloadJson),
+                    eq(taskDeliveries.attempts, 0),
+                    inArray(taskDeliveries.status, ['pending', 'superseded']),
+                  ))
+                  .run()
+              }
               const outbox = new KernelOutboxRepository(this.db)
               const event = outbox.createEvent({
                 protocolVersion: 1,

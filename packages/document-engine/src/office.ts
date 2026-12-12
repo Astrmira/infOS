@@ -202,10 +202,35 @@ export function formatRuns(
     ...sliceRuns(runs, end, Infinity),
   ])
 }
+function compareOfficeOrder(a: OfficeNode, b: OfficeNode): number {
+  return a.orderKey.localeCompare(b.orderKey)
+}
 export function officeChildren(content: OfficeContent, parentId: string): OfficeNode[] {
-  return content.nodes
-    .filter((node) => node.parentId === parentId)
-    .sort((a, b) => a.orderKey.localeCompare(b.orderKey))
+  return content.nodes.filter((node) => node.parentId === parentId).sort(compareOfficeOrder)
+}
+/** 一次遍历只对同一份文稿建索引，移动或重排节点后须从新快照重新构建。 */
+export function indexOfficeTree<T extends OfficeNode>(nodes: readonly T[]) {
+  const groups = new Map<string, T[]>()
+  for (const node of nodes) {
+    if (node.parentId === null) continue
+    const siblings = groups.get(node.parentId)
+    if (siblings) siblings.push(node)
+    else groups.set(node.parentId, [node])
+  }
+  for (const siblings of groups.values()) siblings.sort(compareOfficeOrder)
+  const children = (id: string): readonly T[] => groups.get(id) ?? []
+  const descendants = (id: string): T[] => {
+    const ordered: T[] = []
+    const visit = (parent: string) => {
+      for (const child of children(parent)) {
+        ordered.push(child)
+        visit(child.nodeId)
+      }
+    }
+    visit(id)
+    return ordered
+  }
+  return { children, descendants }
 }
 export function reorderChildren(content: OfficeContent, parentId: string, ids: string[]): void {
   ids.forEach((id, index) => {

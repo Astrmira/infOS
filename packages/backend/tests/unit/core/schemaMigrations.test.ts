@@ -71,15 +71,45 @@ function createFixture(entries: MigrationEntry[]) {
   return { sqlite, db, migrationsDir, writeJournal }
 }
 
+function currentMigrations(): MigrationEntry[] {
+  const sourceDir = fileURLToPath(new URL('../../../src/database/migrations/', import.meta.url))
+  const journal = JSON.parse(readFileSync(join(sourceDir, 'meta', '_journal.json'), 'utf8')) as {
+    entries: Array<{ tag: string; when: number }>
+  }
+  return journal.entries.map((entry) => ({
+    ...entry, sql: readFileSync(join(sourceDir, `${entry.tag}.sql`), 'utf8'),
+  }))
+}
+
 describe('迁移执行记录对齐', () => {
+  it('旧库回填已消费修订，导入与撤销只影响对应的执行', () => {
+    const entries = currentMigrations()
+    const f = createFixture(entries.filter(entry => entry.tag < '0039_conversation_history'))
+    f.sqlite.exec(`
+      INSERT INTO threads (id, agent_id, thread_kind) VALUES ('main', 'pero', 'main');
+      INSERT INTO thread_messages (id, thread_id, agent_id, role, content, revision)
+      VALUES (7, 'main', 'pero', 'user', '修改后的问题', 2);
+    `)
+    const insert = `INSERT INTO conversation_executions
+      (id, thread_id, agent_id, generation, status, input_sources_json, started_at)
+      VALUES (?, 'main', 'pero', 1, ?, '[{"messageId":7,"revision":2}]', '2026-01-01T00:00:00Z')`
+    f.sqlite.prepare(insert).run('prior', 'completed')
+    f.sqlite.prepare(insert).run('failed', 'failed')
+    f.writeJournal(entries)
+    applySchemaMigrations(f.sqlite, f.db, f.migrationsDir, true)
+    const consumed = () => f.sqlite.prepare(
+      'SELECT execution_id, message_id, revision FROM conversation_consumed_inputs ORDER BY execution_id',
+    ).all()
+    expect(consumed()).toEqual([{ execution_id: 'prior', message_id: 7, revision: 2 }])
+    f.sqlite.prepare(insert).run('restored', 'waiting')
+    f.sqlite.exec("UPDATE conversation_executions SET status='revoked' WHERE id='prior'")
+    expect(consumed()).toEqual([{ execution_id: 'restored', message_id: 7, revision: 2 }])
+    f.sqlite.exec("DELETE FROM conversation_executions WHERE id='restored'")
+    expect(consumed()).toEqual([])
+  })
+
   it('早期主侧会话库补齐交流执行结构后完成整个迁移链，保留消息且表达触发器可写', async () => {
-    const sourceDir = fileURLToPath(new URL('../../../src/database/migrations/', import.meta.url))
-    const journal = JSON.parse(readFileSync(join(sourceDir, 'meta', '_journal.json'), 'utf8')) as {
-      entries: Array<{ tag: string; when: number }>
-    }
-    const currentEntries = journal.entries.map((entry) => ({
-      ...entry, sql: readFileSync(join(sourceDir, `${entry.tag}.sql`), 'utf8'),
-    }))
+    const currentEntries = currentMigrations()
     const legacyEntries = currentEntries.filter((entry) => entry.tag <= '0025_main_side_threads')
       .map((entry) => entry.tag === '0025_main_side_threads'
         ? { ...entry, sql: readFileSync(new URL('../../fixtures/legacy_main_side_threads.sql', import.meta.url), 'utf8') }

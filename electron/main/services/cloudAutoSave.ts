@@ -4,7 +4,7 @@ import { watch, type Dirent, type FSWatcher } from 'node:fs'
 import { readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { SteamCloudSaveStatus } from '@infos/shared'
-import { isSnapshotProgramPath, isSnapshotTransientPath } from '@infos/shared'
+import { isSnapshotProgramPath, isSnapshotTransientPath, snapshotStorageRole } from '@infos/shared'
 import { paths } from '../utils/env'
 import { getClientCredential } from '../utils/clientCredential'
 import { t } from '../utils/i18n'
@@ -53,12 +53,10 @@ export function isCloudSaveChange(relative: string): boolean {
     !isSnapshotTransientPath(normalized) &&
     !IGNORED_ROOTS.has(parts[0]!) &&
     !MACHINE_FILES.has(normalized) &&
-    !parts.some((part) => part.startsWith('.resource-') || part.startsWith('.index-')) &&
-    !/(?:-shm|\.lock)$/.test(normalized) &&
-    !(
-      parts[0] === 'applications' &&
-      /(?:^|\/)(?:discovery\.json|host-bridge\.key)$/.test(normalized)
-    ),
+    !parts[0]!.startsWith('.resource-') &&
+    !parts[0]!.startsWith('.startup-check-') &&
+    !/^(?:agent_[\w-]+|knowledge)\/(?:.*\/)?\.index-[a-f0-9-]+(?:\/|$)/i.test(normalized) &&
+    snapshotStorageRole(normalized) !== 'runtime',
   )
 }
 
@@ -278,18 +276,29 @@ export class SteamCloudAutoSave {
     const body = (await response.json()) as { data?: {
       pending?: { snapshotId: string } | null
       lastSync?: { snapshotId?: string }
-      failedRestore?: { reason: string } | null
+      failedRestore?: { snapshotId?: string; reason: string } | null
     } }
-    if (body.data?.pending) return false
-    if (body.data?.failedRestore) {
-      // 服务端已保留坏包和原业务库；允许本机继续启动，保留 restoring 阻止覆盖云端。
+    const restoring = this.state.restoring
+    const { pending, failedRestore: failure, lastSync } = body.data ?? {}
+    if (pending?.snapshotId === restoring.snapshotId) return false
+    // 隔离是本次恢复的终态。其他设备的手动同步会替换后端的全局回执，不能据此重试旧计划。
+    if (restoring.quarantined && (pending || failure || lastSync?.snapshotId !== restoring.snapshotId)) {
       this.paused = true
       this.phase = 'conflict'
-      this.warn('云存档恢复未完成：{0}', body.data.failedRestore.reason)
       return true
     }
-    if (body.data?.lastSync?.snapshotId !== this.state.restoring.snapshotId) return false
-    this.state.baseRevision = this.state.restoring.revision
+    if (pending || (failure?.snapshotId && failure.snapshotId !== restoring.snapshotId)) return false
+    if (failure) {
+      // 兼容没有快照编号的旧回执以及清单损坏的隔离记录。
+      await this.store.saveState({ ...this.state, restoring: { ...restoring, quarantined: true } })
+      restoring.quarantined = true
+      this.paused = true
+      this.phase = 'conflict'
+      this.warn('云存档恢复未完成：{0}', failure.reason)
+      return true
+    }
+    if (lastSync?.snapshotId !== restoring.snapshotId) return false
+    this.state.baseRevision = restoring.revision
     this.state.fingerprint = await cloudDataFingerprint(this.root)
     this.state.lastLocalSaveAt = Date.now()
     delete this.state.restoring

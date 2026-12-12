@@ -56,6 +56,11 @@ export interface ManualEventRevision {
   vector: number[]
 }
 
+export type MemoryGraphChange =
+  | { operation: 'archive' | 'restore'; payload: { id: string; tdbId: number } }
+  | { operation: 'link'; payload: EventNoteRelationView }
+  | { operation: 'unlink'; payload: Omit<EventNoteRelationView, 'weight'> }
+
 export class MemorySourceStaleError extends Error {
   constructor() {
     super('MEMORY_SOURCE_STALE')
@@ -108,10 +113,11 @@ export class EventNoteRepository {
     })
   }
 
-  async maxTdbId(): Promise<number> {
-    const [row] = await this.db
+  maxTdbId(): number {
+    const row = this.db
       .select({ value: sql<number>`coalesce(max(${eventNotes.tdbId}), 0)` })
       .from(eventNotes)
+      .get()
     return Number(row?.value ?? 0)
   }
 
@@ -236,9 +242,13 @@ export class EventNoteRepository {
   }
 
   async findById(id: string): Promise<StoredEventNote | undefined> {
+    return this.readNote(id)
+  }
+
+  /** 图投影写入前同步读取有效版本，读取与应用之间不让出执行权。 */
+  readNote(id: string): StoredEventNote | undefined {
     if (this.privacy?.deleted('memory', id)) return undefined
-    const [row] = await this.db.select().from(eventNotes).where(eq(eventNotes.id, id)).limit(1)
-    if (this.privacy?.deleted('memory', id)) return undefined
+    const row = this.db.select().from(eventNotes).where(eq(eventNotes.id, id)).get()
     return row
       ? { ...toEventNote(row), tdbId: row.tdbId, replacedBy: row.replacedBy ?? undefined }
       : undefined
@@ -260,9 +270,16 @@ export class EventNoteRepository {
     agentId: string,
     options: { includeArchived?: boolean; limit?: number; ascending?: boolean } = {},
   ): Promise<StoredEventNote[]> {
+    return this.readCurrentNotes(agentId, options)
+  }
+
+  readCurrentNotes(
+    agentId: string,
+    options: { includeArchived?: boolean; limit?: number; ascending?: boolean },
+  ): StoredEventNote[] {
     const conditions = [eq(eventNotes.agentId, agentId), isNull(eventNotes.replacedBy)]
     if (!options.includeArchived) conditions.push(eq(eventNotes.status, 'active'))
-    const rows = await this.db
+    const rows = this.db
       .select()
       .from(eventNotes)
       .where(and(...conditions))
@@ -271,6 +288,7 @@ export class EventNoteRepository {
         asc(eventNotes.id),
       )
       .limit(options.limit ?? 500)
+      .all()
     return rows
       .filter((row) => !this.privacy?.deleted('memory', row.id))
       .map((row) => ({ ...toEventNote(row), tdbId: row.tdbId }))
@@ -287,22 +305,43 @@ export class EventNoteRepository {
     await this.db.update(eventNotes).set({ replacedBy: replacementId }).where(eq(eventNotes.id, id))
   }
 
-  async archive(id: string): Promise<void> {
-    await this.db.update(eventNotes).set({ status: 'archived' }).where(eq(eventNotes.id, id))
-  }
-
-  async restore(id: string): Promise<void> {
-    if (this.privacy?.deleted('memory', id)) throw new Error('记忆已永久删除')
-    await this.db
-      .update(eventNotes)
-      .set({ status: 'active' })
-      .where(
-        and(
-          eq(eventNotes.id, id),
-          eq(eventNotes.status, 'archived'),
-          isNull(eventNotes.replacedBy),
-        ),
-      )
+  /** 状态或关系与待投影记录同事务提交。旧请求重试只能同步当前事实。 */
+  prepareGraphChange(operationId: string, agentId: string, change: MemoryGraphChange): void {
+    this.privacy?.assertPayload('memory', change.payload)
+    this.db.transaction((tx) => {
+      const payloadJson = JSON.stringify(change.payload)
+      const existing = tx.select().from(eventMemoryOperations)
+        .where(eq(eventMemoryOperations.operationId, operationId)).get()
+      if (existing) {
+        if (existing.agentId !== agentId || existing.operation !== change.operation ||
+            existing.payloadJson !== payloadJson || existing.status === 'discarded')
+          throw new Error('ARCHIVE_EDIT_CONFLICT')
+        return
+      }
+      const current = (id: string) => {
+        const note = this.readNote(id)
+        if (!note || note.replacedBy || note.agentId !== agentId)
+          throw new Error('ARCHIVE_EDIT_CONFLICT')
+        this.privacy?.assertMemory(note)
+        return note
+      }
+      if (change.operation === 'link' || change.operation === 'unlink') {
+        current(change.payload.sourceId)
+        current(change.payload.targetId)
+        if (change.operation === 'link') this.upsertRelation(agentId, change.payload)
+        else tx.delete(eventMemoryRelations).where(this.relationKey(change.payload)).run()
+      } else {
+        const note = current(change.payload.id)
+        if (note.tdbId !== change.payload.tdbId) throw new Error('ARCHIVE_EDIT_CONFLICT')
+        tx.update(eventNotes)
+          .set({ status: change.operation === 'archive' ? 'archived' : 'active' })
+          .where(eq(eventNotes.id, note.id)).run()
+      }
+      tx.insert(eventMemoryOperations).values({
+        operationId, agentId, operation: change.operation, payloadJson,
+        status: 'pending', createdAt: new Date().toISOString(),
+      }).run()
+    })
   }
 
   async recordDailyNoteFile(id: string, name: string): Promise<void> {
@@ -572,11 +611,15 @@ export class EventNoteRepository {
     const target = await this.findById(input.targetId)
     this.privacy?.assertPayload('memory', input)
     if (!source || !target) throw new Error('关联记忆已不存在，已停止关系写入')
-    await this.db
+    this.upsertRelation(source.agentId, input)
+  }
+
+  private upsertRelation(agentId: string, input: EventNoteRelationView): void {
+    this.db
       .insert(eventMemoryRelations)
       .values({
         id: `${input.sourceId}:${input.relation}:${input.targetId}`,
-        agentId: source.agentId,
+        agentId,
         sourceId: input.sourceId,
         targetId: input.targetId,
         relation: input.relation,
@@ -590,7 +633,28 @@ export class EventNoteRepository {
           eventMemoryRelations.relation,
         ],
         set: { weight: input.weight },
-      })
+      }).run()
+  }
+
+  private relationKey(input: Omit<EventNoteRelationView, 'weight'>) {
+    return and(
+      eq(eventMemoryRelations.sourceId, input.sourceId),
+      eq(eventMemoryRelations.targetId, input.targetId),
+      eq(eventMemoryRelations.relation, input.relation),
+    )
+  }
+
+  relationWeight(input: Omit<EventNoteRelationView, 'weight'>): number | undefined {
+    return this.db.select({ weight: eventMemoryRelations.weight }).from(eventMemoryRelations)
+      .where(this.relationKey(input)).get()?.weight
+  }
+
+  agentRelations(agentId: string): EventNoteRelationView[] {
+    return this.db.select({
+      sourceId: eventMemoryRelations.sourceId, targetId: eventMemoryRelations.targetId,
+      relation: eventMemoryRelations.relation, weight: eventMemoryRelations.weight,
+    }).from(eventMemoryRelations).where(eq(eventMemoryRelations.agentId, agentId))
+      .all().map(row => ({ ...row, relation: row.relation as EventNoteRelation }))
   }
 
   async removeRelation(
@@ -600,13 +664,7 @@ export class EventNoteRepository {
   ): Promise<void> {
     await this.db
       .delete(eventMemoryRelations)
-      .where(
-        and(
-          eq(eventMemoryRelations.sourceId, sourceId),
-          eq(eventMemoryRelations.targetId, targetId),
-          eq(eventMemoryRelations.relation, relation),
-        ),
-      )
+      .where(this.relationKey({ sourceId, targetId, relation }))
   }
 
   async listRelations(noteId: string): Promise<EventNoteRelationView[]> {

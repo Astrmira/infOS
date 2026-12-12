@@ -35,7 +35,7 @@ export interface LocalCloudState {
   fingerprint: string | null
   lastLocalSaveAt?: number
   checkpoint?: { snapshot: CloudSnapshot; fingerprint: string; pending: boolean }
-  restoring?: { revision: string; snapshotId: string; fingerprint: string }
+  restoring?: { revision: string; snapshotId: string; fingerprint: string; quarantined?: true }
   obsoleteRevisions?: string[]
 }
 
@@ -106,6 +106,7 @@ export class CloudSnapshotStore {
         (!state.restoring ||
           typeof state.restoring.revision !== 'string' ||
           typeof state.restoring.snapshotId !== 'string' ||
+          (state.restoring.quarantined !== undefined && state.restoring.quarantined !== true) ||
           typeof state.restoring.fingerprint !== 'string')) ||
       (state.obsoleteRevisions !== undefined &&
         (!Array.isArray(state.obsoleteRevisions) ||

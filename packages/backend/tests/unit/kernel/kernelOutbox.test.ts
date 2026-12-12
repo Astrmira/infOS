@@ -34,6 +34,7 @@ function execution(): KernelExecutionDescriptor {
 }
 
 afterEach(() => {
+  vi.useRealTimers()
   if (connection) closeDrizzleConnection(connection)
   connection = undefined
   sqlite = undefined
@@ -164,8 +165,9 @@ describe('消息事务 Outbox', () => {
     })
   })
 
-  it('Dispatcher 失败时应停止当前批次，禁止越序发布后继事实', async () => {
+  it('Dispatcher 在退避期间重新轮询也不越序，重试成功后再发布后继事实', async () => {
     const db = createDb()
+    vi.useFakeTimers({ toFake: ['Date'] })
     const outbox = new KernelOutboxRepository(db)
     await outbox.enqueue({
       protocolVersion: 1,
@@ -184,7 +186,7 @@ describe('消息事务 Outbox', () => {
     const received: string[] = []
     const dispatcher = new KernelOutboxDispatcher(outbox, (event) => {
       received.push(event.type)
-      if (event.type === 'kernel.first') throw new Error('暂时不可用')
+      if (received.length === 1) throw new Error('暂时不可用')
     })
 
     await expect(dispatcher.dispatchPending()).resolves.toEqual({
@@ -193,7 +195,13 @@ describe('消息事务 Outbox', () => {
       deadLettered: 0,
     })
     expect(received).toEqual(['kernel.first'])
-    expect(await outbox.listPending()).toHaveLength(1)
+    // 首次失败退避一秒，空闲轮询在半秒后到来。
+    vi.advanceTimersByTime(500)
+    await dispatcher.dispatchPending()
+    expect(received).toEqual(['kernel.first'])
+    vi.advanceTimersByTime(500)
+    await dispatcher.dispatchPending()
+    expect(received).toEqual(['kernel.first', 'kernel.first', 'kernel.second'])
   })
 
   it('达到最大重试后应进入死信并允许后继事实继续发布', async () => {

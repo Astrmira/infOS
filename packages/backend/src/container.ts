@@ -1860,6 +1860,7 @@ export async function createAppContext(config: AppConfig): Promise<AppContext> {
       db,
       configRepo,
       threadService,
+      attachmentRepo,
       resourceService,
       attachmentService,
       llmService,

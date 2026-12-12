@@ -172,6 +172,21 @@ describe('持久跟进与建议', () => {
     expect(gateway.pushNotification).toHaveBeenCalledTimes(1)
   })
 
+  it('同批前一项派发期间取消后一项，不产生已取消的通知', async () => {
+    const { service, gateway } = setup()
+    await service.create({ agentId: 'nana', time: future(), content: '先发' })
+    const later = await service.create({
+      agentId: 'nana', time: new Date(Date.now() + 121_000).toISOString(), content: '已取消',
+    })
+    gateway.pushNotification.mockImplementationOnce(async () => {
+      await service.cancel(later.id, 'nana')
+    })
+    vi.advanceTimersByTime(121_001)
+    await service.dispatchDueTasks()
+    expect(row(later.id).status).toBe('cancelled')
+    expect(gateway.pushNotification.mock.calls.map(([payload]) => payload.body)).toEqual(['先发'])
+  })
+
   it('派发失败保持可重试，退避后成功不丢失计划', async () => {
     const { service, gateway } = setup()
     gateway.pushNotification.mockRejectedValueOnce(new Error('连接中断'))

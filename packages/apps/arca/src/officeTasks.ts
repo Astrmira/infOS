@@ -5,7 +5,7 @@ import {
   compileOfficeEdit,
   contentHash,
   officeContent,
-  officeChildren,
+  indexOfficeTree,
   OFFICE_TEXT_TYPES,
   runsOf,
   setNodeRuns,
@@ -293,16 +293,9 @@ export class ArcaOfficeTasks {
     this.running.set(task.taskId, { controller, promise })
   }
   private targets(snapshot: DocumentSnapshot, input: OfficeTaskInput): Target[] {
-    const content = officeContent(snapshot),
-      textNodes: typeof content.nodes = []
-    const visit = (id: string) => {
-      for (const node of officeChildren(content, id)) {
-        if (OFFICE_TEXT_TYPES.has(node.type)) textNodes.push(node)
-        visit(node.nodeId)
-      }
-    }
-    visit(snapshot.document.rootNodeId)
-    let nodes = textNodes
+    let nodes = indexOfficeTree(snapshot.nodes)
+      .descendants(snapshot.document.rootNodeId)
+      .filter((node) => OFFICE_TEXT_TYPES.has(node.type))
     if (input.scope === 'selection') {
       const range = input.selection
       if (!range || range.revisionId !== snapshot.revisionId)

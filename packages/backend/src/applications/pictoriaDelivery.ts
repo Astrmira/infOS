@@ -9,7 +9,6 @@ import type { ApplicationCall } from '../repositories/applicationCall.repo'
 import { ApplicationCallRepository } from '../repositories/applicationCall.repo'
 import {
   applicationCalls,
-  messageAttachments,
   threads,
   threadMessages,
   kernelOutboxEvents,
@@ -21,6 +20,7 @@ type Dependencies = Pick<
   AppContext,
   | 'db'
   | 'threadService'
+  | 'attachmentRepo'
   | 'resourceService'
   | 'conversationProjection'
   | 'gatewayHub'
@@ -29,6 +29,16 @@ type Dependencies = Pick<
 type SocialDelivery = {
   authorize: (origin: TaskOrigin) => Promise<string | undefined>
   delivery: TaskDeliveryService
+}
+
+function pendingRevision(call: ApplicationCall | undefined, run: Run): boolean {
+  return (
+    call?.deliveryStatus === 'pending' &&
+    call.messageId === null &&
+    call.runId === run.id &&
+    call.revision === run.revision &&
+    call.state === run.state
+  )
 }
 
 /** 交付重试独立于生成执行；本地落消息与附件绑定使用同一事务。 */
@@ -44,6 +54,7 @@ export class PictoriaDelivery {
     return this.socialProvider()
   }
   async deliver(call: ApplicationCall, run: Run): Promise<void> {
+    if (!pendingRevision(this.calls.get(call.id), run)) return
     const origin = (JSON.parse(call.requestJson) as { origin?: TaskOrigin }).origin
     if (origin) {
       if (!this.social || !(await this.social.delivery.applicationReady(origin, call.agentId)))
@@ -72,7 +83,20 @@ export class PictoriaDelivery {
         Object.values(run.result ?? {})
           .filter((value) => typeof value === 'string')
           .join('\n') || (resources.length ? '作品已完成。' : '创作状态已更新。')
-      this.calls.patch(call.id, { deliveryStatus: 'sending' })
+      // 素材读取期间可能已有更新的恢复请求，外发前须认领当前修订。
+      const claimed = this.deps.db
+        .update(applicationCalls)
+        .set({ deliveryStatus: 'sending', updatedAt: new Date().toISOString() })
+        .where(
+          and(
+            eq(applicationCalls.id, call.id),
+            eq(applicationCalls.runId, run.id),
+            eq(applicationCalls.revision, run.revision),
+            eq(applicationCalls.deliveryStatus, 'pending'),
+          ),
+        )
+        .run()
+      if (!claimed.changes) return
       try {
         await this.social.delivery.sendApplicationResources(
           origin,
@@ -101,6 +125,7 @@ export class PictoriaDelivery {
           {
             appId: pictoriaManifest.id,
             runId: run.id,
+            runRevision: run.revision,
             assetId: id,
             bytes,
             name: info.name,
@@ -113,13 +138,13 @@ export class PictoriaDelivery {
       .filter(([, value]) => typeof value === 'string')
       .map(([, value]) => value)
       .join('\n')
-    this.deps.db.transaction((tx) => {
+    const committedId = this.deps.db.transaction((tx) => {
       const latest = tx
         .select()
         .from(applicationCalls)
         .where(eq(applicationCalls.id, call.id))
         .get()
-      if (latest?.messageId) return
+      if (!pendingRevision(latest, run)) return
       const target = tx
         .select()
         .from(threads)
@@ -150,16 +175,9 @@ export class PictoriaDelivery {
         })
         .returning({ id: threadMessages.id })
         .get()!
-      for (const resource of resources)
-        tx.update(messageAttachments)
-          .set({ messageId: message.id, status: 'bound', boundAt: new Date().toISOString() })
-          .where(
-            and(
-              eq(messageAttachments.id, resource.id),
-              eq(messageAttachments.threadId, call.threadId),
-            ),
-          )
-          .run()
+      const ids = resources.map((resource) => resource.id)
+      if (this.deps.attachmentRepo.bindSync(ids, call.threadId, message.id) !== ids.length)
+        throw new Error(__t('errors.backend', '创作附件状态已变化，本次消息未写入'))
       tx.update(threads)
         .set({
           messageCount: sql`${threads.messageCount} + 1`,
@@ -185,10 +203,12 @@ export class PictoriaDelivery {
         },
       })
       tx.insert(kernelOutboxEvents).values(this.deps.kernelOutboxRepo.toRow(event)).run()
+      return message.id
     })
+    if (committedId === undefined) return
     this.deps.conversationProjection.invalidate(call.threadId)
     const snapshot = await this.deps.conversationProjection.getSnapshot(call.threadId)
-    const messageId = String(this.calls.get(call.id)?.messageId)
+    const messageId = String(committedId)
     const message = snapshot.messages.find((item) => item.messageId === messageId)
     const surface = snapshot.surfaces.find((item) => item.messageId === messageId)
     if (message && surface) {

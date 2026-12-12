@@ -5,7 +5,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import Database from 'better-sqlite3'
-import { isSnapshotProgramPath, isSnapshotTransientPath } from '@infos/shared'
+import { isSnapshotProgramPath, isSnapshotTransientPath, snapshotStorageRole } from '@infos/shared'
 import { removeObsoleteRetrievalState } from '../maintenance/obsoleteRetrievalState'
 import { AppError } from '../../lib/appError'
 import { t } from '../../lib/i18n'
@@ -90,6 +90,7 @@ export function isLocalFilePath(relative: string): boolean {
 
 export function excludedBackupPath(relative: string): boolean {
   const parts = relative.split('/')
+  const role = snapshotStorageRole(relative)
   if (
     (/^agent_[\w-]+$/.test(parts[0] ?? '') || parts[0] === 'knowledge') &&
     parts.some((part) => /^\.index-[a-f0-9-]+$/i.test(part))
@@ -101,45 +102,33 @@ export function excludedBackupPath(relative: string): boolean {
     isTriviumUpgradePath(relative) ||
     isLocalFilePath(relative) ||
     TRANSIENT_ROOTS.has(parts[0]!) ||
-    parts.some((part) => part.startsWith('.resource-') || part.startsWith('.startup-check-')) ||
-    /(?:-wal|-shm|\.lock)$/.test(relative) ||
-    (parts[0] === 'applications' && /(?:^|\/)(?:discovery\.json|host-bridge\.key)$/.test(relative))
+    parts[0]!.startsWith('.resource-') || parts[0]!.startsWith('.startup-check-') ||
+    role === 'runtime' || role === 'wal'
   )
 }
 
-export async function copyBackupTree(source: string, target: string): Promise<void> {
-  await mkdir(target, { recursive: true, mode: 0o700 })
-  // 暂存区位于数据目录内，逐项复制，避免 fs.cp 拒绝将根目录复制到其子目录。
-  for (const entry of await readdir(source, { withFileTypes: true })) {
-    if (excludedBackupPath(entry.name) || entry.isSymbolicLink()) continue
-    await cp(path.join(source, entry.name), path.join(target, entry.name), {
-      recursive: true,
-      dereference: false,
-      filter: async (file) => {
-        const relative = path.relative(source, file).replaceAll('\\', '/')
-        return (!relative || !excludedBackupPath(relative)) && !(await lstat(file)).isSymbolicLink()
-      },
-    })
+export function snapshotSqlite(source: string, target: string): void {
+  const db = new Database(source, { fileMustExist: true })
+  try {
+    db.prepare('VACUUM INTO ?').run(target)
+  } finally {
+    db.close()
   }
 }
 
 /** 停机快照也使用 SQLite 备份接口，包含异常退出后仍在 WAL 中的已提交记录。 */
 export async function snapshotOfflineTree(source: string, target: string): Promise<void> {
-  await copyBackupTree(source, target)
   const walk = async (directory: string, prefix = '') => {
+    await mkdir(path.join(target, prefix), { recursive: true, mode: 0o700 })
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const relative = prefix ? `${prefix}/${entry.name}` : entry.name
       if (entry.isSymbolicLink() || excludedBackupPath(relative)) continue
       if (entry.isDirectory()) await walk(path.join(directory, entry.name), relative)
-      else if (entry.isFile() && /\.(?:db|sqlite)$/.test(relative)) {
+      else if (entry.isFile()) {
+        const input = path.join(source, relative)
         const output = path.join(target, relative)
-        await rm(output, { force: true })
-        const db = new Database(path.join(source, relative), { fileMustExist: true })
-        try {
-          db.prepare('VACUUM INTO ?').run(output)
-        } finally {
-          db.close()
-        }
+        if (snapshotStorageRole(relative) === 'sqlite') snapshotSqlite(input, output)
+        else await cp(input, output)
       }
     }
   }

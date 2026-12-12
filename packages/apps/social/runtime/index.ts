@@ -471,14 +471,7 @@ export class SocialAppRuntime implements AgentAppRuntime {
       this.releaseTaskDelivery = ctx.registerTaskDelivery?.({
         authorizeOrigin: async (origin) => {
           const adapter = this.adapter(origin.platform)
-          return adapter &&
-            origin.accountId &&
-            origin.channelId &&
-            origin.messageId &&
-            origin.channelType === 'private' &&
-            origin.senderId === adapter.getOwnerId() &&
-            adapter.getConnectedAccountIds().includes(origin.accountId) &&
-            ctx.agentManager.getAgent(this.socialAgentId)
+          return adapter?.ownsTaskOrigin(origin) && ctx.agentManager.getAgent(this.socialAgentId)
             ? this.socialAgentId
             : undefined
         },

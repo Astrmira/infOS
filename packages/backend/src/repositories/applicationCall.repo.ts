@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, lte } from 'drizzle-orm'
 import type { DrizzleDb } from '../database'
 import { applicationCalls } from '../database/schema'
 
@@ -26,6 +26,26 @@ export class ApplicationCallRepository {
       .set({ ...patch, updatedAt: new Date().toISOString() })
       .where(eq(applicationCalls.id, id))
       .run()
+  }
+  /** 轮询期间可能已恢复到新修订，迟到的快照不得改写下一批或已经结算的交付。 */
+  recordPendingRun(
+    id: string,
+    runId: string,
+    patch: Pick<ApplicationCall, 'state' | 'revision' | 'resultJson' | 'error'>,
+  ): boolean {
+    const result = this.db
+      .update(applicationCalls)
+      .set({ ...patch, updatedAt: new Date().toISOString() })
+      .where(
+        and(
+          eq(applicationCalls.id, id),
+          eq(applicationCalls.runId, runId),
+          eq(applicationCalls.deliveryStatus, 'pending'),
+          lte(applicationCalls.revision, patch.revision),
+        ),
+      )
+      .run()
+    return result.changes === 1
   }
   recoverInterruptedDeliveries(appId: string): void {
     this.db

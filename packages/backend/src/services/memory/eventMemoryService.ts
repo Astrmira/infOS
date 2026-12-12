@@ -28,6 +28,7 @@ import {
   MemorySourceStaleError,
   type StoredEventNote,
   type ManualEventRevision,
+  type MemoryGraphChange,
 } from '../../repositories/eventNote.repo'
 import { createLogger } from '../../lib/logger'
 import { tokenCounter } from '../tokenizer/tokenCounter'
@@ -124,20 +125,13 @@ export class EventMemoryService {
     if (!note) throw new Error('ARCHIVE_RESTORE_NOT_FOUND')
     if (note.replacedBy) throw new Error('ARCHIVE_RESTORE_CONFLICT')
     this.privacy?.assertMemory(note)
-    await this.repo.restore(id)
+    await this.commitGraphChange(randomUUID(), note.agentId, {
+      operation: 'restore', payload: { id, tdbId: note.tdbId },
+    })
     const latest = await this.repo.findById(id)
     if (!latest) throw new Error('ARCHIVE_RESTORE_NOT_FOUND')
     if (latest.replacedBy || latest.status !== 'active') throw new Error('ARCHIVE_RESTORE_CONFLICT')
     this.privacy?.assertMemory(latest)
-    this.invalidateForDeletion()
-    const store = this.stores.getAgentStore(note.agentId, 'main')
-    const node = store.get<TdbEventPayload>(note.tdbId)
-    if (!node) {
-      await this.rebuildAgentStore(note.agentId, true)
-      return
-    }
-    store.updatePayload(note.tdbId, { ...node.payload, status: 'active' })
-    store.flush()
   }
   private nextTdbId?: number
   private onCommitted?: (note: EventNote) => void | Promise<void>
@@ -167,7 +161,9 @@ export class EventMemoryService {
     if (existing?.status === 'discarded') throw new MemorySourceStaleError()
     if (existing?.operation === 'create') {
       const payload = existing.payload as { note: EventNote; tdbId: number }
-      await this.applyCreate(operationId, payload.note, payload.tdbId, true, options.signal)
+      if (payload.note.agentId !== input.agentId) throw new Error('ARCHIVE_EDIT_CONFLICT')
+      if (existing.status !== 'committed')
+        await this.applyCreate(operationId, payload.note, payload.tdbId, true, options.signal)
       if (options.coverageOwnerId) await this.commitCoverage(payload.note, options, input.origin)
       await this.onCommitted?.(payload.note)
       return payload.note
@@ -189,8 +185,12 @@ export class EventMemoryService {
       origin: input.origin,
       status: 'active',
     }
-    const tdbId = await this.allocateTdbId()
-    await this.repo.prepareCreate(operationId, note, tdbId)
+    const tdbId = this.allocateTdbId(note.agentId)
+    if (!(await this.repo.prepareCreate(operationId, note, tdbId))) {
+      const winner = await this.repo.findOperation(operationId)
+      if (winner?.operation !== 'create') throw new Error('ARCHIVE_EDIT_CONFLICT')
+      return this.create(input, operationId, options)
+    }
     await this.applyCreate(operationId, note, tdbId, true, options.signal)
     options.signal?.throwIfAborted()
     if (!options.deferCoverage) {
@@ -252,7 +252,7 @@ export class EventMemoryService {
     const generation = this.privacy?.generation
     const revision = this.retrievalRevision
     const store = this.stores.getAgentStore(target.agentId, 'main')
-    if (!store.contains(target.tdbId)) throw new Error('ARCHIVE_EDIT_PENDING')
+    if (!this.hasEventNode(store, target.tdbId, target)) throw new Error('ARCHIVE_EDIT_PENDING')
     if (input.regenerateVector && !this.embeddings.isAvailable)
       throw new Error('ARCHIVE_EDIT_EMBEDDING_UNAVAILABLE')
     // 向量先准备完再创建修订事务，模型失败不会产生半份人工修订。
@@ -286,7 +286,7 @@ export class EventMemoryService {
         },
       },
     }
-    const newTdbId = await this.allocateTdbId()
+    const newTdbId = this.allocateTdbId(target.agentId)
     const relations = await this.repo.listRelations(id)
     const manualEdit: ManualEventRevision = { actor: 'user', vector }
     const prepared = await this.repo.prepareRevise(
@@ -328,16 +328,20 @@ export class EventMemoryService {
         relations: EventNoteRelationView[]
         source?: EventNote['origin']
       }
-      await this.applyRevise(
-        operationId,
-        payload.target,
-        payload.replacement,
-        payload.newTdbId,
-        payload.relations,
-        options.signal,
-        undefined,
-        payload.source,
-      )
+      if (payload.target.id !== targetId || payload.target.agentId !== input.agentId)
+        throw new Error('ARCHIVE_EDIT_CONFLICT')
+      if (existing.status !== 'committed') {
+        await this.applyRevise(
+          operationId,
+          payload.target,
+          payload.replacement,
+          payload.newTdbId,
+          payload.relations,
+          options.signal,
+          undefined,
+          payload.source,
+        )
+      }
       if (options.coverageOwnerId)
         await this.commitCoverage(payload.replacement, options, input.origin)
       if (!options.maintenance) {
@@ -373,10 +377,14 @@ export class EventMemoryService {
       status: 'active',
     }
     delete replacement.origin.manualEdit
-    const newTdbId = await this.allocateTdbId()
+    const newTdbId = this.allocateTdbId(target.agentId)
     const relations = await this.repo.listRelations(targetId)
     const source = options.maintenance ? undefined : input.origin
-    await this.repo.prepareRevise(operationId, target, replacement, newTdbId, relations, undefined, source)
+    if (!(await this.repo.prepareRevise(operationId, target, replacement, newTdbId, relations, undefined, source))) {
+      const winner = await this.repo.findOperation(operationId)
+      if (winner?.operation !== 'revise') throw new Error('ARCHIVE_EDIT_CONFLICT')
+      return this.revise(targetId, input, operationId, options)
+    }
     await this.applyRevise(operationId, target, replacement, newTdbId, relations, options.signal, undefined, source)
     options.signal?.throwIfAborted()
     await this.commitCoverage(replacement, options, input.origin)
@@ -388,20 +396,11 @@ export class EventMemoryService {
   async archive(id: string, operationId: string = randomUUID()): Promise<void> {
     const note = await this.repo.findById(id)
     if (!note) throw new Error('事件不存在')
-    if (note.status === 'archived') return
-    await this.packageHooks?.emitHook('memory:beforeDelete', { note, operationId })
-    const inserted = await this.repo.createOperation(operationId, note.agentId, 'archive', {
-      id,
-      tdbId: note.tdbId,
+    if (note.status !== 'archived')
+      await this.packageHooks?.emitHook('memory:beforeDelete', { note, operationId })
+    await this.commitGraphChange(operationId, note.agentId, {
+      operation: 'archive', payload: { id, tdbId: note.tdbId },
     })
-    if (inserted) await this.repo.archive(id)
-    this.privacy?.assertMemory(note)
-    this.retrievalRevision++
-    const store = this.stores.getAgentStore(note.agentId, 'main')
-    const node = store.get<TdbEventPayload>(note.tdbId)
-    if (node) store.updatePayload(note.tdbId, { ...node.payload, status: 'archived', operationId })
-    store.flush()
-    await this.repo.markOperationCommitted(operationId)
   }
 
   async addRelation(
@@ -418,13 +417,7 @@ export class EventMemoryService {
     let dst = target
     if (SYMMETRIC_RELATIONS.has(relation) && source.id > target.id) [src, dst] = [target, source]
     const relationView = { sourceId: src.id, targetId: dst.id, relation, weight }
-    const inserted = await this.repo.createOperation(operationId, src.agentId, 'link', relationView)
-    if (inserted) await this.repo.addRelation(relationView)
-    this.privacy?.assertPayload('memory', relationView)
-    this.stores
-      .getAgentStore(src.agentId, 'main')
-      .upsertEdge(src.tdbId, dst.tdbId, relation, weight, { operationId })
-    await this.repo.markOperationCommitted(operationId)
+    await this.commitGraphChange(operationId, src.agentId, { operation: 'link', payload: relationView })
   }
 
   async removeRelation(
@@ -438,14 +431,61 @@ export class EventMemoryService {
     let src = source
     let dst = target
     if (SYMMETRIC_RELATIONS.has(relation) && source.id > target.id) [src, dst] = [target, source]
-    const inserted = await this.repo.createOperation(operationId, src.agentId, 'unlink', {
-      sourceId: src.id,
-      targetId: dst.id,
-      relation,
+    await this.commitGraphChange(operationId, src.agentId, {
+      operation: 'unlink', payload: { sourceId: src.id, targetId: dst.id, relation },
     })
-    if (inserted) await this.repo.removeRelation(src.id, dst.id, relation)
-    this.privacy?.assertPayload('memory', { sourceId: src.id, targetId: dst.id })
-    this.stores.getAgentStore(src.agentId, 'main').unlink(src.tdbId, dst.tdbId, relation)
+  }
+
+  private async commitGraphChange(operationId: string, agentId: string, change: MemoryGraphChange) {
+    this.repo.prepareGraphChange(operationId, agentId, change)
+    await this.projectGraphChange(operationId, agentId, change)
+  }
+
+  /** 只投影当前有效的 SQLite 事实，不能靠旧日志复活已撤回的关系或覆盖后来的恢复。 */
+  private async projectGraphChange(operationId: string, agentId: string, change: MemoryGraphChange) {
+    this.privacy?.assertPayload('memory', change.payload)
+    const current = (id: string) => {
+      const note = this.repo.readNote(id)
+      if (!note || note.replacedBy || note.agentId !== agentId) return undefined
+      this.privacy?.assertMemory(note)
+      return note
+    }
+    if (change.operation === 'link' || change.operation === 'unlink') {
+      const source = current(change.payload.sourceId)
+      const target = current(change.payload.targetId)
+      if (source && target) {
+        const store = this.stores.getAgentStore(agentId, 'main')
+        if (
+          !this.hasEventNode(store, source.tdbId, source) ||
+          !this.hasEventNode(store, target.tdbId, target)
+        ) {
+          await this.rebuildAgentStore(agentId, true)
+        } else {
+          const weight = this.repo.relationWeight(change.payload)
+          if (weight === undefined) store.unlink(source.tdbId, target.tdbId, change.payload.relation)
+          else store.upsertEdge(source.tdbId, target.tdbId, change.payload.relation, weight, { operationId })
+          store.flush()
+        }
+      }
+    } else {
+      const note = current(change.payload.id)
+      if (note) {
+        this.invalidateForDeletion()
+        const store = this.stores.getAgentStore(agentId, 'main')
+        const node = store.get<TdbMemoryPayload>(note.tdbId)
+        if (
+          !node ||
+          node.payload.kind !== 'event_note' ||
+          node.payload.id !== note.id ||
+          node.payload.agentId !== agentId
+        ) {
+          await this.rebuildAgentStore(agentId, true)
+        } else {
+          store.updatePayload(note.tdbId, { ...node.payload, status: note.status, operationId })
+          store.flush()
+        }
+      }
+    }
     await this.repo.markOperationCommitted(operationId)
   }
 
@@ -1153,7 +1193,9 @@ export class EventMemoryService {
       )
         continue
       try {
-        if (operation.operation === 'create') {
+        if (['archive', 'restore', 'link', 'unlink'].includes(operation.operation)) {
+          await this.projectGraphChange(operation.operationId, operation.agentId, operation as MemoryGraphChange)
+        } else if (operation.operation === 'create') {
           const payload = operation.payload as { note: EventNote; tdbId: number }
           await this.applyCreate(operation.operationId, payload.note, payload.tdbId)
         } else if (operation.operation === 'revise') {
@@ -1280,8 +1322,8 @@ export class EventMemoryService {
           const key = `entity:${entityType}:${name.toLocaleLowerCase()}`
           let id = entities.get(key)
           if (id === undefined) {
-            id = await this.allocateTdbId()
-            while (reservedIds.has(id)) id = await this.allocateTdbId()
+            id = this.allocateTdbId()
+            while (reservedIds.has(id)) id = this.allocateTdbId()
             reservedIds.add(id)
             entities.set(key, id)
             insertOperations.push({
@@ -1301,26 +1343,23 @@ export class EventMemoryService {
           })
         }
       }
-      for (const relation of await this.repo.listRelations(note.id)) {
-        if (relation.sourceId !== note.id) continue
-        const target = noteMap.get(relation.targetId)
-        if (target && !target.replacedBy)
-          edgeOperations.push({
-            type: 'upsertEdge',
-            src: note.tdbId,
-            dst: target.tdbId,
-            label: relation.relation,
-            weight: relation.weight,
-          })
-      }
     }
     await this.stores.withMaintenance(
       this.stores.resolveAgentStorePath(agentId, 'main'),
-      async () => {
-        const current = await this.repo.list(agentId, query)
+      () => {
+        const current = this.repo.readCurrentNotes(agentId, query)
         guard()
         if (JSON.stringify(current) !== JSON.stringify(notes))
           throw new Error('重建期间记忆发生变化，请稍后重试')
+        // 实体向量生成期间可能单独增删关系。在最终切换前一次读出，直到替换完成都不让出执行权。
+        for (const relation of this.repo.agentRelations(agentId)) {
+          const source = noteMap.get(relation.sourceId)
+          const target = noteMap.get(relation.targetId)
+          if (source && target) edgeOperations.push({
+            type: 'upsertEdge', src: source.tdbId, dst: target.tdbId,
+            label: relation.relation, weight: relation.weight,
+          })
+        }
         this.stores.replaceAgentStore(agentId, 'main', (store) => {
           if (insertOperations.length) store.commitTransaction(insertOperations)
           if (edgeOperations.length) store.commitTransaction(edgeOperations)
@@ -1350,13 +1389,20 @@ export class EventMemoryService {
       if (generation !== this.privacy?.generation || indexRevision !== this.retrievalRevision)
         throw new Error('记忆数据或索引已变化，已停止旧写入')
       this.privacy?.assertMemory(note)
-      const payload: TdbEventPayload = { ...note, kind: 'event_note', operationId }
       const timeline = await this.repo.list(note.agentId, {
         includeArchived: true,
         ascending: true,
         limit: 100_000,
       })
       const position = timeline.findIndex((item) => item.id === note.id)
+      const current = this.repo.readNote(note.id)
+      if (current?.replacedBy) {
+        if (markCommitted) await this.repo.markOperationCommitted(operationId)
+        return
+      }
+      const payload: TdbEventPayload = {
+        ...note, status: current?.status ?? note.status, kind: 'event_note', operationId,
+      }
       const previous = position > 0 ? timeline[position - 1] : undefined
       const next = position >= 0 ? timeline[position + 1] : undefined
       const operations: TransactionOperation[] = [
@@ -1394,7 +1440,7 @@ export class EventMemoryService {
       if (generation !== this.privacy?.generation || indexRevision !== this.retrievalRevision)
         throw new Error('记忆数据或索引已变化，已停止旧写入')
       signal?.throwIfAborted()
-      if (!store.contains(tdbId)) {
+      if (!this.hasEventNode(store, tdbId, note)) {
         this.repo.assertWritableSource(note.origin)
         store.commitTransaction(operations)
       }
@@ -1435,18 +1481,22 @@ export class EventMemoryService {
       }
       this.privacy?.assertPayload('memory', { target, replacement })
       const store = this.stores.getAgentStore(target.agentId, 'main')
-      if (!store.contains(newTdbId)) {
-        const vector = manualEdit?.vector ?? (await this.safeVector(replacement.narrative, signal))
-        signal?.throwIfAborted()
-        if (generation !== this.privacy?.generation || indexRevision !== this.retrievalRevision)
-          throw new Error('记忆数据或索引已变化，已停止旧修订')
-        this.privacy?.assertPayload('memory', { target, replacement })
+      const vector = this.hasEventNode(store, newTdbId, replacement)
+        ? undefined
+        : manualEdit?.vector ?? (await this.safeVector(replacement.narrative, signal))
+      signal?.throwIfAborted()
+      if (generation !== this.privacy?.generation || indexRevision !== this.retrievalRevision)
+        throw new Error('记忆数据或索引已变化，已停止旧修订')
+      this.privacy?.assertPayload('memory', { target, replacement })
+      // 等待向量期间同键请求可能已提交替换节点，不能再次搬迁已删除节点的边。
+      if (vector && !this.hasEventNode(store, newTdbId, replacement)) {
+        if (!this.hasEventNode(store, target.tdbId, target)) throw new Error('ARCHIVE_EDIT_PENDING')
         const operations: TransactionOperation[] = [
           {
             type: 'insertWithId',
             id: newTdbId,
             vector,
-            payload: { ...replacement, kind: 'event_note', operationId },
+            payload: { ...replacement, status: latest?.status ?? replacement.status, kind: 'event_note', operationId },
           },
         ]
         for (const edge of store
@@ -1516,15 +1566,8 @@ export class EventMemoryService {
         const id = `entity:${entityType}:${name.toLocaleLowerCase()}`
         let entityTdbId = this.findEntityTdbId(store, id)
         if (entityTdbId === undefined) {
-          entityTdbId = await this.allocateTdbId()
-          if (generation !== this.privacy?.generation || indexRevision !== this.retrievalRevision)
-            throw new Error('记忆数据已变化，已停止旧任务')
-          while (store.contains(entityTdbId)) {
-            entityTdbId = await this.allocateTdbId()
-            if (generation !== this.privacy?.generation || indexRevision !== this.retrievalRevision)
-              throw new Error('记忆数据已变化，已停止旧任务')
-          }
           const payload: TdbEntityPayload = { kind: 'event_entity', id, entityType, name }
+          const beforeEmbedding = this.nextTdbId
           const vector = vectors
             ? (vectors.get(id) ?? Array(this.stores.getDimension()).fill(0))
             : await this.safeVector(name, signal)
@@ -1535,8 +1578,13 @@ export class EventMemoryService {
             this.privacy?.deleted('memory', note.id)
           )
             throw new Error('记忆来源已变化，已阻止迟到关系写入')
-          store.insertWithId(entityTdbId, vector, payload)
-          store.indexText(entityTdbId, name)
+          // 等待向量期间，另一条事件可能已经把同一实体写入图中。
+          if (beforeEmbedding !== this.nextTdbId) entityTdbId = this.findEntityTdbId(store, id)
+          if (entityTdbId === undefined) {
+            entityTdbId = this.allocateTdbId(note.agentId)
+            store.insertWithId(entityTdbId, vector, payload)
+            store.indexText(entityTdbId, name)
+          }
         }
         store.upsertEdge(noteTdbId, entityTdbId, relation, 1)
       }
@@ -1603,9 +1651,24 @@ export class EventMemoryService {
     }
   }
 
-  private async allocateTdbId(): Promise<number> {
-    if (this.nextTdbId === undefined) this.nextTdbId = (await this.repo.maxTdbId()) + 1
+  /** SQLite 只登记事件，实体编号由当前图持有。重建新图时单独避开已预留的编号。 */
+  private allocateTdbId(agentId?: string): number {
+    this.nextTdbId ??= this.repo.maxTdbId() + 1
+    const store = agentId ? this.stores.getAgentStore(agentId, 'main') : undefined
+    while (store?.contains(this.nextTdbId)) this.nextTdbId++
     return this.nextTdbId++
+  }
+
+  private hasEventNode(
+    store: ReturnType<MemoryStoreRegistry['getAgentStore']>,
+    id: number,
+    note: EventNote,
+  ): boolean {
+    const payload = store.get<TdbMemoryPayload>(id)?.payload
+    if (!payload) return false
+    if (payload.kind !== 'event_note' || payload.id !== note.id || payload.agentId !== note.agentId)
+      throw new Error('ARCHIVE_EDIT_CONFLICT')
+    return true
   }
 
   private listTdbNotes(agentId: string): EventNote[] {

@@ -368,6 +368,8 @@ export const threads = sqliteTable(
     updatedAt: text('updated_at').default(sql`(datetime('now', 'localtime'))`),
     /** 由数据库触发器分配的活动序号；用于新会话继承，不依赖时间精度。 */
     activitySeq: integer('activity_seq').default(0).notNull(),
+    /** 随消息和执行历史在同一事务推进，独立于设置继承的活动序号。 */
+    historyRevision: integer('history_revision').default(0).notNull(),
   },
   (table) => [
     index('idx_threads_agent_id').on(table.agentId),
@@ -642,6 +644,16 @@ export const conversationExecutions = sqliteTable('conversation_executions', {
   startedAt: text('started_at').notNull(),
   completedAt: text('completed_at'),
 }, (table) => [index('idx_conversation_execution_thread').on(table.threadId, table.generation)])
+
+/** 由执行来源和结算状态派生，随执行表触发器同步维护。 */
+export const conversationConsumedInputs = sqliteTable('conversation_consumed_inputs', {
+  executionId: text('execution_id').notNull(),
+  messageId: integer('message_id').notNull(),
+  revision: integer('revision').notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.executionId, table.messageId, table.revision] }),
+  index('idx_consumed_input_source').on(table.messageId, table.revision, table.executionId),
+])
 
 /** 一条发言可回应多条来源，各关系核验来源的具体修订。 */
 export const conversationMessageSources = sqliteTable('conversation_message_sources', {

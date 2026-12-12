@@ -90,6 +90,35 @@ describe('DistributedSyncService 完整快照', () => {
     expect(await target.lastSync()).toBeNull()
   })
 
+  it('本机受管子库损坏时隔离恢复计划并清理未安装的副本，下次启动不再重复应用', async () => {
+    const base = root()
+    const source = path.join(base, 'source')
+    const target = path.join(base, 'target')
+    await mkdir(source, { recursive: true })
+    await mkdir(path.join(target, 'applications', 'arca'), { recursive: true })
+    const child = path.join(target, 'applications', 'arca', 'arca.sqlite')
+    await writeFile(child, '损坏的子应用数据库')
+    const key = randomBytes(32).toString('base64')
+    const db = new Database(path.join(source, 'infos.db'))
+    try {
+      db.exec('CREATE TABLE sample(id INTEGER PRIMARY KEY)')
+      const sender = new DistributedSyncService(source, { $client: db } as never, 'source')
+      const receiver = new DistributedSyncService(target, {} as never, 'target')
+      const manifest = await receiver.stageEncryptedSnapshot(await sender.createEncryptedSnapshot(key), key)
+      expect(await DistributedSyncService.applyPending(target)).toBe(false)
+      expect(await receiver.failedRestore()).toMatchObject({
+        snapshotId: manifest.snapshotId, reason: 'SYNC_PREPARATION_INVALID',
+      })
+      expect(await receiver.pending()).toBeNull()
+      expect(await DistributedSyncService.applyPending(target)).toBe(false)
+      expect(await readFile(child, 'utf8')).toBe('损坏的子应用数据库')
+      const names = await readdir(path.join(target, '.backup-state', 'sync'))
+      expect(names.filter((name) => /^(incoming|backup)-/.test(name))).toEqual([])
+    } finally {
+      db.close()
+    }
+  })
+
   it('分块压缩加密保留既有认证封装和二进制正文，并清理导出文件', async () => {
     const dataDir = path.join(root(), 'data')
     await mkdir(path.join(dataDir, 'assets'), { recursive: true })
@@ -376,6 +405,10 @@ describe('DistributedSyncService 完整快照', () => {
     const binary = Buffer.alloc(600 * 1024).fill(Buffer.from([0, 255, 194]))
     await writeFile(path.join(sourceDir, 'binary.dat'), binary)
     await writeFile(path.join(sourceDir, 'empty.dat'), Buffer.alloc(0))
+    const workspace = path.join('principals', 'pero', 'workspace')
+    await mkdir(path.join(sourceDir, workspace), { recursive: true })
+    await writeFile(path.join(sourceDir, workspace, 'yarn.lock'), '来源依赖')
+    await writeFile(path.join(sourceDir, workspace, 'sample.db'), '来源文件')
     const backup = vi.fn(async (target: string) => {
       const database = new Database(target)
       try {
@@ -416,6 +449,8 @@ describe('DistributedSyncService 完整快照', () => {
     }
 
     await mkdir(path.join(targetDir, 'distributed'), { recursive: true })
+    await mkdir(path.join(targetDir, workspace), { recursive: true })
+    await writeFile(path.join(targetDir, workspace, 'sample.db'), '目标文件')
     await mkdir(path.join(targetDir, 'kernel'), { recursive: true })
     await writeFile(path.join(targetDir, 'gateway_token.json'), 'target-token')
     await writeFile(path.join(targetDir, 'client-language.txt'), 'zh-CN')
@@ -464,6 +499,8 @@ describe('DistributedSyncService 完整快照', () => {
     const restoredBinary = await readFile(path.join(targetDir, 'binary.dat'))
     expect(restoredBinary.equals(binary)).toBe(true)
     await expect(readFile(path.join(targetDir, 'empty.dat'))).resolves.toHaveLength(0)
+    expect(await readFile(path.join(targetDir, workspace, 'sample.db'), 'utf8')).toBe('来源文件')
+    expect(await readFile(path.join(targetDir, workspace, 'yarn.lock'), 'utf8')).toBe('来源依赖')
     await expect(readFile(path.join(targetDir, 'client-language.txt'), 'utf8')).resolves.toBe('zh-CN')
     await expect(readFile(path.join(targetDir, 'client-default-agent.txt'), 'utf8')).resolves.toBe('nana')
     await expect(readFile(path.join(targetDir, 'gateway_token.json'), 'utf8')).resolves.toBe(
@@ -494,5 +531,6 @@ describe('DistributedSyncService 完整快照', () => {
       'target-token',
     )
     await expect(readFile(path.join(targetDir, 'skills', 'source.md'), 'utf8')).rejects.toThrow()
+    expect(await readFile(path.join(targetDir, workspace, 'sample.db'), 'utf8')).toBe('目标文件')
   })
 })

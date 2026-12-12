@@ -200,85 +200,104 @@ export function selectBackupRecords(
   const agents = new Set(selection.agentIds)
   const agentMatch = (row: BackupRow) => !agents.size || agents.has(String(row.agent_id))
   const get = (table: string) => (hasTable(db, table) ? readTable(db, table) : [])
-  const selectedThreads = get('threads').filter(
-    (row) =>
-      agentMatch(row) &&
-      (!selection.threadIds.length || selection.threadIds.includes(String(row.id))),
-  )
+  const explicitConversations = modules.has('conversations')
+  const selectedIds = new Set(selection.threadIds)
+  const allConversations = explicitConversations && !agents.size && !selectedIds.size
+  const selectedTasks = new Set(selection.taskIds)
   const allTasks = modules.has('tasks') ? get('background_tasks') : []
   const tasks = allTasks.filter(
     (row) =>
-      agentMatch(row) && (!selection.taskIds.length || selection.taskIds.includes(String(row.id))),
+      agentMatch(row) && (!selectedTasks.size || selectedTasks.has(String(row.id))),
   )
+  const byId = new Map(allTasks.map((row) => [row.id, row]))
   const taskIds = new Set(tasks.map((row) => String(row.id)))
   for (let index = 0; index < tasks.length; index++) {
-    const parent = allTasks.find((row) => row.id === tasks[index]!.parent_task_id)
-    if (parent && !taskIds.has(String(parent.id))) {
+    const parentId = tasks[index]!.parent_task_id
+    if (parentId == null || taskIds.has(String(parentId))) continue
+    const parent = byId.get(parentId)
+    if (parent) {
       tasks.push(parent)
       taskIds.add(String(parent.id))
     }
   }
-  const threads = new Set([
-    ...(modules.has('conversations') ? selectedThreads.map((row) => String(row.id)) : []),
-    ...tasks.map((row) => String(row.thread_id)),
-    ...tasks.filter((row) => row.target_thread_id).map((row) => String(row.target_thread_id)),
-  ])
+  // 任务依赖只扩展到父链、执行会话和交付目标，不等同于用户显式选择全部会话。
+  const taskThreads = new Set(tasks.map((row) => String(row.thread_id)))
+  const threads = new Set(taskThreads)
+  for (const row of tasks) if (row.target_thread_id) threads.add(String(row.target_thread_id))
   if (threads.size) modules.add('conversations')
-  const experiences = get('agent_experiences').filter((row) => threads.has(String(row.thread_id)))
+  const effectiveThreads = modules.has('conversations') ? get('threads').filter((row) =>
+    threads.has(String(row.id)) ||
+    (explicitConversations && agentMatch(row) && (!selectedIds.size || selectedIds.has(String(row.id)))),
+  ) : []
+  const channels = new Set<string>()
+  const threadAgents = new Set<string>()
+  for (const row of effectiveThreads) {
+    threads.add(String(row.id))
+    threadAgents.add(String(row.agent_id))
+    if (row.platform && row.platform_identifier)
+      channels.add(JSON.stringify([row.agent_id, row.platform, row.platform_identifier]))
+  }
+  const experiences = modules.has('conversations')
+    ? get('agent_experiences').filter((row) => threads.has(String(row.thread_id)))
+    : []
   const sceneMessages = new Set(experiences.map((row) => Number(row.source_message_id)))
   const sceneRooms = new Set(experiences.map((row) => String(row.room_id)))
-  const docs = new Set(
-    get('knowledge_documents')
-      .filter(
-        (row) => !selection.documentIds.length || selection.documentIds.includes(String(row.id)),
+  const lifeRecords = modules.has('conversations')
+    ? get('stronghold_life_records').filter((row) =>
+        allConversations || threads.has(String(row.thread_id)) ||
+        (row.thread_id === null && sceneRooms.has(String(row.room_id)) &&
+          (row.agent_id === null || threadAgents.has(String(row.agent_id)))),
       )
-      .map((row) => String(row.id)),
-  )
-  const facts = get('fact_records').filter(
-    (row) =>
-      !selection.factIds.length ||
-      selection.factIds.includes(String(row.id)) ||
-      selection.factIds.includes(String(row.object_id)),
-  )
+    : []
+  for (const life of lifeRecords) {
+    sceneRooms.add(String(life.room_id))
+    if (life.source_message_id != null) sceneMessages.add(Number(life.source_message_id))
+  }
+  const documentIds = new Set(selection.documentIds)
+  const documents = modules.has('knowledge')
+    ? get('knowledge_documents').filter((row) => !documentIds.size || documentIds.has(String(row.id)))
+    : []
+  const docs = new Set(documents.map((row) => String(row.id)))
+  const factIds = new Set(selection.factIds)
+  const facts = modules.has('facts')
+    ? get('fact_records').filter((row) =>
+        !factIds.size || factIds.has(String(row.id)) || factIds.has(String(row.object_id)),
+      )
+    : []
   const objects = new Set(facts.map((row) => String(row.object_id)))
   let bytes = 0
   for (const module of modules)
     for (const table of MODULE_TABLES[module] ?? []) {
-      let rows = table === 'background_tasks' ? tasks : get(table)
-      if (module === 'conversations')
-        rows =
-          table === 'group_chat_messages'
-            ? rows.filter((row) => (!selection.agentIds.length && !selection.threadIds.length) || sceneMessages.has(Number(row.id)))
-            : table === 'stronghold_life_records'
-              ? rows.filter((row) => (!selection.agentIds.length && !selection.threadIds.length) ||
-                  threads.has(String(row.thread_id)) || (row.thread_id === null && sceneRooms.has(String(row.room_id))))
-            : table === 'group_chat_rooms'
-              ? rows.filter((row) => (!selection.agentIds.length && !selection.threadIds.length) || sceneRooms.has(String(row.id)))
-          : table === 'social_messages'
-            ? rows.filter(
-                (row) =>
-                  agentMatch(row) &&
-                  (!selection.threadIds.length ||
-                    selectedThreads.some(
-                      (thread) =>
-                        thread.agent_id === row.agent_id &&
-                        thread.platform_identifier === row.channel_id &&
-                        thread.platform === row.platform,
-                    )),
-              )
-            : rows.filter((row) =>
-                threads.has(String(table === 'threads' ? row.id : row.thread_id)),
-              )
+      let rows: BackupRow[]
+      if (table === 'background_tasks') rows = tasks
+      else if (table === 'threads') rows = effectiveThreads
+      else if (table === 'agent_experiences') rows = experiences
+      else if (table === 'stronghold_life_records') rows = lifeRecords
+      else if (table === 'knowledge_documents') rows = documents
+      else if (table === 'fact_records') rows = facts
+      else {
+        rows = get(table)
+        if (module === 'conversations') {
+          if (table === 'group_chat_messages')
+            rows = rows.filter((row) => allConversations || sceneMessages.has(Number(row.id)))
+          else if (table === 'group_chat_rooms')
+            rows = rows.filter((row) => allConversations || sceneRooms.has(String(row.id)))
+          else if (table === 'social_messages')
+            rows = rows.filter((row) =>
+              (explicitConversations && !selectedIds.size && agentMatch(row)) ||
+              channels.has(JSON.stringify([row.agent_id, row.platform, row.channel_id])),
+            )
+          else rows = rows.filter((row) => threads.has(String(row.thread_id)))
+        }
+      }
       if (module === 'memory') rows = rows.filter(agentMatch)
       if (table === 'event_note_coverages')
         rows = rows.filter((row) => threads.has(String(row.thread_id)))
-      if (table === 'knowledge_documents') rows = rows.filter((row) => docs.has(String(row.id)))
       if (table === 'knowledge_parts')
         rows = rows.filter((row) => docs.has(String(row.document_id)))
-      if (table === 'fact_records') rows = facts
       if (table === 'fact_objects') rows = rows.filter((row) => objects.has(String(row.id)))
       if (table === 'task_plans' || table === 'task_plan_mutations')
-        rows = rows.filter((row) => tasks.some((task) => task.thread_id === row.thread_id))
+        rows = rows.filter((row) => taskThreads.has(String(row.thread_id)))
       if (module === 'settings')
         rows = rows.filter((row) => table !== 'configs' || !localConfig.test(String(row.key)))
       if (!selection.includeSecrets)

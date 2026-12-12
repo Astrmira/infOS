@@ -111,6 +111,7 @@ export function useChat(options: UseChatOptions = {}) {
       return false
     }
     const requestThreadId = threadStore.threadId
+    const expectedGeneration = threadStore.threadGeneration
     const epoch = ++requestEpoch
     recoveryAbort?.abort()
     recoveryAbort = null
@@ -144,6 +145,7 @@ export function useChat(options: UseChatOptions = {}) {
     // 3. 构建请求 — Thread 模式：threadId + content + agentId
     const request: ChatRequest = {
       threadId: requestThreadId,
+      expectedGeneration,
       content: trimmed,
       attachmentIds,
       imageMode,
@@ -155,6 +157,7 @@ export function useChat(options: UseChatOptions = {}) {
     const ownsRequestView = () =>
       epoch === requestEpoch &&
       threadStore.threadId === requestThreadId &&
+      threadStore.threadGeneration === expectedGeneration &&
       threadStore.agentId === requestAgentId
 
     // 4. 发起唯一 Surface SSE 流；消息正文、工具与状态不再写入 ThreadStore。

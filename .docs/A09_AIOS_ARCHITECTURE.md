@@ -393,6 +393,8 @@ Gateway WebSocket、Electron IPC、HTTP、MCP 或未来 QUIC 都只是 NodeTrans
 
 独立 Capability Node 不依赖 Server 主动连接其 IP。Server 在“分布式”Tab生成包含 Endpoint、Server ID、证书指纹和一次性 Pairing Code 的邀请；Capability Node 使用邀请主动建立出站 WSS，完成证书和 Trust 校验后发布 Offer。该方式通常不要求能力节点拥有公网入站地址或配置 NAT 端口映射。
 
+`SecureWebSocketNodeTransport.transfer` 的每条消息按 `transferId` 等待回执，默认上限 30 秒，可用 `transferTimeoutMs` 调整。新端点同时回传原消息的 `requestId`，排除迟到回执。调用方需要续传时应从首次发送起指定同一传输 ID、字节和分块大小。接收端在进程内保留未完成的分块，按首个缺块推进，旧参数 `resumeFrom` 不再跳过缺块。完成请求超时或断线时，接收端可能已经执行回调，发送方须先核实结果，传输层不会自动重放。
+
 首版一个 Capability Node 只绑定一个 Home Server。它的 Session、Offer Lease、Invocation、Cancellation、Receipt 和 Asset Transfer 都由 Home Server 管理；其他 Server 不实时发现或跨 Server 调用该节点。用户若要在另一 Server 使用同类能力，应将能力节点重新配对到目标 Server，或部署另一个能力节点。
 
 ### 7.8 Browser Capability 的正式边界
@@ -775,6 +777,8 @@ Capability Handle必须绑定主体、Kernel Object、允许操作、资源范�
 ```
 
 ### 13.6 Durable Event、Ephemeral Frame与Kernel Envelope
+
+`KernelOutboxRepository` 按 SQLite 插入顺序取连续可发送的待处理事件。队首处于退避期时后续轮询也不越过它。事件已发布或转入死信后才放行后续事件。人工重放死信时，消费者仍需按事件身份去重。
 
 Durable Event用于消息提交、工具接受/拒绝、审批请求与完成、Agent求助请求与完成、文件修改、Task迁移、Application生命周期、Checkpoint与文档提交等事实；Ephemeral Frame用于Token、Thinking、进度、短时Toast、音频播放帧、动画和心跳。Frame可合并、降频或丢弃，Event必须可恢复和审计。重要通知应先成为Durable Notification事实，再按目标Client/Input Seat投影为Toast；TTS应物化为Audio Asset并由目标Audio Output Capability播放，不得向所有Gateway连接无差别广播音频。
 

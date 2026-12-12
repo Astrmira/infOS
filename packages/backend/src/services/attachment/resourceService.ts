@@ -71,6 +71,7 @@ export class ResourceService {
     input: {
       appId: string
       runId: string
+      runRevision: number
       assetId: string
       bytes: Buffer
       name: string
@@ -79,27 +80,23 @@ export class ResourceService {
   ) {
     await this.scope(context)
     if (input.bytes.length > MAX_RESOURCE_BYTES) throw new Error('应用资源超过大小限制')
-    const callId = `application:${input.appId}:${input.runId}:${input.assetId}`
-    const existing = await this.attachments.outgoingCall(context.threadId, callId)
-    const row =
-      existing ??
-      (await this.attachments.saveOutgoing({
-        ...context,
-        callId,
-        bytes: input.bytes,
-        name: input.name,
-        mimeType: input.mimeType,
-        kind: resourceKind(
-          input.mimeType,
-        ) as import('../../repositories/attachment.repo').AttachmentKind,
-        origin: {
-          type: 'application',
-          value: `${input.appId}/${input.runId}/${input.assetId}`,
-          agentId: context.agentId,
-          threadId: context.threadId,
-          taskId: input.runId,
-        },
-      }))
+    // 同一修订重试复用待绑定附件，恢复后的新修订要保留旧消息的独立绑定。
+    const callId = `application:${JSON.stringify([input.appId, input.runId, input.runRevision, input.assetId])}`
+    const row = await this.attachments.saveOutgoing({
+      ...context,
+      callId,
+      bytes: input.bytes,
+      name: input.name,
+      mimeType: input.mimeType,
+      kind: resourceKind(input.mimeType) as import('../../repositories/attachment.repo').AttachmentKind,
+      origin: {
+        type: 'application',
+        value: `${input.appId}/${input.runId}/${input.assetId}`,
+        agentId: context.agentId,
+        threadId: context.threadId,
+        taskId: input.runId,
+      },
+    })
     return this.describe(row)
   }
   constructor(

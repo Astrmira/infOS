@@ -7,7 +7,11 @@ import { ConversationQueueRepository } from '../../../src/repositories/conversat
 import { AttachmentRepository } from '../../../src/repositories/attachment.repo'
 import { MainConversationInbox } from '../../../src/services/conversation/mainConversationInbox'
 import { ThreadService } from '../../../src/services/thread/threadService'
-import { ConversationTurnService } from '../../../src/services/conversation/conversationTurnService'
+import { ConversationTurnService, type ConversationTurnDeps } from '../../../src/services/conversation/conversationTurnService'
+import { ConversationQueueService } from '../../../src/services/conversation/conversationQueueService'
+import { RuntimeStateService } from '../../../src/services/runtime/runtimeStateService'
+import { createChatRouter } from '../../../src/routers/chat.router'
+import { errorHandler } from '../../../src/middleware/errorHandler'
 import type { CompiledRunParams } from '../../../src/services/agent/agentService'
 import { conversationSourceKey } from '@infos/shared'
 import { PetStateService } from '../../../src/services/agent/petStateService'
@@ -27,12 +31,17 @@ beforeEach(async () => {
 })
 afterEach(() => closeDrizzleConnection(db))
 
-function createTurns(run: (params: CompiledRunParams) => Promise<string>, mainInbox?: MainConversationInbox) {
+function createTurns(
+  run: (params: CompiledRunParams) => Promise<string>,
+  mainInbox?: MainConversationInbox,
+  media?: Pick<ConversationTurnDeps, 'getThreadModelConfig' | 'attachmentService' | 'imageUnderstandingService'>,
+) {
   return new ConversationTurnService({
     mainInbox,
     threadService: threads,
     attachmentService: { validateForBinding: async () => [], bindOutgoing: async () => {} } as never,
     imageUnderstandingService: {} as never,
+    ...media,
     contextCompiler: {
       compile: async (_thread: string, _agent: string, options: {
         currentMessageId?: number
@@ -56,7 +65,85 @@ function createTurns(run: (params: CompiledRunParams) => Promise<string>, mainIn
   })
 }
 
+function createEndpoint() {
+  const runtime = new RuntimeStateService()
+  const queue = new ConversationQueueService(new ConversationQueueRepository(db), runtime, threads,
+    new AttachmentRepository(db), () => false)
+  const projection = new ConversationProjectionService(threads, { listForMessages: async () => new Map() } as never)
+  const router = createChatRouter({
+    runtimeStateService: runtime, threadService: threads, conversationQueue: queue,
+    conversationProjection: projection, conversationTurnService: createTurns(async () => ''),
+  } as never).onError(errorHandler)
+  return { router, queue, projection }
+}
+
 describe('主线连续交流的持久合同', () => {
+  it('非流式零发言正常结算并保留输入，后续派发不暂停', async () => {
+    const { router, queue } = createEndpoint()
+    await queue.enqueue('pending', { threadId: mainId, content: '下一轮继续' })
+    const response = await router.request('http://test/', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ threadId: mainId, content: '先记在这里' }),
+    })
+    expect(await response.json()).toMatchObject({
+      code: 'OK', data: { threadId: mainId, messageId: null, surface: null },
+    })
+    expect((await threads.getActiveMessages(mainId)).map((message) => message.content)).toEqual(['先记在这里'])
+    expect(queue.snapshot(mainId)).toMatchObject({ active: false, paused: false, items: [{ id: 'pending', state: 'queued' }] })
+  })
+
+  it('重置后拒绝刚到达的旧代次输入，同一提交标识可用于当前代次', async () => {
+    const { router, queue } = createEndpoint()
+    await threads.resetMainThread(mainId)
+    const send = (expectedGeneration: number) => router.request(`http://test/queue/${mainId}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientMessageId: '9a2d88ae-6ef0-4871-909e-70b728a92bfb',
+        threadId: mainId, expectedGeneration, content: '接着说' }),
+    })
+    expect(await (await send(1)).json()).toMatchObject({ code: 'CONFLICT' })
+    expect(queue.snapshot(mainId).items).toEqual([])
+    expect(await (await send(2)).json()).toMatchObject({
+      code: 'OK', data: { items: [{ input: { expectedGeneration: 2, content: '接着说' } }] },
+    })
+  })
+
+  it('编辑正文使队列历史版本、已缓存的首页和终态同步失效', async () => {
+    const { router, projection } = createEndpoint()
+    const version = async () => {
+      const response = await router.request(`http://test/queue/${mainId}`)
+      const { data } = await response.json() as { data: { historyVersion: string; terminalOperationId?: string } }
+      return data
+    }
+    const user = await threads.appendUserMessage(mainId, '原文')
+    const page = await projection.getSnapshot(mainId)
+    projection.recordQueueTerminal(page, 'request', 'terminal')
+    const before = await version()
+    expect(before.terminalOperationId).toBe('terminal')
+    await threads.editMessage(user.id, '修改后的正文', mainId, user.revision)
+    const after = await version()
+    expect(after.terminalOperationId).toBeUndefined()
+    expect(after.historyVersion).not.toBe(before.historyVersion)
+    expect((await projection.getSnapshot(mainId)).messages).toMatchObject([{ content: '修改后的正文', revision: 2 }])
+  })
+
+  it('仅完成和等待的执行消费对应修订，已失效来源可随新版本再次接续', async () => {
+    const done = await threads.appendUserMessage(mainId, '已处理')
+    const waiting = await threads.appendUserMessage(mainId, '待回应')
+    const failed = await threads.appendUserMessage(mainId, '未处理')
+    const source = (messageId: number, revision = 1) => ({ messageId, revision })
+    const scope = { threadId: mainId, agentId: 'pero', generation: 1 }
+    for (const [message, status] of [[done, 'completed'], [waiting, 'waiting'], [failed, 'failed']] as const) {
+      repo.conversations.begin({ ...scope, id: status, sources: [source(message.id)] })
+      repo.conversations.settle(status, status, {})
+    }
+    repo.conversations.begin({ ...scope, id: 'follow', sources: [] })
+    expect(repo.conversations.consumeInputs('follow', [source(done.id), source(waiting.id), source(failed.id)]))
+      .toEqual([source(failed.id)])
+    await threads.editMessage(done.id, '修订后的输入', mainId, 1)
+    expect(repo.conversations.consumeInputs('follow', [source(done.id, 2), source(waiting.id)]))
+      .toEqual([source(failed.id), source(done.id, 2)])
+  })
+
   it('续聊只提供本主线本代次的未结束交办', () => {
     const task = { agentId: 'pero', threadId: 'worker', targetThreadId: mainId, title: '整理清单',
       status: 'running', instruction: '整理资料', metadataJson: JSON.stringify({ originThreadId: mainId, targetThreadGeneration: 1 }) }
@@ -262,6 +349,33 @@ describe('主线连续交流的持久合同', () => {
     expect((await threads.getActiveMessages(mainId)).map((message) => message.content)).toEqual(['你好', '原回复'])
   })
 
+  it('重新生成带图输入时按当前纯文本模型使用转述，转述失败保留原回复', async () => {
+    const image = { id: 'photo', threadId: mainId, kind: 'image', mimeType: 'image/png', originalName: '照片.png' }
+    const user = await threads.appendUserMessage(mainId, '图里有什么？', undefined, JSON.stringify({ attachments: [image] }))
+    const original = await createTurns(async () => '原回复').executeTurn({
+      threadId: mainId, content: '根据照片回答', inputPersistence: 'ephemeral', sourceMessageIds: [user.id],
+    })
+    const target = original.assistantMessage!
+    const input = { threadId: mainId, content: '重新生成', regeneration: { messageId: target.id, revision: 1 } }
+    const turns = (summary?: string) => createTurns(async () => '有一只猫。', undefined, {
+      getThreadModelConfig: async () => ({ provider: 'openai', modelId: 'text', apiKey: '', enableVision: false }),
+      attachmentService: {
+        getActive: async () => ({ ...image, messageId: user.id }), toDto: () => image,
+        readContent: async () => ({ bytes: Buffer.from('photo') }), bindOutgoing: async () => {},
+      } as never,
+      imageUnderstandingService: {
+        transcribe: async () => summary ? { summary, modelId: 'vision' } : null,
+      } as never,
+    })
+    await expect(turns().executeTurn(input)).rejects.toMatchObject({ code: 'CONFIG_ERROR' })
+    expect(repo.getMessage(target.id)).toMatchObject({ status: 'active', content: '原回复' })
+    const result = await turns('照片中有一只白猫。').executeTurn(input)
+    const content = result.messages.at(-1)!.content
+    expect(content).toContainEqual(expect.objectContaining({ type: 'text', text: expect.stringContaining('照片中有一只白猫。') }))
+    expect(content).not.toContainEqual(expect.objectContaining({ type: 'image_url' }))
+    expect(result.assistantMessage?.content).toBe('有一只猫。')
+  })
+
   it('角色主动发言可以独立重新生成，聊天历史保留真实发言者', async () => {
     const original = await createTurns(async ({ conversation }) => {
       await conversation!.publish({ id: 'hello', content: '今天过得怎么样？' })
@@ -308,7 +422,9 @@ describe('主线连续交流的持久合同', () => {
       ])
       return ''
     })
-    await first.executeTurn({ threadId: mainId, content: '一起安排明天吧' })
+    const result = await first.executeTurn({ threadId: mainId, content: '一起安排明天吧' })
+    expect(result.reply).toBe('想去哪里？\n\n几点出发？')
+    expect(result.assistantMessage?.content).toBe('几点出发？')
     const pending = repo.conversations.open(mainId, 1)
     expect(pending.map((item) => item.question)).toEqual(['目的地', '出发时间'])
     expect(repo.conversations.list(mainId, 1).map((run) => run.status)).toEqual(['waiting'])

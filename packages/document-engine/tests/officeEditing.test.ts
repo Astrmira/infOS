@@ -8,6 +8,7 @@ import {
 } from '../src/index'
 import {
   compileOfficeEdit,
+  indexOfficeTree,
   officeContent,
   officeChildren,
   runsOf,
@@ -105,6 +106,10 @@ describe('办公文稿事务与历史', () => {
       node.parentId = list.nodeId
     }
     const listed = save(engine, snapshot, content, 'list')
+    const tree = indexOfficeTree([...listed.nodes].reverse())
+    expect(tree.descendants(listed.document.rootNodeId).map((node) => node.nodeId)).toEqual([
+      'list', 'paragraph-0', 'paragraph-1', 'paragraph-2',
+    ])
     expect(officeChildren(officeContent(listed), list.nodeId).map((node) => node.text)).toEqual([
       '甲乙丙丁戊',
       '第二段',

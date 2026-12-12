@@ -1,6 +1,7 @@
 /** 待发送消息独立于对话历史，派发后才成为正式用户消息。 */
 export interface QueuedConversationInput {
   threadId: string
+  /** 发送意图成立时观察到的会话代次；旧客户端省略时由服务端在接收时补齐。 */
   expectedGeneration?: number
   agentId?: string
   content: string

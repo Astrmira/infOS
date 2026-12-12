@@ -484,7 +484,7 @@ export * from './desktopCards'
 export * from './desktopSafety'
 export * from './desktopSensitive'
 export type * from './types/backup.types'
-export { isObsoleteRetrievalStatePath, isSnapshotClientCachePath, isSnapshotProgramPath, isSnapshotTransientPath } from './snapshotPaths'
+export { isObsoleteRetrievalStatePath, isSnapshotClientCachePath, isSnapshotProgramPath, isSnapshotTransientPath, snapshotStorageRole } from './snapshotPaths'
 export type {
   IndexScope,
   IndexMaintenanceDiagnostic,

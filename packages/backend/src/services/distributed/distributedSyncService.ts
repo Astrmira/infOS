@@ -1,23 +1,21 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { isSnapshotProgramPath, isSnapshotTransientPath } from '@infos/shared'
+import { snapshotStorageRole } from '@infos/shared'
 import { AppError } from '../../lib/appError'
 import { t } from '../../lib/i18n'
-import { mkdir, readFile, readdir, rm, writeFile, copyFile, cp, stat } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rm, writeFile, cp, stat } from 'node:fs/promises'
 import path from 'node:path'
-import { atomicBackupJson, BACKUP_STATE, hasPendingRestore, installBackupTree, reserveRestore,
-  snapshotOfflineTree, syncRestoreDirectories } from '../backup/backupStorage'
+import { atomicBackupJson, BACKUP_STATE, excludedBackupPath, hasPendingRestore, installBackupTree,
+  isLocalFilePath, reserveRestore, snapshotOfflineTree, snapshotSqlite, syncRestoreDirectories } from '../backup/backupStorage'
 import { BackupService } from '../backup/backupService'
 import { fileDigest, safeBackupPath } from '../backup/backupArchive'
-import { isSyncArchive, readSyncArchive, writeSyncArchive } from './syncArchive'
+import { isSyncArchive, readSyncArchive, skipSyncInstallation, writeSyncArchive } from './syncArchive'
 import { quarantineRestore, readFailedRestore } from './syncRecovery'
 import { prepareRestoredDatabase } from '../backup/backupRecords'
 import type { DrizzleDb } from '../../database'
 import type { MemoryStoreRegistry } from '../../repositories/storeRegistry'
 import {
-  isTriviumUpgradePath,
   managedStoreBase,
-  TRIVIUM_BACKUP_DIRECTORY,
   TRIVIUM_FORMAT,
   TRIVIUM_VERSION,
 } from '../../repositories/triviumFiles'
@@ -28,37 +26,6 @@ const SCHEMA_VERSION = 2
 const MAX_FILE_COUNT = 100_000
 const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024
 const MAX_TOTAL_BYTES = 20 * 1024 * 1024 * 1024
-const MACHINE_PATHS = new Set([
-  'client-access.json',
-  'client-access.json.tmp',
-  'gateway_token.json',
-  'jwt_secret.key',
-  'kernel/nodes.json',
-  'kernel/node-identity.json',
-  'kernel/trust.json',
-  'kernel/capability-device-tokens.json',
-  'distributed/server-credentials.key',
-  'distributed/servers.json',
-  'distributed/last-sync.json',
-  'electron-node-id.txt',
-])
-/** 机器私有文件，或它的原子写入临时文件（`名字.tmp`、`名字.<随机>.tmp`）。 */
-function isMachinePath(relative: string): boolean {
-  if (MACHINE_PATHS.has(relative)) return true
-  if (!relative.endsWith('.tmp')) return false
-  for (const file of MACHINE_PATHS) if (relative.startsWith(`${file}.`)) return true
-  return false
-}
-const EXCLUDED_ROOTS = new Set([
-  BACKUP_STATE,
-  'resource-versions',
-  'logs',
-  'temp',
-  'cache',
-  'cloud-cache',
-  'sync',
-  TRIVIUM_BACKUP_DIRECTORY,
-])
 
 function validateStorageVersion(manifest: FullSyncManifest): void {
   if (!manifest) throw new Error('SYNC_BUNDLE_INVALID')
@@ -413,7 +380,12 @@ export class DistributedSyncService {
             if (!this.stores) throw new Error('存在向量数据库，必须通过 Store 快照协调器导出')
             return
           }
-          await add(relativePath, physicalPath)
+          if (snapshotStorageRole(relativePath) === 'sqlite') {
+            const target = path.join(snapshotRoot, relativePath)
+            await mkdir(path.dirname(target), { recursive: true })
+            snapshotSqlite(physicalPath, target)
+            await add(relativePath, target)
+          } else await add(relativePath, physicalPath)
         }, signal)
       return await writeSyncArchive(
         {
@@ -447,18 +419,7 @@ export class DistributedSyncService {
       const next = relative ? `${relative}/${entry.name}` : entry.name
       const normalized = next.replaceAll('\\', '/')
       signal?.throwIfAborted()
-      if (isSnapshotProgramPath(normalized) || isSnapshotTransientPath(normalized) || isTriviumUpgradePath(normalized)) continue
-      if (isMachinePath(normalized)) continue
-      if (!relative && EXCLUDED_ROOTS.has(entry.name)) continue
-      if (!relative && entry.name.startsWith('.resource-')) continue
-      // 重建暂存区不是业务数据，不能将回滚用的旧正文带进同步快照。
-      if (
-        (/^agent_[\w-]+$/.test(relative) || relative === 'knowledge') &&
-        /^\.index-[a-f0-9-]+$/i.test(entry.name)
-      )
-        continue
-      if (entry.name.endsWith('-wal') || entry.name.endsWith('-shm') || entry.isSymbolicLink())
-        continue
+      if (entry.isSymbolicLink() || excludedBackupPath(normalized)) continue
       if (entry.isDirectory()) await this.walkData(root, normalized, visit, signal)
       else if (entry.isFile()) await visit(normalized, path.join(root, normalized))
     }
@@ -494,7 +455,7 @@ export class DistributedSyncService {
       )
         throw new Error('SYNC_BUNDLE_INVALID')
       const safePath = this.safeRelative(descriptor.path)
-      if (isMachinePath(safePath)) throw new Error('同步快照不能包含本机凭据')
+      if (isLocalFilePath(safePath)) throw new Error('同步快照不能包含本机凭据')
       if (uniquePaths.has(safePath)) throw new Error(`SYNC_FILE_DUPLICATED: ${safePath}`)
       uniquePaths.add(safePath)
       if (descriptor.sizeBytes > MAX_FILE_BYTES)
@@ -549,10 +510,7 @@ export class DistributedSyncService {
     if (output)
       for (const descriptor of bundle.manifest.files) {
         const normalized = this.safeRelative(descriptor.path)
-        if (
-          normalized.split('/')[0] === 'resource-versions' ||
-          normalized.split('/')[0]?.startsWith('.resource-')
-        ) continue
+        if (skipSyncInstallation(normalized)) continue
         const target = path.join(output, normalized)
         await mkdir(path.dirname(target), { recursive: true, mode: 0o700 })
         await writeFile(target, Buffer.from(bundle.files[normalized]!, 'base64'), {
@@ -652,6 +610,32 @@ export class DistributedSyncService {
       await quarantineRestore(dataDir, syncRoot, { marker, reason, snapshotId })
       return false
     }
+    // 只处理尚未进入换树事务的准备错误。安装一旦开始，回滚目录由安装日志和回执接管。
+    const prepare = async (incoming: string, before: string, source?: string, snapshotId?: string) => {
+      try {
+        if (source) await cp(source, incoming, { recursive: true, dereference: false })
+        const database = path.join(incoming, 'infos.db')
+        try {
+          if (!(await stat(database)).isFile()) throw new Error('BACKUP_DATABASE_INVALID')
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('BACKUP_DATABASE_MISSING')
+          throw error
+        }
+        await snapshotOfflineTree(dataDir, before)
+        await BackupService.createRecoveryPoint(dataDir, before)
+        prepareRestoredDatabase(database, path.join(before, 'infos.db'))
+        return true
+      } catch (error) {
+        await rm(incoming, { recursive: true, force: true })
+        await rm(before, { recursive: true, force: true })
+        // 磁盘、占用和其他未分类故障保留原计划，只有确定不能应用的数据错误才隔离。
+        const code = (error as NodeJS.ErrnoException).code ?? ''
+        if (/^SQLITE_(?:NOTADB|CORRUPT|FORMAT|CONSTRAINT|ERROR)(?:_|$)/.test(code) ||
+            (error instanceof Error && /^BACKUP_(?:DATABASE_INVALID|DATABASE_MISSING|PATH_INVALID|SIZE_INVALID)$/.test(error.message)))
+          return reject(source ? 'rollback.json' : 'pending.json', 'SYNC_PREPARATION_INVALID', snapshotId)
+        throw error
+      }
+    }
     const rollbackInfo = path.join(syncRoot, 'rollback.json')
     if (existsSync(rollbackInfo)) {
       const content = await readFile(rollbackInfo, 'utf8')
@@ -680,10 +664,7 @@ export class DistributedSyncService {
       }
       const incoming = path.join(dataDir, BACKUP_STATE, 'sync', `rollback-${randomUUID()}`)
       const before = path.join(dataDir, BACKUP_STATE, 'sync', `before-rollback-${randomUUID()}`)
-      await snapshotOfflineTree(dataDir, before)
-      await BackupService.createRecoveryPoint(dataDir, before)
-      await cp(backupPath, incoming, { recursive: true, dereference: false })
-      prepareRestoredDatabase(path.join(incoming, 'infos.db'), path.join(before, 'infos.db'))
+      if (!(await prepare(incoming, before, backupPath))) return false
       const beforeName = path.basename(before)
       await installBackupTree(dataDir, incoming, { syncOperation: operation, beforeName })
       return finishRollback(beforeName)
@@ -737,24 +718,8 @@ export class DistributedSyncService {
       const message = error instanceof Error ? error.message.split(':')[0] : undefined
       return reject('pending.json', message?.startsWith('SYNC_') ? message : 'SYNC_BUNDLE_INVALID', pending.snapshotId)
     }
-    for (const machinePath of MACHINE_PATHS) {
-      const source = path.join(dataDir, machinePath)
-      if (!existsSync(source)) continue
-      const target = path.join(incoming, machinePath)
-      await mkdir(path.dirname(target), { recursive: true })
-      await copyFile(source, target)
-    }
-    const localVersions = path.join(dataDir, 'resource-versions')
-    if (existsSync(localVersions))
-      await cp(localVersions, path.join(incoming, 'resource-versions'), {
-        recursive: true,
-        dereference: false,
-        filter: (file) => path.basename(file) !== 'state.lock',
-      })
-    await mkdir(path.dirname(backup), { recursive: true })
-    await snapshotOfflineTree(dataDir, backup)
-    await BackupService.createRecoveryPoint(dataDir, backup)
-    prepareRestoredDatabase(path.join(incoming, 'infos.db'), path.join(backup, 'infos.db'))
+    // 本机文件与资源版本目录由 installBackupTree 在切换边界统一保留。
+    if (!(await prepare(incoming, backup, undefined, pending.snapshotId))) return false
     const lastSync = { ...manifest, backupPath: backup }
     await installBackupTree(dataDir, incoming, { syncOperation: operation, lastSync })
     return finishSync(lastSync)

@@ -5,6 +5,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import type { DocumentNodeId, DocumentSnapshot, JsonValue } from '@infos/document-engine'
 import {
   formatRuns,
+  indexOfficeTree,
   officeChildren,
   OFFICE_TEXT_TYPES,
   reorderChildren,
@@ -320,18 +321,8 @@ function bind(snapshot: DocumentSnapshot): void {
     (snapshot) => {
       if (disposed || store.activeDocumentId !== documentId || !store.activeDocument) return
       store.activeDocument.snapshot = snapshot
-      const ordered: typeof snapshot.nodes = []
-      const visit = (id: string) => {
-        for (const node of officeChildren(
-          { title: snapshot.document.title, nodes: snapshot.nodes },
-          id,
-        )) {
-          ordered.push(node as (typeof snapshot.nodes)[number])
-          visit(node.nodeId)
-        }
-      }
-      visit(snapshot.document.rootNodeId)
-      const outline = ordered
+      const outline = indexOfficeTree(snapshot.nodes)
+        .descendants(snapshot.document.rootNodeId)
         .filter((node) => node.type === 'heading')
         .map((node) => ({
           nodeId: node.nodeId,
@@ -449,15 +440,9 @@ function textInput(id: string, runs: OfficeRun[]): void {
   )
 }
 function orderedText(content: OfficeContent): OfficeNode[] {
-  const result: OfficeNode[] = []
-  const visit = (id: string) => {
-    for (const node of officeChildren(content, id)) {
-      if (OFFICE_TEXT_TYPES.has(node.type)) result.push(node)
-      visit(node.nodeId)
-    }
-  }
-  visit(root.value.nodeId)
-  return result
+  return indexOfficeTree(content.nodes)
+    .descendants(root.value.nodeId)
+    .filter((node) => OFFICE_TEXT_TYPES.has(node.type))
 }
 function readSelection(): void {
   selectionPosition.value = undefined

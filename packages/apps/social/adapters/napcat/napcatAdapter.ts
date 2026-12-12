@@ -341,6 +341,10 @@ export class NapcatAdapter extends AbstractSocialAdapter {
     return [...this.botInfos.keys()]
   }
 
+  override hasBoundAccount(accountId: string): boolean {
+    return this.connections.has(accountId) || this.botInfos.has(accountId)
+  }
+
   resolveAgentId(_accountId: string): string {
     return this.config.defaultAgentId
   }

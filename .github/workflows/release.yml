@@ -285,16 +285,16 @@ jobs:
 
   # ── 6. Docker 镜像构建 ──
   build-docker:
-    name: Build and Publish Docker Images
+    name: Build Docker Images by Digest
     runs-on: ubuntu-latest
-    needs: [version, ci]
+    needs: ci
+    outputs:
+      backend: ${{ steps.backend.outputs.digest }}
+      frontend: ${{ steps.frontend.outputs.digest }}
+      registry: ${{ steps.meta.outputs.registry }}
     permissions:
       contents: read
       packages: write
-    env:
-      REGISTRY: ghcr.io
-      VERSION: ${{ needs.version.outputs.version }}
-      PRERELEASE: ${{ needs.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v6
 
@@ -302,58 +302,53 @@ jobs:
         id: meta
         shell: bash
         run: |
-          if [[ ! "$VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
-            echo "发布版本不能作为 Docker 标签使用" >&2
-            exit 1
-          fi
-          OWNER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "owner=$OWNER" >> "$GITHUB_OUTPUT"
-          if [[ "$PRERELEASE" == false ]]; then
-            echo "backend_latest=${REGISTRY}/${OWNER}/infos-backend:latest" >> "$GITHUB_OUTPUT"
-            echo "frontend_latest=${REGISTRY}/${OWNER}/infos-frontend:latest" >> "$GITHUB_OUTPUT"
-          fi
+          echo "registry=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@v4
 
       - name: 登录 GitHub Container Registry
         uses: docker/login-action@v4
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 构建并发布后端镜像
+      - name: 按摘要推送后端镜像
+        id: backend
         uses: docker/build-push-action@v5
         with:
           context: .
           file: docker/Dockerfile.backend
-          push: true
-          tags: |
-            ${{ steps.meta.outputs.backend_latest }}
-            ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/infos-backend:${{ steps.meta.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          outputs: type=image,name=${{ steps.meta.outputs.registry }}/infos-backend,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,scope=backend,mode=max
 
-      - name: 构建并发布前端镜像
+      - name: 按摘要推送前端镜像
+        id: frontend
         uses: docker/build-push-action@v5
         with:
           context: .
           file: docker/Dockerfile.frontend
-          push: true
-          tags: |
-            ${{ steps.meta.outputs.frontend_latest }}
-            ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/infos-frontend:${{ steps.meta.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          outputs: type=image,name=${{ steps.meta.outputs.registry }}/infos-frontend,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,scope=frontend,mode=max
 
   # ── 7. GitHub Release ──
   release:
     name: Create Release
     runs-on: ubuntu-latest
     needs: [version, build-standard, accept-portable, build-steam, build-docker]
+    permissions:
+      contents: write
+      packages: write
+    concurrency:
+      group: publish-infos-release
+      cancel-in-progress: false
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      REGISTRY: ${{ needs.build-docker.outputs.registry }}
+      BACKEND: ${{ needs.build-docker.outputs.backend }}
+      FRONTEND: ${{ needs.build-docker.outputs.frontend }}
     if: startsWith(github.ref, 'refs/tags/')
     steps:
       - uses: actions/checkout@v6
@@ -385,6 +380,23 @@ jobs:
       - name: 生成中文发布说明
         run: node scripts/generate-release-notes.mjs "${{ github.ref_name }}" release-notes.md
 
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 核对两份镜像并发布版本标签
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BACKEND" =~ ^sha256:[0-9a-f]{64}$ && "$FRONTEND" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect "$REGISTRY/infos-backend@$BACKEND"
+          docker buildx imagetools inspect "$REGISTRY/infos-frontend@$FRONTEND"
+          docker buildx imagetools create --prefer-index=false -t "$REGISTRY/infos-backend:$VERSION" "$REGISTRY/infos-backend@$BACKEND"
+          docker buildx imagetools create --prefer-index=false -t "$REGISTRY/infos-frontend:$VERSION" "$REGISTRY/infos-frontend@$FRONTEND"
+
       - name: 创建 Release
         uses: softprops/action-gh-release@v2
         with:
@@ -397,3 +409,33 @@ jobs:
           draft: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 正式版同步更新前后端 latest
+        if: needs.version.outputs.prerelease == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          previous_digest() {
+            local info digest
+            if ! info=$(docker buildx imagetools inspect "$1:latest" 2>&1); then
+              [[ "$info" == *"$1:latest: not found"* ]] && return 0
+              printf '%s\n' "$info" >&2
+              return 1
+            fi
+            digest=$(awk '$1 == "Digest:" {print $2}' <<< "$info")
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+            printf '%s' "$digest"
+          }
+          publish_latest() {
+            docker buildx imagetools create --prefer-index=false -t "$1:latest" "$1@$2"
+          }
+          backend="$REGISTRY/infos-backend"
+          frontend="$REGISTRY/infos-frontend"
+          old_backend=$(previous_digest "$backend")
+          old_frontend=$(previous_digest "$frontend")
+          # GHCR 不能跨仓库提交。任一更新失败时尽力恢复两个旧标签，保留失败状态供重试。
+          if ! publish_latest "$backend" "$BACKEND" || ! publish_latest "$frontend" "$FRONTEND"; then
+            if [[ -n "$old_backend" ]]; then publish_latest "$backend" "$old_backend" || true; fi
+            if [[ -n "$old_frontend" ]]; then publish_latest "$frontend" "$old_frontend" || true; fi
+            exit 1
+          fi

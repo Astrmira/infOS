@@ -309,8 +309,8 @@ export async function runChatStream(
       paused: Boolean(turnResult.executionPause),
       handoff: turnResult.handoff,
     }
-    // 完成遥测与done事件
-    await writeEvent({
+    // 持久队列只转发 Surface，直接 SSE 调用才需要计算 done 的用量统计。
+    if (!body.queueMessageId) await writeEvent({
       event: 'done',
       data: {
         usage: {
@@ -356,10 +356,11 @@ export async function runChatStream(
     if (signal?.aborted) outcome = { success: false, error: '用户已停止或执行已取消' }
     if (ctx.runtimeStateService.getAbortSignal(threadId) === signal) {
       try {
-        ctx.conversationQueue.afterTurn(threadId, outcome)
+        // 队列回合由领取者在核对运行归属后统一结算。
+        if (!body.queueMessageId) ctx.conversationQueue.afterTurn(threadId, outcome)
       } finally {
         ctx.conversationQueue.setLive(threadId)
-        ctx.runtimeStateService.unregisterTask(threadId, signal)
+        if (!body.queueMessageId) ctx.runtimeStateService.unregisterTask(threadId, signal)
       }
     }
   }

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { KernelEventEnvelope, KernelEventId, KernelExecutionSnapshot, KernelOutboxEventInput } from '@infos/shared'
-import { and, eq, isNull, lt, lte, or, sql } from 'drizzle-orm'
+import { and, eq, lt, sql } from 'drizzle-orm'
 import type { DrizzleDb } from '../database'
 import { kernelOutboxEvents } from '../database/schema'
 
@@ -35,20 +35,17 @@ export class KernelOutboxRepository {
   }
 
   async listPending(limit = 100, now = new Date()): Promise<KernelOutboxRow[]> {
-    return this.db
+    // 先取提交顺序，遇到首个退避事件即停止。先按到期时间过滤会在下一轮越过队首。
+    const rows = this.db
       .select()
       .from(kernelOutboxEvents)
-      .where(
-        and(
-          eq(kernelOutboxEvents.status, 'pending'),
-          or(
-            isNull(kernelOutboxEvents.nextAttemptAt),
-            lte(kernelOutboxEvents.nextAttemptAt, now.toISOString()),
-          ),
-        ),
-      )
+      .where(eq(kernelOutboxEvents.status, 'pending'))
       .orderBy(sql`rowid`)
       .limit(Math.max(1, Math.min(1000, limit)))
+      .all()
+    const at = now.toISOString()
+    const blocked = rows.findIndex(row => row.nextAttemptAt !== null && row.nextAttemptAt > at)
+    return blocked < 0 ? rows : rows.slice(0, blocked)
   }
 
   async markPublished(eventId: string): Promise<void> {

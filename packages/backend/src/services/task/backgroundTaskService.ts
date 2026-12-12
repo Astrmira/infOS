@@ -103,6 +103,8 @@ const TASK_READ_TOOLS = new Set([
 
 /** 派发任务输入 */
 export interface DispatchTaskInput {
+  /** 调度器领取后到实际创建之间可能被取消，只在进程内传递。 */
+  isClaimCurrent?: () => boolean
   /** 服务端内部去重键；不接受模型指定，重复派发返回同一任务。 */
   idempotencyKey?: string
   agentId: string
@@ -349,6 +351,7 @@ export class BackgroundScheduler {
     taskId: string,
   ): Promise<BackgroundTaskInfo> {
     const existing = await this.repo.findById(taskId)
+    if (input.isClaimCurrent && !input.isClaimCurrent()) throw new Error('SCHEDULE_CLAIM_EXPIRED')
     if (existing) {
       if (existing.status === 'queued' && !this.taskExecutions.has(taskId)) {
         await this.scheduleTask(taskId, existing.agentId, existing.priority ?? 5)
@@ -452,6 +455,7 @@ export class BackgroundScheduler {
 
     // 1. 创建任务专属 Thread（purpose=background_task，与普通聊天历史隔离，M05 §3.2）
     //    channel 用 desktop：复用主 Agent 的桌面通道能力矩阵与上下文策略
+    if (input.isClaimCurrent && !input.isClaimCurrent()) throw new Error('SCHEDULE_CLAIM_EXPIRED')
     const thread = await this.threadService.createThread({
       agentId: input.agentId,
       channel: input.channel ?? 'desktop',
@@ -477,6 +481,10 @@ export class BackgroundScheduler {
     }
 
     // 2. 入库（queued）
+    if (input.isClaimCurrent && !input.isClaimCurrent()) {
+      await this.threadService.deleteThread(thread.id)
+      throw new Error('SCHEDULE_CLAIM_EXPIRED')
+    }
     const taskId = stableTaskId ?? `bgtask_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
     const task = await this.repo.create({
       id: taskId,

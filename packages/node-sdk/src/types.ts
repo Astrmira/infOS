@@ -113,6 +113,8 @@ export interface NodeErrorMessage {
   sourceNodeId?: KernelNodeId
   targetNodeId?: KernelNodeId
   invocationId?: string
+  transferId?: string
+  requestId?: string
   code: string
   message: string
 }
@@ -154,6 +156,7 @@ export interface NodeTransferReceiptMessage {
   protocolVersion: 1
   type: 'transfer.receipt'
   messageId: string
+  requestId?: string
   sourceNodeId: KernelNodeId
   targetNodeId: KernelNodeId
   transferId: string

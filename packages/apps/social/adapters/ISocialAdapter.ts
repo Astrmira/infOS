@@ -18,7 +18,7 @@ import type {
   SocialDeliveryReceipt,
 } from '../runtime/types'
 import type { SocialContact, SocialGroup } from '../tools'
-import type { SocialMessageRecord, SocialStoragePort } from '@infos/shared'
+import type { SocialMessageRecord, SocialStoragePort, TaskOrigin } from '@infos/shared'
 import type {
   SocialOperationDependencies,
   SocialOperationProvider,
@@ -267,6 +267,22 @@ export abstract class AbstractSocialAdapter extends EventEmitter {
   /** 获取已连接的平台账号 ID。 */
   getConnectedAccountIds(): string[] {
     return []
+  }
+
+  /** 没有独立账号配置的适配器沿用已识别的账号，托管账号应按持久绑定判断。 */
+  hasBoundAccount(accountId: string): boolean {
+    return this.getConnectedAccountIds().includes(accountId)
+  }
+
+  /** 投递前先判断来源是否仍属当前绑定，临时离线由就绪检查处理。 */
+  ownsTaskOrigin(origin: TaskOrigin): boolean {
+    return (
+      origin.platform === this.platform &&
+      !!origin.accountId && !!origin.channelId && !!origin.messageId &&
+      origin.channelType === 'private' &&
+      origin.senderId === this.getOwnerId() &&
+      this.hasBoundAccount(origin.accountId)
+    )
   }
 
   /** 将平台账号解析为绑定 Agent；未知时返回空。 */
