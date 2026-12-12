@@ -68,7 +68,7 @@ Repository 层 (repositories/) ──▶ 数据访问（SQLite via Drizzle / Tri
 缓存优化通过稳定输入前缀提高上游服务商的自动命中率，自身不额外发起请求或修改消息历史顺序：
 
 - **分段布局**：系统段固定放置静态规则；时间、心情、RAG 与环境状态统一放在靠近当前输入的 `turn_context`。工具与 Schema 键通过 `services/llm/promptCache.ts` 的 `canonicalTools()` 按常驻工具优先、动态工具置后的顺序稳定排序。
-- **工具菜单稳定**：工作模式自首轮请求起即在工具列表中包含 `finish_task`（调用合法性仍由执行侧门控控制），避免业务工具执行后菜单发生结构跳变；聊天与极简模式保持原菜单。
+- **工具菜单稳定**：工作模式首轮即提供并允许调用 `finish_task`，避免执行业务工具后改变请求前缀。ReAct 从当前工具列表判断是否开放完成工具，场景和参数限制见[交互模式与工具准入](B09_THREAD_INTERACTION_MODE.md#能力门控)。
 - **透传策略**：Anthropic 与 OpenAI 兼容接口均直接发送稳定后的标准消息，不附加 `cache_control` 或 `prompt_cache_key` 等额外控制字段，是否缓存及计费策略由上游服务商决定。
 - **度量与排障**：每次请求记录 `prompt_hash`、`prefix_hash` 与 `tools_hash`，缓存读写用量按 [B16 用量账本](./B16_TOKEN_USAGE.md) 统计。
 

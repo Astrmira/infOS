@@ -24,6 +24,8 @@
 
 极简模式的主会话工具为 `conversation`、`update_flow_state` 和 `finish_task`，侧会话工具为 `update_flow_state` 和 `finish_task`。`MINIMAL_TOOLS` 定义模式上限，编译器、工具菜单和执行器再依据真实 Thread 类型限制连续交流协议。主线使用 `conversation` 发布消息、登记等待和处理待回应事项，SideThread 沿用普通回复，也可通过 `finish_task.reply` 交付。极简模式首个模型请求即提供并允许调用 `finish_task`。记事本主文件继续按上下文规则提供已有内容，文件维护和主动查询通过聊天或工作模式的获准工具完成。
 
+工作模式的侧会话从首轮就可以通过 `finish_task.reply` 交付回复并更新角色状态，无需先调用其他工具。普通聊天模式的侧会话默认直接回复，执行过业务工具后才开放 `finish_task`。ReAct 根据当前工具列表判断能否调用完成工具，实际参数仍按会话场景校验。
+
 侧会话调用 `finish_task` 时必须提供 `reply`。工具定义按场景裁剪，`participation` 仅提供给实际据点房间，`next_activity` 用于主会话或据点，`task_result` 用于后台任务。普通对话收到旧模型请求携带的据点参与字段时忽略该字段，继续校验最终回复。
 
 聊天允许列表维护于 `packages/backend/src/tools/interactionMode.ts`：

@@ -329,14 +329,13 @@ const MODE_MAX_TURNS: Record<string, number> = {
 
 /**
  * 首轮菜单同时供实际执行和预算预览使用，避免隐藏工具被重复计算。
- * stableFinishTask：主线、工作、极简及单聊模式从首个请求起列出 finish_task，稳定工具菜单，
- * 帮助上游复用前缀；权限刷新与错误恢复仍可改变菜单，调用条件仍由执行侧门控决定。
+ * 主线、据点、工作、极简及单聊模式首轮即可使用 finish_task，避免中途变更工具菜单。
  */
 export function initialReActTools(
   tools: ToolDefinition[],
   hasTask = false,
   messages: ChatMessage[] = [],
-  stableFinishTask = false,
+  allowImmediateFinish = false,
   resident: ReadonlySet<string> = new Set(),
 ): ToolDefinition[] {
   const available = availableToolDefinitions(tools)
@@ -358,7 +357,7 @@ export function initialReActTools(
   return available.filter(
     (tool) =>
       (expanded || !isAdvancedTool(tool.name) || resident.has(tool.name)) &&
-      (tool.name !== 'finish_task' || hasTask || stableFinishTask),
+      (tool.name !== 'finish_task' || hasTask || allowImmediateFinish),
   )
 }
 
@@ -754,27 +753,24 @@ export async function* runReActLoop(params: {
   const finishTaskTool = allAvailableTools.find((tool) => tool.name === 'finish_task')
   const advancedTools = allAvailableTools.filter((tool) => gated(tool.name))
   advancedToolAccess.names = new Set(advancedTools.map((tool) => tool.name))
-  // 单聊和极简在首轮即可交付回复；工作模式预先展示完成工具以稳定菜单。
   const mode = params.threadContext?.interactionMode
-  const allowImmediateFinish = mode === 'minimal' || mode === 'solo'
-  const stableFinishTask =
+  const allowImmediateFinish =
     !!params.threadContext?.conversation ||
+    source === 'group' ||
     mode === 'work' ||
-    allowImmediateFinish
+    mode === 'minimal' ||
+    mode === 'solo'
   let currentTools = initialReActTools(
     allAvailableTools,
     !!params.threadContext?.taskId,
     messages,
-    stableFinishTask,
+    allowImmediateFinish,
     residentTools,
   )
   let preparedTools: ToolDefinition[] | undefined
   advancedToolAccess.expanded = currentTools.some((tool) => gated(tool.name))
-  let finishTaskAvailable =
-    !!params.threadContext?.taskId ||
-    !!params.threadContext?.conversation ||
-    source === 'group' ||
-    allowImmediateFinish
+  // 直接核对当前工具菜单，避免模型已拿到完成工具却被另一套模式判断拒绝。
+  const finishTaskAvailable = () => currentTools.some((tool) => tool.name === 'finish_task')
   /** 是否已经向用户流式输出过可见正文（Thinking 不计入）。 */
   let hasVisibleReply = false
   // 完整原始转写：保留每一轮未过滤的 LLM 输出 (含 Thinking 块) + 工具调用/返回摘要，
@@ -2073,15 +2069,14 @@ export async function* runReActLoop(params: {
         }
 
         const fnName = tc.function.name
-        if (fnName === 'finish_task' && !finishTaskAvailable) {
+        if (fnName === 'finish_task' && !finishTaskAvailable()) {
           let args: Record<string, unknown> = {}
           try {
             args = JSON.parse(tc.function.arguments || '{}')
           } catch {
             // 门控拒绝优先；保留原始参数供审计，不执行调用。
           }
-          const errorMsg =
-            'finish_task当前尚未开放。请直接流式输出自然语言回复；只有执行真实业务工具后才可使用该工具。'
+          const errorMsg = __t('server.agent', '当前工具列表尚未开放 finish_task，请直接输出回复正文。')
           // 先确认参数草稿并保留失败内容块，界面卡片才能正常收尾，最终投影也保留这次调用。
           yield {
             event: 'tool_call_ready',
@@ -2420,10 +2415,8 @@ export async function* runReActLoop(params: {
           callId: tc.id,
         })
 
-        if (!finishTaskAvailable && finishTaskTool && !isTaskCoordinationTool(fnName)) {
-          finishTaskAvailable = true
-          if (!currentTools.some((tool) => tool.name === 'finish_task'))
-            currentTools = [...currentTools, finishTaskTool]
+        if (finishTaskTool && !isTaskCoordinationTool(fnName) && !finishTaskAvailable()) {
+          currentTools = [...currentTools, finishTaskTool]
           logger.debug(__t('logs.agent', '真实工具 {0} 已执行，下一轮开放 finish_task', [fnName]))
         }
 

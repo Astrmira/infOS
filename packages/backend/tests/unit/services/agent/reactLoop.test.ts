@@ -103,8 +103,14 @@ describe('runReActLoop', () => {
       { role: 'user', content: '只告诉我项数' },
     ])
   })
-  it.each([false, true])('极简侧会话首轮交付一次最终正文，先流式发送正文=%s', async (streamReply) => {
-    const args = { reply: '今天也想陪你聊聊。' }
+  it.each([
+    { mode: 'minimal', streamReply: false },
+    { mode: 'minimal', streamReply: true },
+    { mode: 'work', streamReply: false },
+    { mode: 'work', streamReply: true },
+  ] as const)('$mode 侧会话首轮交付一次最终正文，先流式发送正文=$streamReply', async ({ mode, streamReply }) => {
+    const args = { reply: '今天也想陪你聊聊。', status: 'done', mood: '开心', vibe: '轻松', mind: '想聊聊天' }
+    const threadId = `${mode}-side`
     const menus: string[][] = []
     const chatStream = vi.fn((
       _model: ModelConfig,
@@ -113,7 +119,7 @@ describe('runReActLoop', () => {
     ) => {
       menus.push(options?.tools?.map((tool) => tool.function.name) ?? [])
       return streamFrom([...(streamReply ? [{ choices: [{ delta: { content: args.reply } }] }] : []), { choices: [{ delta: {
-        toolCalls: [{ index: 0, id: 'minimal-finish', type: 'function',
+        toolCalls: [{ index: 0, id: 'side-finish', type: 'function',
           function: { name: 'finish_task', arguments: JSON.stringify(args) } }],
       }, finishReason: 'tool_calls' }] }])
     })
@@ -129,13 +135,13 @@ describe('runReActLoop', () => {
         name, description: '对话工具', parameters: { type: 'object' },
       })),
       toolExecutor: { execute }, source: 'desktop', agentId: 'pero',
-      threadContext: { threadId: 'minimal-side', interactionMode: 'minimal' },
+      threadContext: { threadId, interactionMode: mode },
     })
 
     expect(menus).toHaveLength(1)
     expect(menus[0]!.slice().sort()).toEqual(['finish_task', 'update_flow_state'])
     expect(execute).toHaveBeenCalledWith('finish_task', args, 'desktop',
-      expect.objectContaining({ threadId: 'minimal-side', interactionMode: 'minimal' }))
+      expect.objectContaining({ threadId, interactionMode: mode }))
     expect(result.toolCalls.map((call) => ({ name: call.name, isError: call.isError })))
       .toEqual([{ name: 'finish_task', isError: false }])
     expect(result.contentBlocks).toContainEqual(expect.objectContaining({
@@ -240,7 +246,7 @@ describe('runReActLoop', () => {
     expect(result.messages.at(-1)?.content).toBe('我们继续聊吧。')
   })
 
-  it('提前拒绝 finish_task 时先确认草稿再回传失败，最终投影保留调用记录', async () => {
+  it('聊天侧会话拒绝首轮未列出的 finish_task，先确认草稿再回传失败并保留调用记录', async () => {
     const args = { reply: '完成', summary: '尚未执行' }
     const execute = vi.fn()
     const chatStream = vi
@@ -277,7 +283,7 @@ describe('runReActLoop', () => {
       toolExecutor: { execute },
       source: 'desktop',
       agentId: 'pero',
-      threadContext: { threadId: 'early', interactionMode: 'work' },
+      threadContext: { threadId: 'early', interactionMode: 'chat' },
     })
     const events = yields.filter((item) => typeof item !== 'string')
     const ready = events.findIndex((item) => item.event === 'tool_call_ready')

@@ -405,16 +405,23 @@ const connectionState = computed(() =>
 )
 const connectionLabel = computed(() => {
   if (gateway.verifyingConnection.value) return __t('ui.navigation', '正在确认实时连接')
-  if (uploadingAttachments.value) {
-    if (connectionState.value === 'disconnected') return __t('ui.navigation', '实时连接已断开')
-    if (connectionState.value === 'reconnecting') return __t('ui.navigation', '实时连接重连中')
-  }
   switch (connectionState.value) {
-    case 'connected': return __t('ui.navigation', '在线')
-    case 'degraded': return __t('ui.navigation', '服务响应异常')
-    case 'reconnecting': return __t('ui.navigation', '正在重连')
-    case 'connecting': return __t('ui.navigation', '正在连接')
-    case 'disconnected': return __t('ui.navigation', '离线')
+    case 'connected':
+      return __t('ui.navigation', '在线')
+    case 'degraded':
+      return __t('ui.navigation', '服务响应异常')
+    case 'reconnecting':
+      return uploadingAttachments.value
+        ? __t('ui.navigation', '实时连接重连中')
+        : __t('ui.navigation', '正在重连')
+    case 'connecting':
+      return __t('ui.navigation', '正在连接')
+    case 'disconnected':
+      return uploadingAttachments.value
+        ? __t('ui.navigation', '实时连接已断开')
+        : __t('ui.navigation', '离线')
+    default:
+      return __t('ui.navigation', '正在确认实时连接')
   }
 })
 useRemoteNotifications(gateway)
