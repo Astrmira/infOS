@@ -32,7 +32,15 @@ export const sourceOptionsSchema = z.object({
 export const sourceInputSchema = z.object({
   id: z.string().uuid().optional(),
   name: z.string().trim().min(1).max(80),
-  provider: z.enum(['tavily', 'brave', 'searxng', 'mineru-light', 'mineru', 'pdf-http']),
+  provider: z.enum([
+    'tavily',
+    'brave',
+    'searxng',
+    'keenable',
+    'mineru-light',
+    'mineru',
+    'pdf-http',
+  ]),
   endpoint: z.string().trim().max(2048),
   apiKey: z.string().trim().max(4096).optional(),
   clearApiKey: z.boolean().optional(),
@@ -527,6 +535,20 @@ export class IntegrationService {
         }),
       )
       items = z.array(record).parse(result.results ?? [])
+    } else if (source.provider === 'keenable') {
+      // 无 Key 时使用公共端点，需带应用标识 X-Keenable-Title；有 Key 时使用 X-API-Key
+      const keyed = Boolean(source.apiKey)
+      const result = record.parse(
+        await integrationJson(apiUrl(source.endpoint, keyed ? 'v1/search' : 'v1/search/public'), {
+          method: 'POST',
+          headers: keyed
+            ? { 'X-API-Key': source.apiKey, 'Content-Type': 'application/json' }
+            : { 'X-Keenable-Title': 'infOS', 'Content-Type': 'application/json' },
+          signal,
+          body: JSON.stringify({ query: input.query, max_results: limit }),
+        }),
+      )
+      items = z.array(record).parse(result.results ?? [])
     } else {
       const url = new URL(
         apiUrl(source.endpoint, source.provider === 'brave' ? 'res/v1/web/search' : 'search'),
@@ -556,8 +578,8 @@ export class IntegrationService {
       results: items.slice(0, limit).map((item) => ({
         title: short(item.title, 300),
         url: resultUrl(item.url),
-        snippet: short(item.content ?? item.description),
-        publishedAt: short(item.published_date ?? item.publishedDate, 80),
+        snippet: short(item.content ?? item.description ?? item.snippet),
+        publishedAt: short(item.published_date ?? item.publishedDate ?? item.published_at, 80),
       })),
     }
   }

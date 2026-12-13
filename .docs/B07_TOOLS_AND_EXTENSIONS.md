@@ -60,6 +60,7 @@ DeepWiki、Sciverse 使用 Manifest V2 的官方 Package 与 tool contribution�
 - Tavily：Key、服务地址、常规/深入检索、默认结果数。
 - Brave Search：Key、服务地址、默认结果数。
 - SearXNG：实例地址、默认结果数；实例需开放 JSON 格式搜索。
+- Keenable：服务地址、默认结果数，无需 Key。调用 `POST /v1/search/public`（带 `X-Keenable-Title: infOS`，按 IP 限流）；来源若已保存 Key，则改用 `POST /v1/search`（`X-API-Key`）。无论是否带 Key，查询与结果都按 Keenable 的默认数据政策记录。
 
 工具输入为 `query`、可选 `limit`（1～10），统一输出标题、URL、摘要和来源。不会并发查询多个来源，也不会在失败后静默换源。
 
@@ -68,6 +69,7 @@ DeepWiki、Sciverse 使用 Manifest V2 的官方 Package 与 tool contribution�
 - https://docs.tavily.com/documentation/api-reference/endpoint/search
 - https://api-dashboard.search.brave.com/app/documentation/web-search/get-started
 - https://docs.searxng.org/dev/search_api.html
+- https://docs.keenable.ai/api-reference/search
 
 ## PDF 解析
 
