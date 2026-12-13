@@ -42,12 +42,7 @@ export interface InstalledExtensionsView {
   unavailable: InstalledExtensionKind[]
 }
 export type IntegrationProvider =
-  | 'tavily'
-  | 'brave'
-  | 'searxng'
-  | 'mineru-light'
-  | 'mineru'
-  | 'pdf-http'
+  'tavily' | 'brave' | 'searxng' | 'keenable' | 'mineru-light' | 'mineru' | 'pdf-http'
 
 export interface IntegrationSourceOptions {
   language: string
@@ -130,6 +125,15 @@ export const INTEGRATION_PROVIDERS: Array<{
     endpoint: '',
     needsKey: false,
     logo: 'searxng',
+  },
+  {
+    // 无需 Key：默认走免费公共端点（按 IP 限流）；来源已保存 Key 时改走带 Key 的端点
+    id: 'keenable',
+    kind: 'search',
+    name: 'Keenable',
+    endpoint: 'https://api.keenable.ai',
+    needsKey: false,
+    logo: 'keenable',
   },
   {
     id: 'mineru-light',
