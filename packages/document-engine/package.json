@@ -21,7 +21,7 @@
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^22.15.0",
-    "rimraf": "^6.1.4",
+    "rimraf": "^6.1.7",
     "typescript": "^5.9.3"
   }
 }

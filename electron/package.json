@@ -11,19 +11,19 @@
     "@infos/avatar-assets": "workspace:*",
     "@infos/shared": "workspace:*",
     "@nut-tree-fork/nut-js": "^4.2.6",
-    "adm-zip": "^0.5.17",
-    "ws": "^8.23.1"
+    "adm-zip": "^0.7.2",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
     "@types/ws": "^8.18.2",
-    "electron": "45.5.0",
+    "electron": "45.8.2",
     "electron-vite": "^6.0.0",
-    "rimraf": "^6.1.4",
+    "rimraf": "^6.1.7",
     "typescript": "^5.9.3"
   },
   "optionalDependencies": {
-    "bufferutil": "^4.2.0",
-    "utf-8-validate": "^6.1.0"
+    "bufferutil": "^4.3.0",
+    "utf-8-validate": "^6.2.0"
   }
 }
